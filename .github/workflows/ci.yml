@@ -95,14 +95,14 @@ jobs:
         run: python3 bench/gate.py --server ./server --iostats-server ./server_io
       - name: Cost of optional features (for information, never fails)
         run: |
-          for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000"; do
+          for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000 --rate-burst=1000000"; do
             echo "=== $opts"
             python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
           done
           echo "=== built-in hooks on every route (request ID, CORS, security headers)"
           python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --port 18330 || true
           # Profiles (keep-alive), to see where each feature's instructions go
-          for opts in "" "--rate-limit=1000000" "--access-log=/dev/null"; do
+          for opts in "" "--rate-limit=1000000 --rate-burst=1000000" "--access-log=/dev/null"; do
             echo "=== profile: ${opts:-defaults}"
             python3 bench/gate.py --server ./server --server-args="$opts" --profile \
                 --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true

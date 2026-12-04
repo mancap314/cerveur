@@ -50,6 +50,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     for (; size >= 4; data += 4, size -= 4) {
         int op = data[0] % 4, ai = data[1] % FZ_ADDRS;
         fz_reactor.now += data[2] * (data[3] & 1 ? 100 : 1);
+        fz_reactor.now_ns = fz_reactor.now * 1000000;   /* (the rate limiter's clock) */
         ipaddr a;
         fz_addr(ai, &a);
         switch (op) {

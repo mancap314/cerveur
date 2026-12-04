@@ -183,7 +183,8 @@ static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate,
     if (burst < 1) burst = 1;
     ipaddr k;
     ip_group(a, &k);
-    int64_t now_us = r->now * 1000, T = 1000000 / rate, wait_us = 0;
+    int64_t now_us = r->now_ns / 1000, T = 1000000 / rate, wait_us = 0;   /* (us: a ms clock would let
+                                                  only `burst` requests through per ms) */
     if (T < 1) T = 1;
     struct ipt_stripe* st;
     struct ipt_entry* e = NULL;

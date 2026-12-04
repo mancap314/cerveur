@@ -24,6 +24,13 @@ static bool ws_reading(const http_ctx* x) {
     return !x->ws_msg_ready && !x->ws_msg_held && !x->ws_close_received && !x->ws_failed;
 }
 
+/* Read more request body: fill(), counting what arrives for body_min_rate. */
+static int fill_body(struct conn* c) {
+    int n = fill(c);
+    if (n > 0) c->x->body_rx += (uint64_t)n;
+    return n;
+}
+
 /* Start a streaming or WebSocket handler task. */
 static bool task_start(struct conn* c, http_stream_fn fn) {
     c->task = calloc(1, c->x->route->task_size);
@@ -75,6 +82,13 @@ static int conn_run(struct conn* c) {
                 c->ready = 0;
                 if (fill(c) < 0) c->eof = true;
             }
+            /* Now we know the client: count it against max_connections_per_ip
+               (a trusted address, e.g. a health check, isn't counted). */
+            if (!ip_trusted(&c->client)) {
+                int idx = ipt_conn_acquire(c->r, &c->client);
+                if (idx == IPT_REFUSED) { c->reset = true; cco_return; }
+                c->ipt = idx;
+            }
         }
 
         for (;;) {
@@ -96,9 +110,16 @@ static int conn_run(struct conn* c) {
             }
             atomic_fetch_add_explicit(&c->r->requests, 1, memory_order_relaxed);
             set_phase_head(c, false);           /* from now on: idle timeout */
+            x->head_at = c->r->now;
+            if (g_cfg.max_requests_per_connection && ++c->nreq >= g_cfg.max_requests_per_connection) {
+                x->close = true;                /* the last one: Connection: close */
+                LIMSTAT(c->r, LIM_MAX_REQUESTS);
+            }
 
-            /* ---- 2. Route ---- */
+            /* ---- 2. Route (rate limits: server-wide first, so 404s count too) ---- */
+            if (!x->err && g_cfg.rate_limit) rate_limit_check(x, NULL);
             if (!x->err) dispatch(x);
+            if (!x->err && x->route && x->route->rate_limit) rate_limit_check(x, x->route);
 
             /* ---- 3. Handle ---- */
             if (x->err) {
@@ -111,12 +132,17 @@ static int conn_run(struct conn* c) {
                     int fr = flush(c);                  /* e.g. a queued 100 Continue */
                     if (fr < 0) cco_return;
                     set_interest(c, fr ? EPOLLIN : EPOLLIN | EPOLLOUT);
+                    x->wait_from = c->r->now;
                     cco_await(c->ready || c->timed_out);
                     if (c->timed_out) cco_return;
+                    x->body_wait_ms += c->r->now - x->wait_from;
                     c->ready = 0;
-                    int n = fill(c);
+                    int n = fill_body(c);
                     if (n < 0) c->eof = true;
-                    else if (n > 0) touch(c);
+                    else if (n > 0) {
+                        touch(c);
+                        if ((x->err = body_too_slow(x))) x->close = true;
+                    }
                 }
                 if (x->err) {
                     respond_error(x);
@@ -148,14 +174,18 @@ static int conn_run(struct conn* c) {
                                changed; a no-op parse must fall through to recv */
                             if (c->in_len - c->in_off != before || x->chunk.len || x->msg_done)
                                 c->progress = true;
-                            else if (!c->eof && fill(c) != 0)
+                            else if (!c->eof && fill_body(c) != 0)
                                 c->progress = true;
                         } else if (c->eof) {
                             cco_return;                 /* body truncated by the client */
                         } else {
-                            int n = fill(c);
+                            int n = fill_body(c);
                             if (n != 0) c->progress = true;
                             if (n < 0) c->eof = true;
+                        }
+                        if (c->progress && (x->err = body_too_slow(x))) {
+                            x->close = true;            /* 408, or cut off if already answering */
+                            break;
                         }
                     }
                     if (c->progress) { touch(c); continue; }
@@ -163,8 +193,10 @@ static int conn_run(struct conn* c) {
                         cco_return;                     /* waits on nothing */
                     set_interest(c, (x->want_body ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup ? 0 : EPOLLRDHUP));
+                    x->wait_from = c->r->now;
                     cco_await(c->ready || c->timed_out || c->woken);
                     if (c->timed_out) cco_return;
+                    if (x->want_body) x->body_wait_ms += c->r->now - x->wait_from;
                     if (peer_gone(c, x->msg_done)) cco_return;
                     c->ready = 0;
                     c->woken = false;
@@ -231,14 +263,14 @@ static int conn_run(struct conn* c) {
                 x->close = true;
             }
 
-            /* ---- 4. Flush the response ---- */
+            /* ---- 4. Flush the response. Progress doesn't push the deadline
+                   back here: when it expires, conn_still_wanted() checks how
+                   fast the client actually reads (response_min_rate). ---- */
             flush_response:
             for (;;) {
-                c->progress = false;
                 int fr = flush(c);
                 if (fr < 0) cco_return;
                 if (fr == 1) break;
-                if (c->progress) touch(c);
                 set_interest(c, EPOLLOUT);
                 cco_await(c->ready || c->timed_out);
                 if (c->timed_out) cco_return;
@@ -317,6 +349,9 @@ static int conn_run(struct conn* c) {
         }
         heap_remove(c->r, c);
         dlink_remove(&c->link);
+        ipt_conn_release(c->ipt);
+        c->ipt = IPT_UNTRACKED;
+        if (c->reset) sock_set_reset(c->fd);
         sock_close_polled(c->r->ep, c->fd);
         if (!io_busy(c)) conn_free_buffers(c);  /* else once its operations complete */
         atomic_fetch_sub_explicit(&c->r->active, 1, memory_order_relaxed);

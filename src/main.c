@@ -15,35 +15,60 @@ typedef struct {
     const char* field;         /* http_server_config field */
     size_t off;                /* offsetof the field */
     bool is_size;              /* size_t field taking K/M/G suffixes; else int */
+    const char* unit;          /* for --help */
     long long min, max;
     const char* help;
 } num_setting;
 
-#define NUM_INT(opt, f, lo, hi, h)  {opt, #f, offsetof(http_server_config, f), false, lo, hi, h}
-#define NUM_SIZE(opt, f, lo, hi, h) {opt, #f, offsetof(http_server_config, f), true, lo, hi, h}
+#define NUM_INT(opt, f, unit, lo, hi, h)  {opt, #f, offsetof(http_server_config, f), false, unit, lo, hi, h}
+#define NUM_SIZE(opt, f, lo, hi, h) {opt, #f, offsetof(http_server_config, f), true, "SIZE", lo, hi, h}
 static const num_setting num_settings[] = {
-    NUM_INT ("blocking-threads", blocking_threads, 0, 1024,
+    NUM_INT ("blocking-threads", blocking_threads, "N", 0, 1024,
              "worker threads for blocking jobs (0 runs them inline on the reactor)"),
-    NUM_INT ("header-timeout",   header_timeout_ms, 100, 3600000,
+    NUM_INT ("header-timeout",   header_timeout_ms, "MS", 100, 3600000,
              "ms for a request head to arrive"),
-    NUM_INT ("idle-timeout",     idle_timeout_ms, 100, 3600000,
+    NUM_INT ("idle-timeout",     idle_timeout_ms, "MS", 100, 3600000,
              "ms without a byte moving during a request"),
-    NUM_INT ("keepalive",        keepalive_ms, 100, 86400000,
+    NUM_INT ("keepalive",        keepalive_ms, "MS", 100, 86400000,
              "ms of idle keep-alive between requests (>= header-timeout; set it longer\n"
              "                         than your proxy's upstream idle timeout)"),
     NUM_SIZE("body-limit",       body_limit, 1, 1LL << 40,
              "largest buffered request body, unless the route sets one (e.g. 4M)"),
     NUM_SIZE("ws-max-message",   ws_max_message, 125, 1LL << 30,
              "largest incoming WebSocket message"),
-    NUM_INT ("ws-ping",          ws_ping_ms, 1000, 3600000, "ms before pinging a quiet WebSocket"),
-    NUM_INT ("ws-pong",          ws_pong_ms, 100, 3600000,
+    NUM_INT ("ws-ping",          ws_ping_ms, "MS", 1000, 3600000, "ms before pinging a quiet WebSocket"),
+    NUM_INT ("ws-pong",          ws_pong_ms, "MS", 100, 3600000,
              "ms to wait for an answer to a ping (< ws-ping)"),
-    NUM_INT ("ws-stall",         ws_stall_ms, 1000, 3600000,
+    NUM_INT ("ws-stall",         ws_stall_ms, "MS", 1000, 3600000,
              "ms a WebSocket peer may take none of our data"),
-    NUM_INT ("sse-keepalive",    sse_keepalive_ms, 1000, 3600000,
+    NUM_INT ("sse-keepalive",    sse_keepalive_ms, "MS", 1000, 3600000,
              "ms before a comment line on a quiet event stream"),
-    NUM_INT ("linger",           linger_ms, 0, 60000,
+    NUM_INT ("linger",           linger_ms, "MS", 0, 60000,
              "ms to discard unread input before closing"),
+    NUM_INT ("max-connections",  max_connections, "N", 0, 10000000,
+             "open connections; beyond, clients wait in the backlog\n"
+             "                         (0: from the file descriptor limit; Windows: 65536)"),
+    NUM_INT ("max-conns-per-ip", max_connections_per_ip, "N", 0, 10000000,
+             "connections per client address (0: no limit)"),
+    NUM_INT ("ipv6-prefix",      ipv6_prefix, "BITS", 32, 128,
+             "IPv6 clients are counted per prefix of this length"),
+    NUM_INT ("max-requests-per-conn", max_requests_per_connection, "N", 0, 1000000000,
+             "requests per connection, then Connection: close (0: no limit)"),
+    NUM_INT ("body-min-rate",    body_min_rate, "B/S", 0, 1000000000,
+             "bytes/s a client must keep up sending a request body (0: off)"),
+    NUM_INT ("response-min-rate", response_min_rate, "B/S", 0, 1000000000,
+             "bytes/s a client must keep up reading a response (0: off)"),
+    NUM_INT ("min-rate-grace",   min_rate_grace_ms, "MS", 0, 3600000,
+             "ms of waiting on the client before the minimum rates apply"),
+    NUM_INT ("body-timeout",     body_timeout_ms, "MS", 0, 86400000,
+             "ms a buffered request body may take in all (0: no limit)"),
+    NUM_SIZE("max-buffered-total", max_buffered_total, 0, 1LL << 40,
+             "memory for all buffered request bodies together; over it,\n"
+             "                         uploads get 503 (0: no limit)"),
+    NUM_INT ("rate-limit",       rate_limit, "N", 0, 1000000,
+             "requests per second per client address (0: off)"),
+    NUM_INT ("rate-burst",       rate_burst, "N", 1, 1000000,
+             "requests a client may send at once before rate-limit applies"),
 };
 #define NNUM ((int)(sizeof num_settings / sizeof num_settings[0]))
 
@@ -171,8 +196,9 @@ static void usage(const char* prog) {
     for (int i = 0; i < NNUM; ++i) {
         const num_setting* s = &num_settings[i];
         char opt[40];
-        snprintf(opt, sizeof opt, "--%s=%s", s->opt, s->is_size ? "SIZE" : s->opt[0] == 'b' ? "N" : "MS");
-        fprintf(stderr, "  %-22s %s (default %lld)\n", opt, s->help, num_get(&d, s));
+        snprintf(opt, sizeof opt, "--%s=%s", s->opt, s->unit);
+        if (strlen(opt) > 22) fprintf(stderr, "  %s\n  %-22s %s (default %lld)\n", opt, "", s->help, num_get(&d, s));
+        else fprintf(stderr, "  %-22s %s (default %lld)\n", opt, s->help, num_get(&d, s));
     }
     fprintf(stderr,
         "  --print-config         print the settings that would be used, and exit\n"
@@ -259,6 +285,29 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     int nthreads = g_cfg.threads ? g_cfg.threads : (ncpu > 0 ? ncpu : 1);
     int port = g_cfg.port;
 
+    /* File descriptors: raise the soft limit to the hard one, and size
+       max_connections from it if it isn't set, keeping some for the event
+       loops and wake-ups, the worker pool and the application. */
+#ifndef _WIN32
+    long fds = 1024;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t hard = rl.rlim_max == RLIM_INFINITY ? (rlim_t)1 << 20 : rl.rlim_max;
+        if (rl.rlim_cur < hard) {
+            struct rlimit nl = {hard, rl.rlim_max};
+            if (setrlimit(RLIMIT_NOFILE, &nl) == 0) rl.rlim_cur = hard;
+        }
+        fds = rl.rlim_cur == RLIM_INFINITY ? 1L << 20 : (long)rl.rlim_cur;
+    }
+    if (!g_cfg.max_connections) {
+        long m = (fds - 64 - 6L * nthreads - g_cfg.blocking_threads) * 9 / 10;
+        g_cfg.max_connections = m < 16 ? 16 : m > 10000000 ? 10000000 : (int)m;
+    }
+#else
+    if (!g_cfg.max_connections) g_cfg.max_connections = 65536;
+#endif
+    if (ipt_needed(routes) && !ipt_init()) { fprintf(stderr, "out of memory\n"); return 1; }
+
     stop_signals_init();        /* before starting threads, so they inherit the signal mask */
 
     llhttp_settings_init(&g_parser_settings);
@@ -279,6 +328,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
         struct reactor* r = &g_reactors[i];
         r->id = i;
         r->port = port;
+        r->conn_share = (g_cfg.max_connections + nthreads - 1) / nthreads;
         if (reactor_open(r) < 0) { net_error("reactor setup (socket/bind/listen)"); return 1; }
     }
 
@@ -298,10 +348,10 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     }
 
     printf("listening on %s port %d with %d reactor thread(s)%s%s, %d trusted prox%s, "
-           "%d blocking-job thread(s)\n",
+           "%d blocking-job thread(s), up to %d connections\n",
            g_cfg.bind, port, nthreads, nthreads > 1 ? ", rebalancing on" : "",
            g_cfg.proxy_protocol ? ", PROXY protocol" : "", g_ntrusted, g_ntrusted == 1 ? "y" : "ies",
-           g_pool.nthreads);
+           g_pool.nthreads, g_cfg.max_connections);
     fflush(stdout);
 
     stop_signals_wait();
@@ -343,6 +393,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     WSACleanup();                                    /* (each reactor closed its own port) */
 #endif
     free(g_reactors);
+    ipt_free();
     return 0;
 }
 

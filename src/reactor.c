@@ -92,6 +92,7 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     c->fd = fd;
     c->settled_at = r->now - COOLDOWN_MS;       /* cooldown only applies after a migration */
     c->heap_idx = -1;
+    c->ipt = IPT_UNTRACKED;
     c->last_io = c->last_rx = c->last_tx = c->kq_moved_at = r->now;
     ip_from_sockaddr(sa, &c->peer);
     c->client = c->peer;
@@ -109,17 +110,66 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     return c;
 }
 
+/* A just-accepted connection: count it against max_connections_per_ip.
+   False if its address is at the limit (the caller resets and frees it).
+   Proxies' connections aren't counted here: with the PROXY protocol the
+   client is counted once its header arrives (conn_run). */
+static bool conn_admit(struct reactor* r, struct conn* c) {
+    if (g_cfg.proxy_protocol || ip_trusted(&c->peer)) return true;
+    int idx = ipt_conn_acquire(r, &c->peer);
+    if (idx == IPT_REFUSED) return false;
+    c->ipt = idx;
+    return true;
+}
+
+/* Total open connections, across reactors. */
+static int conns_total(void) {
+    int n = 0;
+    for (int i = 0; i < g_nreactors; ++i) n += atomic_load_explicit(&g_reactors[i].active, memory_order_relaxed);
+    return n;
+}
+
+#define ACCEPT_RETRY_MS 100    /* accepting paused this long when out of descriptors */
+
 #ifndef _WIN32
+static void listener_set(struct reactor* r, bool on);
+
+/* Accept everything waiting, up to this reactor's share of max_connections.
+   Beyond it, or when out of file descriptors, the listener leaves the epoll
+   set (it is level-triggered: left in, it would be reported again at once,
+   spinning the reactor), and accept_resume() brings it back. */
 static void accept_all(struct reactor* r) {
     struct sockaddr_storage sa;
     socklen_t salen = sizeof sa;
     for (;;) {
+        if (atomic_load_explicit(&r->active, memory_order_relaxed) >= r->conn_share) {
+            r->accept_full = true;              /* the rest waits in the kernel's backlog */
+            LIMSTAT(r, LIM_ACCEPT_FULL);
+            listener_set(r, false);
+            break;
+        }
         sock_t fd = sock_accept(r->lfd, (struct sockaddr*)&sa, &salen);
         salen = sizeof sa;
         IOSTAT(r, IO_ACCEPT, 1);
-        if (fd == BAD_SOCK) { IOSTAT(r, IO_ACCEPT_EMPTY, 1); break; }
+        if (fd == BAD_SOCK) {
+            int e = errno;
+            if (e == EAGAIN || e == EWOULDBLOCK) { IOSTAT(r, IO_ACCEPT_EMPTY, 1); break; }
+            if (e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM) {
+                r->accept_retry_at = r->now + ACCEPT_RETRY_MS;
+                LIMSTAT(r, LIM_ACCEPT_ERROR);
+                listener_set(r, false);
+                break;
+            }
+            continue;                           /* that connection failed (ECONNABORTED, ...) */
+        }
         struct conn* c = conn_new(r, fd, (struct sockaddr*)&sa);
         if (!c) { sock_close(fd); continue; }
+        if (!conn_admit(r, c)) {
+            sock_set_reset(fd);
+            sock_close(fd);
+            free(c);
+            continue;
+        }
         conn_start(r, c);
     }
 }
@@ -138,8 +188,8 @@ static bool conn_still_wanted(struct reactor* r, struct conn* c) {
                                    gets only the header timeout to start its first one */
         return c->served && r->now - c->last_io < g_cfg.keepalive_ms;
     bool out_pending = x->out_off < x->out_len || x->ext_off < x->ext_len;
-    if (!x->ws && out_pending && r->now - c->last_tx >= g_cfg.idle_timeout_ms)
-        return false;                                       /* client stopped reading */
+    if (!x->ws && out_pending && !response_still_moving(r, c, x))
+        return false;                                       /* client stopped or reads too slowly */
     if (x->ws) {
         /* Backlog includes what the kernel still holds for the peer: a ping
            queued behind megabytes can't be answered until they're read.
@@ -174,7 +224,7 @@ static bool conn_still_wanted(struct reactor* r, struct conn* c) {
             x->sse_keepalive_due = true;
         return true;
     }
-    return false;
+    return out_pending;                     /* a response still moving fast enough */
 }
 
 /* ------------------------------------------------------------------ */

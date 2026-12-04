@@ -18,6 +18,7 @@
  *   src/websocket.c   WebSocket handshake, framing, handler API
  *   src/pubsub.c      publish/subscribe between connections
  *   src/proxy.c       client addresses behind a proxy, PROXY protocol
+ *   src/limits.c      limits: connections and request rates per address, minimum rates
  *   src/pool.c        worker pool for blocking jobs (http_offload)
  *   src/connection.c  the connection coroutine
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
@@ -155,6 +156,7 @@
 #include <linux/sockios.h>     /* SIOCOUTQ */
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>     /* RLIMIT_NOFILE */
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #endif
@@ -261,6 +263,7 @@ struct http_task { HTTP_TASK; };
 #include "src/websocket.c"
 #include "src/pubsub.c"
 #include "src/proxy.c"
+#include "src/limits.c"
 #include "src/pool.c"
 #include "src/connection.c"
 #include "src/reactor.c"

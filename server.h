@@ -83,6 +83,9 @@ typedef struct {
     http_stream_fn  websocket; /* ... WebSocket handler coroutine */
     size_t task_size;          /* streaming/WebSocket: sizeof the task struct */
     size_t body_limit;         /* buffered: max request body (0 = default) */
+    int rate_limit;            /* requests per second per client address on this route,
+                                  counted separately from the server-wide limit (0 = none) */
+    int rate_burst;            /* ... and its burst (0 = the server's rate_burst) */
 } http_route;
 
 /* Server settings. Start from http_config_init() (safe defaults), change what
@@ -110,6 +113,24 @@ typedef struct http_server_config {
     const char* trust_proxy;   /* proxies allowed to set X-Forwarded-* / send PROXY headers:
                                   comma-separated addresses or CIDRs, or NULL (default) */
     bool proxy_protocol;       /* every connection starts with a PROXY v1/v2 header */
+
+    /* Limits against resource exhaustion (0 turns one off, except where noted). */
+    int max_connections;       /* open connections; 0 (default) = from the file
+                                  descriptor limit (Linux) or 65536 (Windows). Over it,
+                                  new clients wait in the kernel's backlog */
+    int max_connections_per_ip;/* per client address (default 256); behind a trusted
+                                  proxy, counted per PROXY-protocol address */
+    int ipv6_prefix;           /* IPv6 clients are grouped by this prefix (default 64) */
+    int max_requests_per_connection; /* then Connection: close (default 10000) */
+    int body_min_rate;         /* bytes/s a client must keep up while we wait for its
+                                  request body, after min_rate_grace_ms (default 1024) */
+    int response_min_rate;     /* bytes/s a client must read a response at (default 1024) */
+    int min_rate_grace_ms;     /* waiting time before the minimum rates apply (10000) */
+    int body_timeout_ms;       /* longest a buffered request body may take (60000) */
+    size_t max_buffered_total; /* memory held by all buffered request bodies (256 MiB);
+                                  over it, new uploads get 503 */
+    int rate_limit;            /* requests per second per client address (default 0 = off) */
+    int rate_burst;            /* requests allowed at once before rate_limit applies (20) */
 } http_server_config;
 
 void http_config_init(http_server_config* cfg);

@@ -96,8 +96,9 @@ static bool header_name_is(const http_header* h, const char* name) {
     return h->name.len == n && strncasecmp(h->name.ptr, name, n) == 0;
 }
 
-const char* http_client_ip(http_ctx* x) {
-    if (x->client_ip[0]) return x->client_ip;
+/* The real client's address (see http_client_ip), cached in the request. */
+static const ipaddr* client_addr(http_ctx* x) {
+    if (x->client_known) return &x->client_addr;
     ipaddr who = x->c->client;
     if (ip_trusted(&who)) {
         /* All X-Forwarded-For entries, in order (the header may repeat).
@@ -125,7 +126,13 @@ const char* http_client_ip(http_ctx* x) {
             if (!ip_trusted(&a)) break;
         }
     }
-    ip_to_str(&who, x->client_ip, sizeof x->client_ip);
+    x->client_addr = who;
+    x->client_known = true;
+    return &x->client_addr;
+}
+
+const char* http_client_ip(http_ctx* x) {
+    if (!x->client_ip[0]) ip_to_str(client_addr(x), x->client_ip, sizeof x->client_ip);
     return x->client_ip;
 }
 

@@ -57,7 +57,13 @@ typedef struct { ipaddr net; int bits; } cidr;
     .ws_max_message = WS_MAX_MSG, .ws_ping_ms = WS_PING_MS,                 \
     .ws_pong_ms = WS_PONG_MS, .ws_stall_ms = WS_STALL_MS,                   \
     .sse_keepalive_ms = SSE_KEEPALIVE_MS, .linger_ms = LINGER_MS,           \
-    .trust_proxy = NULL, .proxy_protocol = false }
+    .trust_proxy = NULL, .proxy_protocol = false,                           \
+    .max_connections = 0, .max_connections_per_ip = 256, .ipv6_prefix = 64, \
+    .max_requests_per_connection = 10000,                                   \
+    .body_min_rate = 1024, .response_min_rate = 1024,                       \
+    .min_rate_grace_ms = 10000, .body_timeout_ms = 60000,                   \
+    .max_buffered_total = (size_t)256 << 20,                                \
+    .rate_limit = 0, .rate_burst = 20 }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
@@ -85,6 +91,30 @@ static const char* const io_stat_names[IO_NSTATS] = {
 #else
 #define IOSTAT(r, k, n) ((void)0)
 #endif
+
+/* What the limits refused or cut off, per reactor (always counted: these are
+   rare events, and how an attack shows up). Single writer, like IOSTAT. */
+enum {
+    LIM_ACCEPT_FULL,            /* accepting paused: max_connections reached */
+    LIM_ACCEPT_ERROR,           /* accepting paused: out of file descriptors / memory */
+    LIM_PER_IP,                 /* connection refused: max_connections_per_ip */
+    LIM_MAX_REQUESTS,           /* connection closed after max_requests_per_connection */
+    LIM_SLOW_BODY,              /* 408: body below body_min_rate */
+    LIM_BODY_TIMEOUT,           /* 408: body took longer than body_timeout_ms */
+    LIM_SLOW_RESPONSE,          /* closed: response read below response_min_rate */
+    LIM_BODY_MEMORY,            /* 503: max_buffered_total reached */
+    LIM_RATE,                   /* 429: rate_limit */
+    LIM_TABLE_FULL,             /* per-address table full: not counted, let through */
+    LIM_HEADERS_OVERFLOW,       /* 500: response headers didn't fit */
+    LIM_N
+};
+static const char* const lim_names[LIM_N] = {
+    "accept_paused_full", "accept_paused_error", "refused_per_ip", "closed_max_requests",
+    "slow_body", "body_timeout", "slow_response", "body_memory", "rate_limited",
+    "address_table_full", "headers_overflow",
+};
+#define LIMSTAT(r, k) atomic_store_explicit(&(r)->lim[k], \
+            atomic_load_explicit(&(r)->lim[k], memory_order_relaxed) + 1, memory_order_relaxed)
 
 /* Per-thread reactor. Atomics are the only fields other threads read; the
    inbox is the only field they write (under its lock). */
@@ -133,10 +163,16 @@ struct reactor {
     _Atomic int  active;
     _Atomic long requests, migrated_in, migrated_out;
     _Atomic long io[IO_NSTATS];/* -DIO_STATS counters; only this reactor writes them */
+    _Atomic long lim[LIM_N];   /* limits counters; only this reactor writes them */
+    int conn_share;            /* Linux: this reactor's part of max_connections */
+    bool accept_full;          /* accepting paused until below 90% of the limit */
+    int64_t accept_retry_at;   /* accepting paused until then (out of descriptors) */
+    bool listening;            /* Linux: the listener is in the epoll set */
 #ifdef _WIN32
     struct accept_op* acc;     /* reactor 0: its AcceptEx operations */
     int lfamily;               /* ... and the listener's address family */
     int naccept;               /* AcceptEx operations in flight */
+    int nparked;               /* ... and kept aside (accepting paused, see accept_park) */
     int ndraining;             /* closed connections waiting for their last completion */
     int nlimbo;                /* connections migrating away, waiting for a cancelled read */
 #endif
@@ -196,6 +232,11 @@ struct http_ctx {
     size_t body_len, body_cap, body_limit, discarded;
     http_str chunk;            /* streaming: current chunk, points into conn->in */
     bool want_body;            /* streaming handler is awaiting http_body_ready() */
+    int64_t head_at;           /* ms the request head was complete */
+    uint64_t body_rx;          /* body bytes received (body_min_rate) */
+    int64_t body_wait_ms;      /* ... and time spent waiting for them */
+    int64_t wait_from;         /* start of the current wait */
+    size_t body_counted;       /* bytes of body_cap counted in g_buffered_total */
 
     /* response */
     int err;                   /* nonzero: respond with this status and stop */
@@ -203,10 +244,14 @@ struct http_ctx {
     int open_chunk;            /* offset of the reserved chunk-size field in out, or -1 */
     char* ext;                 /* large buffered response body (heap) */
     size_t ext_len, ext_off;
+    int64_t resp_at;           /* ms the response head was written */
     int xhdr_len;
-    char xhdr[1024];           /* extra response headers from http_set_header() */
+    bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
+    char xhdr[4096];           /* extra response headers from http_set_header() */
 
     /* proxy awareness */
+    ipaddr client_addr;        /* resolved client address (client_addr()), cached... */
+    bool client_known;         /* ... once this is set */
     char client_ip[INET6_ADDRSTRLEN];   /* resolved http_client_ip(), cached */
     bool sse;                  /* response is text/event-stream */
     bool sse_keepalive_due;    /* reactor asks for a keepalive comment */
@@ -260,6 +305,12 @@ cco_task_struct (conn) {
     bool timer_moved;          /* timer detached during migration, re-add on arrival */
     bool fresh;                /* in an inbox, just accepted and not started yet */
     bool in_head;              /* waiting for a request head: on r->live_head */
+    bool reset;                /* close with a reset (SO_LINGER 0): refused by a limit */
+    int ipt;                   /* slot counting it in the per-address table, or -1 */
+    int nreq;                  /* requests served on this connection */
+    int rl_rejects;            /* 429s in a row on this connection */
+    uint64_t rate_acked;       /* response_min_rate: bytes acknowledged at the window start */
+    int64_t rate_at;           /* ... and when that window started */
     bool timed_out, eof, paused, progress, woken, rdhup, linger;
     bool dead;                 /* finished; freed at the end of the loop iteration */
     struct conn* dead_next;
@@ -452,9 +503,12 @@ static http_ctx* ctx_acquire(struct conn* c) {
     return x;
 }
 
+static _Atomic size_t g_buffered_total;   /* bytes reserved by buffered request bodies */
+
 static void ctx_release(struct conn* c) {
     http_ctx* x = c->x;
     if (!x) return;
+    if (x->body_counted) atomic_fetch_sub_explicit(&g_buffered_total, x->body_counted, memory_order_relaxed);
     free(x->body);
     free(x->ext);
     free(x->ws_msg);

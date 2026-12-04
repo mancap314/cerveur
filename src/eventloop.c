@@ -68,7 +68,7 @@ fail:
 #define ACCEPT_ADDR (sizeof(SOCKADDR_STORAGE) + 16)
 #define STATUS_CANCELLED_ ((LONG)0xC0000120)    /* CancelIoEx'd operation */
 
-struct accept_op { OVERLAPPED ov; sock_t s; char addr[2 * ACCEPT_ADDR]; };
+struct accept_op { OVERLAPPED ov; sock_t s; bool parked; char addr[2 * ACCEPT_ADDR]; };
 
 static LPFN_ACCEPTEX g_AcceptEx;
 static LPFN_GETACCEPTEXSOCKADDRS g_GetAcceptExSockaddrs;
@@ -204,18 +204,49 @@ static void kick_done(struct reactor* r, OVERLAPPED* ov) {
     resume_timed(c);
 }
 
+/* Keep an accept operation aside: max_connections reached, or posting it
+   failed (out of sockets or memory), in which case it is retried after
+   ACCEPT_RETRY_MS. It is never dropped: dropping them would leave the server
+   unable to accept once all ACCEPT_OPS had failed once. */
+static void accept_park(struct reactor* r, struct accept_op* op, bool failed) {
+    op->parked = true;
+    r->nparked++;
+    if (failed) {
+        r->accept_retry_at = r->now + ACCEPT_RETRY_MS;
+        LIMSTAT(r, LIM_ACCEPT_ERROR);
+    }
+}
+
 static void accept_post(struct reactor* r, struct accept_op* op) {
     memset(&op->ov, 0, sizeof op->ov);
     op->s = WSASocketW(r->lfamily, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-    if (op->s == BAD_SOCK) return;
+    if (op->s == BAD_SOCK) { accept_park(r, op, true); return; }
     DWORD got = 0;
     if (!g_AcceptEx(r->lfd, op->s, op->addr, 0, ACCEPT_ADDR, ACCEPT_ADDR, &got, &op->ov)
         && WSAGetLastError() != ERROR_IO_PENDING) {
         closesocket(op->s);
         op->s = BAD_SOCK;
+        accept_park(r, op, true);
         return;
     }
     r->naccept++;
+}
+
+/* Post the parked accept operations again once that's possible: after the
+   retry delay, and below 90% of max_connections if they were parked for it. */
+static void accept_resume(struct reactor* r) {
+    if (!r->nparked || r->stopping || r->lfd == BAD_SOCK || r->now < r->accept_retry_at) return;
+    int total = conns_total();
+    if (total >= (r->accept_full ? g_cfg.max_connections - g_cfg.max_connections / 10 : g_cfg.max_connections))
+        return;
+    r->accept_full = false;
+    for (int i = 0; i < ACCEPT_OPS; ++i) {
+        struct accept_op* op = &r->acc[i];
+        if (!op->parked) continue;
+        op->parked = false;
+        r->nparked--;
+        accept_post(r, op);
+    }
 }
 
 /* An AcceptEx completed: set up the connection, deal it out, post another. */
@@ -233,6 +264,11 @@ static void accept_done(struct reactor* r, OVERLAPPED_ENTRY* e) {
         INT lal, ral;
         g_GetAcceptExSockaddrs(op->addr, 0, ACCEPT_ADDR, ACCEPT_ADDR, &la, &lal, &ra, &ral);
         c = conn_new(r, fd, ra);
+        if (c && !conn_admit(r, c)) {           /* its address is at max_connections_per_ip */
+            free(c);
+            c = NULL;
+            sock_set_reset(fd);
+        }
     }
     if (!c) {
         IOSTAT(r, IO_ACCEPT_EMPTY, 1);
@@ -242,7 +278,23 @@ static void accept_done(struct reactor* r, OVERLAPPED_ENTRY* e) {
         struct reactor* home = &g_reactors[r->next_home++ % (unsigned)g_nreactors];
         if (home == r || !hand_off_new(home, c)) conn_start(r, c);
     }
-    if (!r->stopping && r->lfd != BAD_SOCK) accept_post(r, op);
+    if (r->stopping || r->lfd == BAD_SOCK) return;
+    if (conns_total() >= g_cfg.max_connections) {   /* new clients wait in the backlog */
+        if (!r->accept_full) {
+            LIMSTAT(r, LIM_ACCEPT_FULL);
+            /* The other posted AcceptEx operations would keep accepting:
+               cancel them (they complete cancelled and get parked here). One
+               that already took a connection completes normally, so the limit
+               may be passed by up to ACCEPT_OPS - 1. */
+            for (int i = 0; i < ACCEPT_OPS; ++i)
+                if (&r->acc[i] != op && !r->acc[i].parked && r->acc[i].s != BAD_SOCK)
+                    CancelIoEx((HANDLE)r->lfd, &r->acc[i].ov);
+        }
+        r->accept_full = true;
+        accept_park(r, op, false);
+    } else {
+        accept_post(r, op);
+    }
 }
 
 /* Wait up to `timeout` ms (-1: no limit) and handle what completed. */
@@ -297,6 +349,14 @@ static int reactor_open(struct reactor* r) {
     return r->naccept ? 0 : -1;
 }
 
+/* When accepting may resume (parked operations), or INT64_MAX. */
+static int64_t accept_wake_at(const struct reactor* r) {
+    if (!r->nparked) return INT64_MAX;
+    /* Waiting for connections to close: they may close on other reactors,
+       which don't wake this one, so look again regularly. */
+    return r->now < r->accept_retry_at ? r->accept_retry_at : r->now + ACCEPT_RETRY_MS;
+}
+
 #else  /* Linux: epoll */
 
 /* Wait up to `timeout` ms (-1: no limit) and handle what's ready. */
@@ -347,13 +407,37 @@ static int reactor_open(struct reactor* r) {
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->psfd, &pev);
     struct epoll_event jev = {.events = EPOLLIN, .data.ptr = &JOB_TAG};
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->jobfd, &jev);
-    struct epoll_event lev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
     struct epoll_event wev = {.events = EPOLLIN, .data.ptr = &WAKE_TAG};
     struct epoll_event iev = {.events = EPOLLIN, .data.ptr = &INBOX_TAG};
-    epoll_ctl(r->ep, EPOLL_CTL_ADD, r->lfd, &lev);
+    listener_set(r, true);
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->wakefd, &wev);
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->inboxfd, &iev);
     return 0;
+}
+
+/* Put the listener in the epoll set, or take it out (accepting paused). */
+static void listener_set(struct reactor* r, bool on) {
+    if (r->listening == on) return;
+    struct epoll_event ev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
+    epoll_ctl(r->ep, on ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, r->lfd, &ev);
+    r->listening = on;
+}
+
+/* Accept again once that's possible: after the retry delay, and below 90%
+   of this reactor's share of max_connections if it was full. */
+static void accept_resume(struct reactor* r) {
+    if (r->listening || r->stopping || r->now < r->accept_retry_at) return;
+    if (r->accept_full
+        && atomic_load_explicit(&r->active, memory_order_relaxed) >= r->conn_share - r->conn_share / 10)
+        return;
+    r->accept_full = false;
+    listener_set(r, true);
+}
+
+/* When accepting may resume after running out of descriptors, or INT64_MAX
+   (resuming after connections close happens as they close). */
+static int64_t accept_wake_at(const struct reactor* r) {
+    return !r->listening && r->now < r->accept_retry_at ? r->accept_retry_at : INT64_MAX;
 }
 #endif
 
@@ -382,8 +466,13 @@ static void* reactor_run(void* arg) {
            Bounded, in case handlers keep publishing to each other. */
         for (int round = 0; round < 4 && ps_drain(r) > 0; ++round) {}
 
-        /* Sleep until the earliest of: an event, the next deadline, the next tick. */
+        accept_resume(r);
+
+        /* Sleep until the earliest of: an event, the next deadline, the next
+           tick, the time accepting may resume. */
         int64_t wake_at = balancing ? r->next_tick : INT64_MAX;
+        int64_t aw = accept_wake_at(r);
+        if (aw < wake_at) wake_at = aw;
         for (dlink* L = first_list(r); L; L = next_list(r, L))
             if (!dlink_empty(L) && conn_of(L->next)->deadline < wake_at)
                 wake_at = conn_of(L->next)->deadline;
@@ -491,6 +580,14 @@ static int format_stats(char* buf, size_t cap, const struct reactor* self) {
                         atomic_load_explicit(&r->migrated_in, memory_order_relaxed),
                         atomic_load_explicit(&r->migrated_out, memory_order_relaxed));
     }
+    if ((size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "limits");
+    for (int k = 0; k < LIM_N && (size_t)len < cap; ++k) {
+        long sum = 0;
+        for (int i = 0; i < g_nreactors; ++i)
+            sum += atomic_load_explicit(&g_reactors[i].lim[k], memory_order_relaxed);
+        len += snprintf(buf + len, cap - (size_t)len, " %s=%ld", lim_names[k], sum);
+    }
+    if ((size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "\n");
 #ifdef IO_STATS
     if ((size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "io");
     for (int k = 0; k < IO_NSTATS && (size_t)len < cap; ++k) {

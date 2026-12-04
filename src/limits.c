@@ -1,0 +1,230 @@
+/*
+ * src/limits.c - limits against resource exhaustion: connections and request
+ * rates per client address, minimum transfer rates.
+ *
+ * Part of server.c, which includes the files in src/ in order; not compiled
+ * on its own. SPDX-License-Identifier: MIT
+ */
+/* ======================================================================== */
+/* Per-address table                                                        */
+/* ======================================================================== */
+/*
+ * One table shared by every reactor counts each client address's open
+ * connections (max_connections_per_ip) and holds its rate-limit state
+ * (rate_limit, and each route's own limit, in separate entries).
+ *
+ *   - Fixed size (IPT_STRIPES x IPT_WAYS entries, about 3 MB), allocated only
+ *     if a per-address limit is configured. It never grows, so a flood of
+ *     addresses can't make it use more memory.
+ *   - Split into stripes, each with its own lock, so reactors rarely contend.
+ *     Connection counts change only on accept and close; the rate limit takes
+ *     one lock per request, and only when it's turned on.
+ *   - An address has a fixed set of IPT_PROBES slots in its stripe. A new one
+ *     takes a free slot, or replaces the least recently used entry that holds
+ *     nothing (no connections, rate state back to neutral). If every slot is
+ *     busy the address isn't tracked and is let through: counted as
+ *     address_table_full, while max_connections still bounds the total.
+ *   - IPv6 addresses are grouped by ipv6_prefix (/64 by default): one client
+ *     usually owns a whole /64.
+ */
+#define IPT_STRIPES 256
+#define IPT_WAYS    256
+#define IPT_PROBES  8
+
+struct ipt_entry {
+    ipaddr key;
+    uint16_t scope;            /* 0: connections and the server-wide rate; n: route n - 1 */
+    bool used;
+    int conns;                 /* open connections from this address */
+    int64_t tat_us;            /* GCRA "theoretical arrival time" of the next request */
+    int64_t last_ms;           /* last use, to pick which entry to replace */
+};
+struct ipt_stripe {
+    pthread_mutex_t mu;
+    struct ipt_entry e[IPT_WAYS];
+};
+static struct ipt_stripe* g_ipt;   /* NULL: no per-address limit configured */
+
+static bool ipt_needed(const http_route* routes) {
+    if (g_cfg.max_connections_per_ip > 0 || g_cfg.rate_limit > 0) return true;
+    for (const http_route* rt = routes; rt && rt->pattern; ++rt)
+        if (rt->rate_limit > 0) return true;
+    return false;
+}
+
+static bool ipt_init(void) {
+    g_ipt = calloc(IPT_STRIPES, sizeof *g_ipt);
+    if (!g_ipt) return false;
+    for (int i = 0; i < IPT_STRIPES; ++i) pthread_mutex_init(&g_ipt[i].mu, NULL);
+    return true;
+}
+
+static void ipt_free(void) {
+    if (!g_ipt) return;
+    for (int i = 0; i < IPT_STRIPES; ++i) pthread_mutex_destroy(&g_ipt[i].mu);
+    free(g_ipt);
+    g_ipt = NULL;
+}
+
+/* The key an address is counted under: IPv6 cut to its prefix. */
+static void ip_group(const ipaddr* a, ipaddr* out) {
+    *out = *a;
+    if (ip_is_v4(a)) return;
+    int bits = g_cfg.ipv6_prefix;
+    for (int i = 0; i < 16; ++i, bits -= 8) {
+        if (bits >= 8) continue;
+        out->b[i] &= bits <= 0 ? 0 : (uint8_t)(0xFF << (8 - bits));
+    }
+}
+
+static uint32_t ipt_hash(const ipaddr* k, int scope) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 16; ++i) h = (h ^ k->b[i]) * 16777619u;
+    h = (h ^ (uint32_t)scope) * 16777619u;
+    return h ^ (h >> 15);
+}
+
+/* The entry for (k, scope) in its stripe (locked by the caller), claiming a
+   slot for a new one. NULL if all of its slots are busy. */
+static struct ipt_entry* ipt_slot(struct ipt_stripe* st, uint32_t h, const ipaddr* k, int scope,
+                                  int64_t now_ms) {
+    struct ipt_entry* victim = NULL;
+    int start = (int)((h >> 8) % IPT_WAYS);
+    for (int i = 0; i < IPT_PROBES; ++i) {
+        struct ipt_entry* e = &st->e[(start + i) % IPT_WAYS];
+        if (e->used && e->scope == scope && memcmp(&e->key, k, sizeof *k) == 0) {
+            e->last_ms = now_ms;
+            return e;
+        }
+        bool free_slot = !e->used || (e->conns == 0 && e->tat_us <= now_ms * 1000);
+        if (free_slot && (!victim || !e->used || (victim->used && e->last_ms < victim->last_ms)))
+            victim = e;
+    }
+    if (!victim) return NULL;
+    *victim = (struct ipt_entry){.key = *k, .scope = (uint16_t)scope, .used = true, .last_ms = now_ms};
+    return victim;
+}
+
+enum { IPT_UNTRACKED = -1, IPT_REFUSED = -2 };
+
+/* Count a new connection from `a`. Returns its slot (for ipt_conn_release),
+   IPT_UNTRACKED, or IPT_REFUSED if the address is at its limit. */
+static int ipt_conn_acquire(struct reactor* r, const ipaddr* a) {
+    if (!g_ipt || g_cfg.max_connections_per_ip <= 0) return IPT_UNTRACKED;
+    ipaddr k;
+    ip_group(a, &k);
+    uint32_t h = ipt_hash(&k, 0);
+    struct ipt_stripe* st = &g_ipt[h % IPT_STRIPES];
+    pthread_mutex_lock(&st->mu);
+    struct ipt_entry* e = ipt_slot(st, h, &k, 0, r->now);
+    int idx = IPT_UNTRACKED;
+    if (e && e->conns >= g_cfg.max_connections_per_ip) {
+        idx = IPT_REFUSED;
+    } else if (e) {
+        e->conns++;
+        idx = (int)(st - g_ipt) * IPT_WAYS + (int)(e - st->e);
+    }
+    pthread_mutex_unlock(&st->mu);
+    if (!e) LIMSTAT(r, LIM_TABLE_FULL);
+    else if (idx == IPT_REFUSED) LIMSTAT(r, LIM_PER_IP);
+    return idx;
+}
+
+/* A counted connection closed (any thread). An entry with connections is
+   never replaced, so the slot is still the address's. */
+static void ipt_conn_release(int idx) {
+    if (idx < 0 || !g_ipt) return;
+    struct ipt_stripe* st = &g_ipt[idx / IPT_WAYS];
+    pthread_mutex_lock(&st->mu);
+    st->e[idx % IPT_WAYS].conns--;
+    pthread_mutex_unlock(&st->mu);
+}
+
+/* GCRA: one more request from `a` in `scope`, allowed at `rate` per second
+   with bursts of `burst`. Returns 0 if allowed, else the ms until it would be. */
+static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate, int burst) {
+    if (!g_ipt || rate <= 0) return 0;
+    if (burst < 1) burst = 1;
+    ipaddr k;
+    ip_group(a, &k);
+    uint32_t h = ipt_hash(&k, scope);
+    struct ipt_stripe* st = &g_ipt[h % IPT_STRIPES];
+    int64_t now_us = r->now * 1000, T = 1000000 / rate, wait_us = 0;
+    if (T < 1) T = 1;
+    pthread_mutex_lock(&st->mu);
+    struct ipt_entry* e = ipt_slot(st, h, &k, scope, r->now);
+    if (e) {
+        int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + T;
+        if (tat - now_us <= T * burst) e->tat_us = tat;
+        else wait_us = tat - now_us - T * burst;
+    }
+    pthread_mutex_unlock(&st->mu);
+    if (!e) LIMSTAT(r, LIM_TABLE_FULL);
+    return wait_us ? (wait_us + 999) / 1000 : 0;
+}
+
+/* ======================================================================== */
+/* Per-request checks                                                       */
+/* ======================================================================== */
+
+/* Rate limits, server-wide (route == NULL, before routing, so 404s count too)
+   or a route's own. Over the limit: 429 with Retry-After, without reading the
+   body; after 10 in a row the connection is closed. */
+static void rate_limit_check(http_ctx* x, const http_route* route) {
+    struct conn* c = x->c;
+    int64_t wait = route
+        ? ipt_rate(c->r, client_addr(x), (int)(route - g_routes) + 1, route->rate_limit,
+                   route->rate_burst ? route->rate_burst : g_cfg.rate_burst)
+        : ipt_rate(c->r, client_addr(x), 0, g_cfg.rate_limit, g_cfg.rate_burst);
+    if (!wait) {
+        c->rl_rejects = 0;
+        return;
+    }
+    LIMSTAT(c->r, LIM_RATE);
+    x->err = 429;
+    char secs[24];
+    fmt_to(secs, sizeof secs, "%d", (int)((wait + 999) / 1000));
+    http_set_header(x, "Retry-After", secs);
+    x->body_mode = BODY_DISCARD;
+    if (x->content_length > 0 || x->chunked) x->close = true;    /* not worth reading */
+    if (++c->rl_rejects >= 10) x->close = true;
+}
+
+/* Request body bytes arrived: 0, or 408 if the body comes in too slowly.
+   The rate counts only the time spent waiting for the client, so a streaming
+   handler that consumes slowly doesn't count against it. */
+static int body_too_slow(http_ctx* x) {
+    struct reactor* r = x->c->r;
+    if (g_cfg.body_timeout_ms && x->body_mode == BODY_BUFFER
+        && r->now - x->head_at > g_cfg.body_timeout_ms) {
+        LIMSTAT(r, LIM_BODY_TIMEOUT);
+        return 408;
+    }
+    if (g_cfg.body_min_rate && x->body_wait_ms > g_cfg.min_rate_grace_ms
+        && x->body_rx * 1000 < (uint64_t)g_cfg.body_min_rate * (uint64_t)x->body_wait_ms) {
+        LIMSTAT(r, LIM_SLOW_BODY);
+        return 408;
+    }
+    return 0;
+}
+
+/* A response is being sent and the connection's deadline expired: keep it?
+   Measured on bytes the peer acknowledged (sent minus what the kernel still
+   holds), over the window since the last check. */
+static bool response_still_moving(struct reactor* r, struct conn* c, http_ctx* x) {
+    int kq = sock_outq(c->fd, c->tx_total);
+    if (kq < 0) kq = 0;
+    int64_t acked = (int64_t)(c->tx_total - (uint64_t)kq);
+    int64_t moved = acked - (int64_t)c->rate_acked, window = r->now - c->rate_at;
+    if (moved < 0) moved = 0;
+    if (moved) c->rate_acked = (uint64_t)acked;
+    c->rate_at = r->now;
+    if (!moved && r->now - c->last_tx >= g_cfg.idle_timeout_ms)
+        return false;                                       /* client stopped reading */
+    if (g_cfg.response_min_rate && window > 0 && r->now - x->resp_at >= g_cfg.min_rate_grace_ms
+        && moved * 1000 < (int64_t)g_cfg.response_min_rate * window) {
+        LIMSTAT(r, LIM_SLOW_RESPONSE);
+        return false;
+    }
+    return true;
+}

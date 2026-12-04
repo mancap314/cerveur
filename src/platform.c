@@ -143,6 +143,13 @@ static inline void sleep_ms(long ms) {
 }
 #endif
 
+/* Make close() reset the connection (RST) instead of a graceful FIN: for
+   connections refused by a limit, so no TIME_WAIT is left on our side. */
+static void sock_set_reset(sock_t s) {
+    struct linger l = {1, 0};
+    setsockopt(s, SOL_SOCKET, SO_LINGER, (const char*)&l, sizeof l);
+}
+
 /* First occurrence of needle in hay (memmem isn't available everywhere). */
 static const void* mem_find(const void* hay, size_t n, const void* needle, size_t m) {
     const char* h = hay;

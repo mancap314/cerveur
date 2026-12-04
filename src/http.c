@@ -72,6 +72,18 @@ static int on_headers_complete(llhttp_t* p) {
     return HPE_PAUSED;          /* stop here: route before touching the body */
 }
 
+/* Reserve `more` bytes of buffered body against max_buffered_total. */
+static bool body_reserve(http_ctx* x, size_t more) {
+    size_t total = atomic_fetch_add_explicit(&g_buffered_total, more, memory_order_relaxed) + more;
+    if (g_cfg.max_buffered_total && total > g_cfg.max_buffered_total) {
+        atomic_fetch_sub_explicit(&g_buffered_total, more, memory_order_relaxed);
+        LIMSTAT(x->c->r, LIM_BODY_MEMORY);
+        return false;
+    }
+    x->body_counted += more;
+    return true;
+}
+
 static int on_body(llhttp_t* p, const char* at, size_t n) {
     http_ctx* x = parser_ctx(p);
     if (n == 0) return 0;       /* llhttp reports empty spans when resumed without input */
@@ -85,6 +97,7 @@ static int on_body(llhttp_t* p, const char* at, size_t n) {
             size_t cap = x->body_cap ? x->body_cap * 2 : 4096;
             while (cap < x->body_len + n) cap *= 2;
             if (cap > x->body_limit) cap = x->body_limit;
+            if (!body_reserve(x, cap - x->body_cap)) { x->err = 503; return -1; }
             char* b = realloc(x->body, cap);
             if (!b) { x->err = 500; return -1; }
             x->body = b;
@@ -518,6 +531,20 @@ void http_set_header(http_ctx* x, const char* name, const char* value) {
     int n = fmt_to(x->xhdr + x->xhdr_len, sizeof x->xhdr - (size_t)x->xhdr_len,
                    "%s: %s\r\n", name, value);
     if (n > 0 && x->xhdr_len + n < (int)sizeof x->xhdr) x->xhdr_len += n;
+    else if (n > 0) x->xhdr_overflow = true;    /* never send a response missing a header */
+}
+
+/* A header didn't fit (http_set_header): answer 500 instead of the response
+   the handler meant to send. True if that happened (the response is done). */
+static bool headers_overflowed(http_ctx* x) {
+    if (!x->xhdr_overflow || x->head_sent) return false;
+    x->xhdr_overflow = false;
+    x->xhdr_len = 0;
+    x->close = true;
+    LIMSTAT(x->c->r, LIM_HEADERS_OVERFLOW);
+    static const char msg[] = "internal server error: response headers too large\n";
+    http_respond(x, 500, "text/plain", msg, sizeof msg - 1);
+    return true;
 }
 
 /* Status line + headers. content_length < 0 means a streamed body. */
@@ -528,6 +555,10 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     if (streamed && !x->chunked_out) x->close = true;   /* HTTP/1.0: body ends at close */
     bool keep = x->keep_alive && !x->close;
 
+    struct conn* c = x->c;
+    x->resp_at = c->r->now;                    /* response_min_rate: its window starts */
+    c->rate_acked = c->tx_total;
+    c->rate_at = c->r->now;
     out_compact(x);
     char* p = x->out + x->out_len;
     size_t cap = OUT_CAP - (size_t)x->out_len;
@@ -552,7 +583,7 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
 }
 
 void http_respond(http_ctx* x, int status, const char* ctype, const void* body, size_t len) {
-    if (x->head_sent) return;
+    if (x->head_sent || headers_overflowed(x)) return;
     write_head(x, status, ctype, (int64_t)len);
     x->ended = true;
     if (x->is_head || len == 0) return;
@@ -580,6 +611,7 @@ void http_respondf(http_ctx* x, int status, const char* ctype, const char* fmt, 
 }
 
 void http_start(http_ctx* x, int status, const char* ctype) {
+    if (headers_overflowed(x)) return;          /* (ended: later sends are dropped) */
     write_head(x, status, ctype, -1);
 }
 
@@ -765,6 +797,9 @@ static void respond_error(http_ctx* x) {
     switch (x->err) {
     case 404: msg = "not found\n"; break;
     case 405: msg = "method not allowed\n"; break;
+    case 408: msg = "request timeout: the request body came in too slowly\n"; break;
+    case 429: msg = "too many requests\n"; break;
+    case 503: msg = "service unavailable: too many uploads in progress, try again\n"; break;
     case 413: msg = "request body too large\n"; break;
     case 431: msg = "request headers too large\n"; break;
     case 426: msg = "this endpoint requires a WebSocket upgrade\n"; break;
@@ -772,7 +807,9 @@ static void respond_error(http_ctx* x) {
     default:  msg = "bad request\n"; break;
     }
     if (!x->head_sent) {
-        if (x->err != 405 && x->err != 426) x->xhdr_len = 0;  /* keep Allow / Upgrade headers */
+        if (x->err == 503) http_set_header(x, "Retry-After", "1");
+        else if (x->err != 405 && x->err != 426 && x->err != 429)
+            x->xhdr_len = 0;    /* keep only Allow / Upgrade / Retry-After headers */
         http_respond(x, x->err, "text/plain", msg, strlen(msg));
     } else {
         x->close = true;        /* a response was already under way: cut it off */
@@ -859,6 +896,15 @@ static void dispatch(http_ctx* x) {
         if (x->content_length > (int64_t)x->body_limit) {
             x->err = 413;                       /* reject before reading anything */
             x->close = true;                    /* the body isn't worth draining */
+            x->body_mode = BODY_DISCARD;
+            return;
+        }
+        if (x->content_length > 0 && g_cfg.max_buffered_total
+            && atomic_load_explicit(&g_buffered_total, memory_order_relaxed) + (size_t)x->content_length
+               > g_cfg.max_buffered_total) {
+            LIMSTAT(x->c->r, LIM_BODY_MEMORY);
+            x->err = 503;                       /* too many uploads in memory: come back later */
+            x->close = true;
             x->body_mode = BODY_DISCARD;
             return;
         }

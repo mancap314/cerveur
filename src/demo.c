@@ -335,6 +335,31 @@ static void h_stats(http_ctx* x) {
     http_respond(x, 200, "text/plain", buf, (size_t)n);
 }
 
+/* GET /big?kb=N - a buffered response of N KB (default 1024): for testing
+   clients that read slowly (response_min_rate). */
+static void h_big(http_ctx* x) {
+    char buf[32];
+    long kb = http_query(x, "kb", buf, sizeof buf) ? atol(buf) : 1024;
+    if (kb < 1 || kb > 256 * 1024) kb = 1024;
+    char* body = malloc((size_t)kb * 1024);
+    if (!body) { http_respond(x, 503, "text/plain", "no memory\n", 10); return; }
+    memset(body, 'x', (size_t)kb * 1024);
+    http_respond(x, 200, "application/octet-stream", body, (size_t)kb * 1024);   /* copies it */
+    free(body);
+}
+
+/* GET /headers?n=N - sets N custom headers: past what fits, the response
+   becomes a 500 rather than going out without some of them. */
+static void h_headers(http_ctx* x) {
+    char buf[32], name[32];
+    long n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 10;
+    for (long i = 0; i < n && i < 10000; ++i) {
+        snprintf(name, sizeof name, "X-Demo-%ld", i);
+        http_set_header(x, name, "a value long enough to fill the header buffer fast");
+    }
+    http_respondf(x, 200, "text/plain", "%ld headers\n", n);
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
     int64_t end = now_ns() + WORK_US * 1000;
@@ -363,6 +388,10 @@ static const http_route app_routes[] = {
     {"GET",  "/whoami",       .handle = h_whoami},
     {"GET",  "/stats",        .handle = h_stats},
     {"GET",  "/work",         .handle = h_work},
+    {"GET",  "/big",          .handle = h_big},
+    {"GET",  "/headers",      .handle = h_headers},
+    /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
+    {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {0},
 };
 #endif /* SERVER_NO_MAIN */

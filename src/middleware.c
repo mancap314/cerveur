@@ -25,27 +25,33 @@ static bool request_id_valid(http_str v) {
    with no shared state between reactors. */
 static void request_id_make(http_ctx* x) {
     if (x->request_id[0]) return;
-    http_str in = http_header_get(x, "x-request-id");
-    if (in.ptr && ip_trusted(&x->c->peer) && request_id_valid(in)) {
-        memcpy(x->request_id, in.ptr, in.len);
-        x->request_id[in.len] = 0;
-        return;
+    if (ip_trusted(&x->c->peer)) {              /* (only a proxy's is kept: look only then) */
+        http_str in = http_header_get(x, "x-request-id");
+        if (in.ptr && request_id_valid(in)) {
+            memcpy(x->request_id, in.ptr, in.len);
+            x->request_id[in.len] = 0;
+            return;
+        }
     }
-    struct reactor* r = x->c->r;
     static const char hex[] = "0123456789abcdef";
-    char* p = x->request_id;                    /* "%08x-%x-%llx", written directly */
-    for (int s = 28; s >= 0; s -= 4) *p++ = hex[g_boot_id >> s & 15];
-    *p++ = '-';
-    unsigned id = (unsigned)r->id;
-    int s = 28;
-    while (s > 0 && !(id >> s & 15)) s -= 4;
-    for (; s >= 0; s -= 4) *p++ = hex[id >> s & 15];
-    *p++ = '-';
-    uint64_t seq = ++r->reqid_seq;
-    s = 60;
-    while (s > 0 && !(seq >> s & 15)) s -= 4;
-    for (; s >= 0; s -= 4) *p++ = hex[seq >> s & 15];
-    *p = 0;
+    struct reactor* r = x->c->r;
+    if (!r->reqid_prefix_len) {                 /* "<process>-<reactor>-", once per reactor */
+        char* p = r->reqid_prefix;
+        for (int s = 28; s >= 0; s -= 4) *p++ = hex[g_boot_id >> s & 15];
+        *p++ = '-';
+        unsigned id = (unsigned)r->id;
+        int s = 28;
+        while (s > 0 && !(id >> s & 15)) s -= 4;
+        for (; s >= 0; s -= 4) *p++ = hex[id >> s & 15];
+        *p++ = '-';
+        r->reqid_prefix_len = (int)(p - r->reqid_prefix);
+    }
+    memcpy(x->request_id, r->reqid_prefix, sizeof r->reqid_prefix);
+    char* p = x->request_id + r->reqid_prefix_len;
+    uint64_t seq = ++r->reqid_seq;              /* then the sequence number, in hex */
+    int digits = (67 - __builtin_clzll(seq)) / 4;
+    for (int d = digits - 1; d >= 0; --d, seq >>= 4) p[d] = hex[seq & 15];
+    p[digits] = 0;
 }
 
 http_hook_result http_request_id_before(http_ctx* x) {
@@ -56,7 +62,7 @@ http_hook_result http_request_id_before(http_ctx* x) {
 void http_request_id_head(http_ctx* x, int status) {
     (void)status;
     request_id_make(x);                         /* (error responses skip `before`) */
-    http_set_header(x, "X-Request-Id", x->request_id);
+    set_header_lit(x, "X-Request-Id", x->request_id);
 }
 
 const char* http_request_id(const http_ctx* x) { return x->request_id; }
@@ -117,12 +123,13 @@ void http_cors_head(http_ctx* x, int status) {
 void http_security_head(http_ctx* x, int status) {
     (void)status;
     const http_security_options* o = http_hook_arg(x);
-    http_set_header(x, "X-Content-Type-Options", "nosniff");
-    http_set_header(x, "Referrer-Policy", o && o->referrer_policy ? o->referrer_policy
-                                                                  : "strict-origin-when-cross-origin");
-    http_set_header(x, "X-Frame-Options", o && o->frame_options ? o->frame_options : "DENY");
+    set_header_lits(x, "X-Content-Type-Options", "nosniff");
+    if (o && o->referrer_policy) set_header_lit(x, "Referrer-Policy", o->referrer_policy);
+    else set_header_lits(x, "Referrer-Policy", "strict-origin-when-cross-origin");
+    if (o && o->frame_options) set_header_lit(x, "X-Frame-Options", o->frame_options);
+    else set_header_lits(x, "X-Frame-Options", "DENY");
     if (o && o->content_security_policy)
-        http_set_header(x, "Content-Security-Policy", o->content_security_policy);
+        set_header_lit(x, "Content-Security-Policy", o->content_security_policy);
     if (o && o->hsts_max_age > 0 && strcmp(http_scheme(x), "https") == 0) {
         char v[64];
         fmt_to(v, sizeof v, "max-age=%d%s", o->hsts_max_age,

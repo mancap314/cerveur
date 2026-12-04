@@ -182,6 +182,8 @@ struct reactor {
 
     int64_t next_tick, tick_wall_ns, tick_cpu_ns;
     uint64_t reqid_seq;        /* HTTP_REQUEST_ID_HOOKS: requests numbered per reactor */
+    char reqid_prefix[20];     /* ... after "<process>-<reactor>-" */
+    int reqid_prefix_len;
 
     sock_t psfd;               /* wake-up handle: subscribers here have mail */
     pthread_mutex_t wq_lock;   /* pub/sub wake queue: any thread pushes, we drain */

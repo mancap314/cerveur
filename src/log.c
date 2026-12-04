@@ -239,17 +239,19 @@ static const char lo_digits[] =
     "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 static void lo_uint(log_out* o, uint64_t v) {
-    char t[24];
-    int i = (int)sizeof t;
+    int n = 1;                                  /* digits: written straight into the line */
+    for (uint64_t t = v; t >= 10; t /= 10) ++n;
+    if (o->cap - o->n < (size_t)n) return;
+    char* end = o->p + o->n + n;
+    o->n += (size_t)n;
     while (v >= 100) {
         unsigned d = (unsigned)(v % 100) * 2;
         v /= 100;
-        t[--i] = lo_digits[d + 1];
-        t[--i] = lo_digits[d];
+        *--end = lo_digits[d + 1];
+        *--end = lo_digits[d];
     }
-    if (v >= 10) { t[--i] = lo_digits[v * 2 + 1]; t[--i] = lo_digits[v * 2]; }
-    else t[--i] = (char)('0' + v);
-    lo_put(o, t + i, sizeof t - (size_t)i);
+    if (v >= 10) { *--end = lo_digits[v * 2 + 1]; *--end = lo_digits[v * 2]; }
+    else *--end = (char)('0' + v);
 }
 static void lo_int(log_out* o, int64_t v) {
     if (v < 0) { lo_lit(o, "-"); v = -v; }

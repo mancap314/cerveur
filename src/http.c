@@ -558,9 +558,9 @@ static void out_compact(http_ctx* x) {
     x->out_off = 0;
 }
 
-void http_set_header(http_ctx* x, const char* name, const char* value) {
+static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* value, size_t vl) {
     if (x->head_sent) return;
-    size_t nl = strlen(name), vl = strlen(value), need = nl + vl + 4;     /* "name: value\r\n" */
+    size_t need = nl + vl + 4;                  /* "name: value\r\n" */
     if ((size_t)x->xhdr_len + need >= sizeof x->xhdr) {
         x->xhdr_overflow = true;                /* never send a response missing a header */
         return;
@@ -573,6 +573,13 @@ void http_set_header(http_ctx* x, const char* name, const char* value) {
     p[nl + 2 + vl] = '\r';
     p[nl + 3 + vl] = '\n';
     x->xhdr_len += (int)need;
+}
+/* With a literal name (and value): lengths known when compiling. */
+#define set_header_lit(x, name, value) set_header_n(x, name, sizeof name - 1, value, strlen(value))
+#define set_header_lits(x, name, value) set_header_n(x, name, sizeof name - 1, value, sizeof value - 1)
+
+void http_set_header(http_ctx* x, const char* name, const char* value) {
+    set_header_n(x, name, strlen(name), value, strlen(value));
 }
 
 /* A header didn't fit (http_set_header): answer 500 instead of the response

@@ -98,7 +98,10 @@ static int conn_run(struct conn* c) {
             set_phase_head(c, true);
             while (!(x && x->head_done)) {
                 if (c->in_off < c->in_len) {
-                    if (!x && !(x = c->x = ctx_acquire(c))) cco_return;
+                    if (!x && !(x = c->x = ctx_acquire(c))) {
+                        log_event(c->r, HTTP_LOG_ERROR, "oom-ctx", "out of memory for a request context: connection closed");
+                        cco_return;
+                    }
                     if (feed(c) < 0) break;             /* malformed: x->err set */
                     continue;
                 }
@@ -110,6 +113,7 @@ static int conn_run(struct conn* c) {
             }
             atomic_fetch_add_explicit(&c->r->requests, 1, memory_order_relaxed);
             set_phase_head(c, false);           /* from now on: idle timeout */
+            MADD(c->r->head_hist[hist_bucket((c->r->now_ns - x->start_ns) / 1000)], 1);
             x->head_at = c->r->now;
             if (g_cfg.max_requests_per_connection && ++c->nreq >= g_cfg.max_requests_per_connection) {
                 x->close = true;                /* the last one: Connection: close */
@@ -169,7 +173,12 @@ static int conn_run(struct conn* c) {
                 /* Streaming: resume the handler; whenever it waits, do the I/O
                    it's waiting for (parse more body, or flush output). Timers
                    wake it through c->woken. */
-                if (!task_start(c, x->route->stream)) { x->err = 500; respond_error(x); goto flush_response; }
+                if (!task_start(c, x->route->stream)) {
+                    log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a handler's task: 500");
+                    x->err = 500;
+                    respond_error(x);
+                    goto flush_response;
+                }
                 for (;;) {
                     x->want_body = x->want_write = false;
                     if (c->task_fn(c->task) == cco_DONE) break;
@@ -226,7 +235,10 @@ static int conn_run(struct conn* c) {
                    answering pings and running the close handshake. */
                 int st = ws_handshake(x);
                 if (st) { x->err = st; x->close = true; respond_error(x); goto flush_response; }
-                if (!task_start(c, x->route->websocket)) cco_return;
+                if (!task_start(c, x->route->websocket)) {
+                    log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a handler's task: 500");
+                    cco_return;
+                }
                 for (;;) {
                     x->want_ws = x->want_write = false;
                     if (c->task_fn(c->task) == cco_DONE) break;
@@ -366,6 +378,7 @@ static int conn_run(struct conn* c) {
         }
         heap_remove(c->r, c);
         dlink_remove(&c->link);
+        MADD(c->r->closed, 1);
         ipt_conn_release(c->ipt);
         c->ipt = IPT_UNTRACKED;
         if (c->reset) sock_set_reset(c->fd);

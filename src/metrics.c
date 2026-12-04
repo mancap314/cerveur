@@ -91,12 +91,6 @@ static void metrics_free(void) {
 }
 
 
-static int hist_bucket(int64_t us) {
-    if (us < 50) return 0;
-    uint64_t q = (uint64_t)us / 50;
-    int b = 64 - __builtin_clzll(q);            /* le = 50 us * 2^b */
-    return b < HIST_N - 1 ? b : HIST_N - 1;
-}
 
 static const char* const outcome_names[NOUTCOMES] = {"ok", "rejected", "timeout", "client_gone",
                                                      "too_slow", "limit", "shutdown"};
@@ -120,6 +114,10 @@ static void request_done(struct conn* c, http_ctx* x, int outcome) {
     MADD(s->hist[hist_bucket(dur_us)], 1);
     MADD(s->sum_us, (uint64_t)dur_us);
     if (log_on(LOG_ACCESS)) log_access(c, x, outcome_names[outcome], dur_us);
+    if (outcome > OUT_REJECTED && HTTP_LOG_DEBUG <= g_cfg.log_level)
+        log_event(r, HTTP_LOG_DEBUG, outcome_names[outcome], "request ended early (%s) after %lld ms: %.*s %.*s",
+                  outcome_names[outcome], (long long)(dur_us / 1000), (int)x->method.len,
+                  x->method.ptr ? x->method.ptr : "", (int)x->path.len, x->path.ptr ? x->path.ptr : "");
     if (x->nhooks) hooks_after(c, x, outcome_names[outcome], dur_us);
 }
 
@@ -230,6 +228,36 @@ size_t http_metrics_write(char* buf, size_t cap) {
               (unsigned long long)atomic_load(&g_ps_published), (unsigned long long)atomic_load(&g_ps_delivered),
               (unsigned long long)atomic_load(&g_ps_dropped), (unsigned long long)atomic_load(&g_jobs_submitted),
               atomic_load(&g_pool.busy), (unsigned long long)atomic_load(&g_log.dropped));
+    /* histograms that aren't per route */
+    static const struct { const char* name; const char* help; size_t off; } hists[] = {
+        {"cerveur_request_head_seconds", "From a request's first byte to its complete head.",
+         offsetof(struct reactor, head_hist)},
+        {"cerveur_job_queue_wait_seconds", "How long blocking jobs waited for a worker.",
+         offsetof(struct reactor, job_wait_hist)},
+    };
+    for (size_t k = 0; k < sizeof hists / sizeof hists[0]; ++k) {
+        uint64_t h[HIST_N] = {0}, cum = 0;
+        for (int i = 0; i < g_nreactors; ++i) {
+            const _Atomic uint64_t* a = (const _Atomic uint64_t*)((const char*)&g_reactors[i] + hists[k].off);
+            for (int b = 0; b < HIST_N; ++b) h[b] += atomic_load_explicit(&a[b], memory_order_relaxed);
+        }
+        mo_printf(&o, "# HELP %s %s\n# TYPE %s histogram\n", hists[k].name, hists[k].help, hists[k].name);
+        for (int b = 0; b < HIST_N; ++b) {
+            cum += h[b];
+            if (b == HIST_N - 1) mo_printf(&o, "%s_bucket{le=\"+Inf\"} %llu\n", hists[k].name, (unsigned long long)cum);
+            else mo_printf(&o, "%s_bucket{le=\"%g\"} %llu\n", hists[k].name, 50e-6 * (double)(1ull << b),
+                           (unsigned long long)cum);
+        }
+        mo_printf(&o, "%s_count %llu\n", hists[k].name, (unsigned long long)cum);
+    }
+    mo_printf(&o, "# TYPE cerveur_connections_closed_total counter\ncerveur_connections_closed_total %llu\n"
+                  "# TYPE cerveur_jobs_finished_total counter\ncerveur_jobs_finished_total %llu\n"
+                  "# TYPE cerveur_jobs_queued gauge\ncerveur_jobs_queued %d\n"
+                  "# TYPE cerveur_pubsub_topics gauge\ncerveur_pubsub_topics %lld\n"
+                  "# TYPE cerveur_pubsub_subscriptions gauge\ncerveur_pubsub_subscriptions %lld\n",
+              (unsigned long long)SUM_R(closed), (unsigned long long)SUM_R(jobs_finished),
+              atomic_load(&g_pool.queued_now), (long long)atomic_load(&g_ps_topics),
+              (long long)atomic_load(&g_ps_subscriptions));
     mo_printf(&o, "# TYPE cerveur_reactor_load_ratio gauge\n");
     for (int i = 0; i < g_nreactors; ++i)
         mo_printf(&o, "cerveur_reactor_load_ratio{reactor=\"%d\"} %.3f\n", i,

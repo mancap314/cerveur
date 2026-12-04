@@ -165,7 +165,11 @@ static void accept_all(struct reactor* r) {
             continue;                           /* that connection failed (ECONNABORTED, ...) */
         }
         struct conn* c = conn_new(r, fd, (struct sockaddr*)&sa);
-        if (!c) { sock_close(fd); continue; }
+        if (!c) {
+            log_event(r, HTTP_LOG_ERROR, "oom-conn", "out of memory for a new connection: closed");
+            sock_close(fd);
+            continue;
+        }
         if (!conn_admit(r, c)) {
             sock_set_reset(fd);
             sock_close(fd);

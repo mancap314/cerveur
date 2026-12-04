@@ -118,12 +118,16 @@ static const char* const lim_names[LIM_N] = {
 };
 struct reactor;
 static void lim_note(struct reactor* r, int k);    /* src/log.c: count it, and log it */
+/* src/log.c: an error-log line, rate-limited per reactor and key (r NULL off the reactors) */
+static void log_event(struct reactor* r, int level, const void* key, const char* fmt, ...) HTTP_PRINTF(4, 5);
 #define LIMSTAT(r, k) lim_note(r, k)
 
 /* Metrics counters: one writer per field (its reactor), so no read-modify-write. */
 #define MADD(var, n) atomic_store_explicit(&(var), atomic_load_explicit(&(var), memory_order_relaxed) + (n), \
                                            memory_order_relaxed)
 static _Atomic uint64_t g_ps_published, g_ps_delivered, g_ps_dropped, g_jobs_submitted;   /* any thread */
+static _Atomic int64_t g_ps_topics, g_ps_subscriptions;                  /* gauges, any thread */
+
 static _Atomic bool g_ready;                /* /readyz: serving, and not shutting down */
 
 /* Per-reactor log buffers (src/log.c) and message rate limiting. */
@@ -147,6 +151,14 @@ struct route_stats {
     _Atomic uint64_t hist[HIST_N];
     _Atomic uint64_t sum_us;
 };
+
+/* Duration histograms: bucket b holds durations up to 50 us * 2^b; the last, the rest. */
+static int hist_bucket(int64_t us) {
+    if (us < 50) return 0;
+    uint64_t q = (uint64_t)us / 50;
+    int b = 64 - __builtin_clzll(q);
+    return b < HIST_N - 1 ? b : HIST_N - 1;
+}
 
 /* Per-thread reactor. Atomics are the only fields other threads read; the
    inbox is the only field they write (under its lock). */
@@ -203,6 +215,9 @@ struct reactor {
     struct route_stats* rstats;            /* [0 .. number of routes] */
     _Atomic uint64_t bytes_in, bytes_out, accepted, outcomes[NOUTCOMES];
     _Atomic uint64_t ws_sessions, ws_in, ws_out, ws_too_big;
+    _Atomic uint64_t closed, jobs_finished;
+    _Atomic uint64_t head_hist[HIST_N];    /* first byte -> request head complete */
+    _Atomic uint64_t job_wait_hist[HIST_N];/* blocking job: queued -> started on a worker */
     /* logs (src/log.c) */
     struct logbuf log[2];
     struct log_rl log_rl[LOG_RL_SLOTS];

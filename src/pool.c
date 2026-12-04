@@ -47,6 +47,8 @@ struct job {
     http_job_fn fn;
     void* arg;
     _Atomic int state;         /* JOB_QUEUED -> JOB_RUNNING (worker), or -> JOB_CANCELLED */
+    int64_t queued_ns, started_ns;  /* for the queue-wait histogram (started_ns: worker writes,
+                                       the reactor reads after the hand-back) */
     bool cancellable;          /* internal job without side effects: skip if abandoned early */
     struct reactor* r;         /* reactor it reports back to */
     /* reactor thread only: */
@@ -67,6 +69,8 @@ static struct {
     int nthreads;
     pthread_t* threads;
     _Atomic int busy;          /* workers running a job (for /stats) */
+    _Atomic int queued_now;    /* `queued`, readable without the lock (metrics) */
+    int warn_at;               /* log when the queue reaches this many jobs (then twice as many) */
 } g_pool = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
 static void job_keep_release(struct job_keep* k) {
@@ -101,10 +105,12 @@ static void* pool_worker(void* arg) {
         g_pool.head = j->next;
         if (!g_pool.head) g_pool.tail = NULL;
         g_pool.queued--;
+        atomic_store_explicit(&g_pool.queued_now, g_pool.queued, memory_order_relaxed);
         pthread_mutex_unlock(&g_pool.mu);
 
         int expect = JOB_QUEUED;
         if (atomic_compare_exchange_strong(&j->state, &expect, JOB_RUNNING)) {
+            j->started_ns = now_ns();
             atomic_fetch_add_explicit(&g_pool.busy, 1, memory_order_relaxed);
             j->fn(j->arg);
             atomic_fetch_sub_explicit(&g_pool.busy, 1, memory_order_relaxed);
@@ -139,9 +145,18 @@ static bool pool_submit(struct job* j) {
         else g_pool.head = j;
         g_pool.tail = j;
         g_pool.queued++;
+        atomic_store_explicit(&g_pool.queued_now, g_pool.queued, memory_order_relaxed);
+        j->queued_ns = now_ns();
         pthread_cond_signal(&g_pool.cv);
     }
+    int queued = g_pool.queued, warn = 0;
+    if (!g_pool.warn_at) g_pool.warn_at = 64;
+    if (queued >= g_pool.warn_at) { warn = g_pool.warn_at; g_pool.warn_at *= 2; }
+    else if (queued < g_pool.warn_at / 4 && g_pool.warn_at > 64) g_pool.warn_at /= 2;
     pthread_mutex_unlock(&g_pool.mu);
+    if (warn)
+        log_event(j->r, HTTP_LOG_WARN, "pool-queue", "blocking-job queue reached %d jobs: all %d workers are "
+                  "busy (--blocking-threads)", warn, g_pool.nthreads);
     return ok;
 }
 
@@ -237,6 +252,10 @@ static void jobs_drain(struct reactor* r) {
         struct job* j = list;
         list = j->next;
         struct conn* c = j->c;
+        if (j->started_ns) {                    /* it ran on a worker: how long it queued */
+            MADD(r->jobs_finished, 1);
+            MADD(r->job_wait_hist[hist_bucket((j->started_ns - j->queued_ns) / 1000)], 1);
+        }
         if (!c) { job_discard(j); continue; }   /* detached or abandoned */
         job_unlink(c, j);
         if (j->user) j->user->state = HJ_DONE;

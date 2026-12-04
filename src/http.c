@@ -135,7 +135,11 @@ static int feed(struct conn* c) {
         llhttp_resume(&c->parser);
         c->paused = true;       /* a zero-byte feed may still make progress */
     } else {
-        if (!x->err) x->err = 400;              /* HPE_USER keeps our own status */
+        if (!x->err) {                          /* HPE_USER keeps our own status */
+            x->err = 400;
+            log_event(c->r, HTTP_LOG_DEBUG, "bad-request", "malformed request (%s): %s",
+                      llhttp_errno_name(e), llhttp_get_error_reason(&c->parser));
+        }
         x->close = true;
         return -1;
     }

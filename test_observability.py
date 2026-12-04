@@ -146,6 +146,20 @@ with Server("--max-conns-per-ip=1") as srv:
     _, m = srv.metrics()
     check("refusals appear in the metrics", m.get('cerveur_limit_events_total{event="refused_per_ip"}', 0) >= 50, m.get('cerveur_limit_events_total{event="refused_per_ip"}'))
 
+with Server("--log-level=debug", "--idle-timeout=500", "--blocking-threads=1") as srv:
+    srv.req(b"GARBAGE / HTTP/9.9\r\n\r\n")
+    s = socket.create_connection(("127.0.0.1", srv.port))       # a body that never comes
+    s.sendall(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n")
+    time.sleep(1.2); s.close()
+    ts = [threading.Thread(target=lambda: srv.get("/blocking?ms=20")) for _ in range(80)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    msgs = [json.loads(l)["msg"] for l in lines(srv.errors)]
+    check("debug: malformed requests are logged with llhttp's reason", any(m.startswith("malformed request (") for m in msgs), msgs[:5])
+    check("debug: requests that end early are logged with how", any(m.startswith("request ended early (timeout)") for m in msgs), msgs[:5])
+    check("warn: the blocking-job queue growing past 64 is logged",
+          any(m.startswith("blocking-job queue reached 64 jobs") for m in msgs), msgs[-5:])
+
 print("metrics and health")
 with Server() as srv:
     for _ in range(7): srv.get("/users/1")
@@ -161,6 +175,30 @@ with Server() as srv:
           == m.get('cerveur_request_duration_seconds_count{route="GET /users/:id"}'))
     check("outcomes and bytes", m.get('cerveur_request_outcomes_total{outcome="ok"}') == 7
           and m.get('cerveur_request_outcomes_total{outcome="rejected"}') == 2 and m.get("cerveur_sent_bytes_total", 0) > 0)
+    check("request-head histogram counts every request with a head",
+          m.get('cerveur_request_head_seconds_bucket{le="+Inf"}') == 9, m.get('cerveur_request_head_seconds_bucket{le="+Inf"}'))
+    check("connections accepted and closed are counted",
+          m.get("cerveur_connections_closed_total", 0) >= 9 and m.get("cerveur_connections_accepted_total", 0) >= 9)
+    srv.get("/blocking?ms=10")
+    import asyncio
+    try:
+        import websockets
+        async def two_subscribers():
+            async with websockets.connect(f"ws://127.0.0.1:{srv.port}/ws/chat/a") as a, \
+                       websockets.connect(f"ws://127.0.0.1:{srv.port}/ws/chat/b") as b:
+                await asyncio.sleep(0.3)
+                return srv.metrics()[1]
+        m2 = asyncio.run(two_subscribers())
+        check("pub/sub gauges: topics and subscriptions",
+              m2.get("cerveur_pubsub_topics") == 2 and m2.get("cerveur_pubsub_subscriptions") == 2,
+              (m2.get("cerveur_pubsub_topics"), m2.get("cerveur_pubsub_subscriptions")))
+    except ImportError:
+        print("  SKIP pub/sub gauges (pip install websockets)")
+    time.sleep(0.5)
+    _, m3 = srv.metrics()
+    check("blocking jobs: finished count and queue-wait histogram",
+          m3.get("cerveur_jobs_finished_total") == 1 and m3.get('cerveur_job_queue_wait_seconds_bucket{le="+Inf"}') == 1
+          and m3.get("cerveur_pubsub_subscriptions") == 0, (m3.get("cerveur_jobs_finished_total"), m3.get("cerveur_pubsub_subscriptions")))
     check("/healthz and /readyz", srv.admin_get("/healthz") == (200, "ok\n") and srv.admin_get("/readyz") == (200, "ready\n"))
     check("the admin listener serves nothing else", srv.admin_get("/users/1")[0] == 404)
     st, _ = srv.admin_get("/metrics")

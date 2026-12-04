@@ -87,6 +87,7 @@ static void ps_enqueue(struct ps_sub* s, struct ps_msg* m) {
         }
     }
     if (s->qlen == s->qcap) {
+        atomic_fetch_add_explicit(&g_ps_dropped, 1, memory_order_relaxed);
         if (s->qcap == 0) { ps_msg_unref(m); s->lagged++; return; }   /* no memory at all */
         ps_msg_unref(s->q[s->qhead]);               /* full: drop the oldest */
         s->qhead = (s->qhead + 1) % s->qcap;
@@ -173,6 +174,8 @@ int ps_publish(const char* topic, int opcode, const void* data, size_t len) {
     }
     pthread_rwlock_unlock(&g_ps_lock);
     ps_msg_unref(m);
+    atomic_fetch_add_explicit(&g_ps_published, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ps_delivered, (uint64_t)n, memory_order_relaxed);
     return n;
 }
 

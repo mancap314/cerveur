@@ -474,12 +474,14 @@ static void* reactor_run(void* arg) {
         for (int round = 0; round < 4 && ps_drain(r) > 0; ++round) {}
 
         accept_resume(r);
+        log_tick(r);                                 /* hand log lines to the writer */
 
         /* Sleep until the earliest of: an event, the next deadline, the next
-           tick, the time accepting may resume. */
+           tick, the time accepting may resume, the next log hand-over. */
         int64_t wake_at = balancing ? r->next_tick : INT64_MAX;
-        int64_t aw = accept_wake_at(r);
+        int64_t aw = accept_wake_at(r), lw = log_wake_at(r);
         if (aw < wake_at) wake_at = aw;
+        if (lw < wake_at) wake_at = lw;
         for (dlink* L = first_list(r); L; L = next_list(r, L))
             if (!dlink_empty(L) && conn_of(L->next)->deadline < wake_at)
                 wake_at = conn_of(L->next)->deadline;

@@ -75,7 +75,7 @@ static void stop_signals_init(void) {
     g_stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 }
-static void stop_signals_wait(void) { WaitForSingleObject(g_stop_event, INFINITE); }
+static void stop_signals_wait(void (*on_hup)(void)) { (void)on_hup; WaitForSingleObject(g_stop_event, INFINITE); }
 static inline void sleep_ms(long ms) { Sleep((DWORD)ms); }
 
 #else  /* Linux */
@@ -131,11 +131,17 @@ static void stop_signals_init(void) {
     sigemptyset(&g_stop_sigs);
     sigaddset(&g_stop_sigs, SIGINT);
     sigaddset(&g_stop_sigs, SIGTERM);
+    sigaddset(&g_stop_sigs, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &g_stop_sigs, NULL);
 }
-static void stop_signals_wait(void) {
-    int sig;
-    sigwait(&g_stop_sigs, &sig);
+/* Until SIGINT or SIGTERM; SIGHUP calls on_hup (reopen the logs) and waits on. */
+static void stop_signals_wait(void (*on_hup)(void)) {
+    for (;;) {
+        int sig;
+        sigwait(&g_stop_sigs, &sig);
+        if (sig != SIGHUP) return;
+        if (on_hup) on_hup();
+    }
 }
 static inline void sleep_ms(long ms) {
     struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};

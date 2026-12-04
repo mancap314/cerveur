@@ -183,7 +183,28 @@ typedef struct http_server_config {
     const http_hooks* const* hooks;  /* hooks for every request, NULL-terminated (or NULL) */
     void* app;                 /* application state, for handlers and hooks: http_app(x) */
     http_error_fn error_page;  /* custom error responses (or NULL) */
+
+    /* Logs and metrics. Writing a log never blocks a reactor: lines go through
+       per-reactor buffers to a writer thread, and are dropped (and counted)
+       if it falls behind. */
+    const char* access_log;    /* "stderr", "stdout", a file path, or NULL / "off" (default) */
+    const char* error_log;     /* "stderr" (default), "stdout", a file path, or "off" */
+    int log_format;            /* HTTP_LOG_JSON (default: one JSON object per line) or HTTP_LOG_TEXT */
+    int log_level;             /* error log: HTTP_LOG_ERROR .. HTTP_LOG_DEBUG (default HTTP_LOG_INFO) */
+    int access_log_sample;     /* log 1 in N requests that succeeded; errors always (default 1) */
+    bool log_query;            /* include query strings in the access log (they often hold tokens) */
+    /* Receives log lines instead of the files (on the writer thread): channel
+       is HTTP_LOG_ACCESS or HTTP_LOG_ERRORS; lines is whole lines, len bytes. */
+    void (*log_sink)(int channel, const char* lines, size_t len);
+    const char* admin;         /* "127.0.0.1:9090": a separate listener for /metrics
+                                  (Prometheus), /healthz and /readyz; NULL (default): none */
+    int drain_ms;              /* on shutdown, /readyz answers 503 this long before
+                                  connections are closed (default 0) */
 } http_server_config;
+
+enum { HTTP_LOG_ERROR, HTTP_LOG_WARN, HTTP_LOG_INFO, HTTP_LOG_DEBUG };   /* log levels */
+enum { HTTP_LOG_JSON, HTTP_LOG_TEXT };                                   /* log formats */
+enum { HTTP_LOG_ACCESS, HTTP_LOG_ERRORS };                               /* log_sink channels */
 
 void http_config_init(http_server_config* cfg);
 /* Apply command-line options (see --help) to cfg. Returns -1 to go on and run
@@ -235,6 +256,16 @@ bool        http_send(http_ctx* x, const void* data, size_t len);      /* await:
 bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
 #define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
+
+/* Logging, metrics. http_log writes to the error log, rate-limited (the same
+   format string at most 10 times a second per reactor), with the request
+   ID. Reactor threads only (handlers, hooks). */
+void        http_log(http_ctx* x, int level, const char* fmt, ...) HTTP_PRINTF(3, 4);
+int         http_log_reopen(void);              /* reopen log files (after rotation; SIGHUP does it) */
+/* The metrics in Prometheus text format, for exposing them yourself (the
+   admin listener serves them at /metrics). Writes at most cap bytes and
+   returns the full length, like snprintf. Any thread. */
+size_t      http_metrics_write(char* buf, size_t cap);
 
 /* Application state, route data, and values passed from hooks to handlers. */
 void*       http_app(const http_ctx* x);           /* http_server_config.app */

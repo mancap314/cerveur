@@ -134,6 +134,7 @@ static int ws_handshake(http_ctx* x) {
     x->status = 101;
     x->head_sent = x->ended = true;   /* the HTTP part is over */
     x->ws = true;
+    MADD(x->c->r->ws_sessions, 1);
     x->close = true;                  /* no HTTP keep-alive after a WebSocket */
     return 0;
 }
@@ -205,6 +206,7 @@ static void ws_request_close(http_ctx* x, int code, const char* reason, size_t r
 
 /* Protocol violation: close with `code` and stop reading. */
 static void ws_fail(http_ctx* x, int code) {
+    if (code == 1009) MADD(x->c->r->ws_too_big, 1);
     x->ws_failed = true;
     if (!x->ws_close_code) x->ws_close_code = code;
     ws_request_close(x, code, NULL, 0);
@@ -261,6 +263,7 @@ static void ws_parse(struct conn* c) {
                     break;
                 }
                 x->ws_msg_ready = true;
+                MADD(x->c->r->ws_in, 1);
             }
             continue;
         }
@@ -341,7 +344,7 @@ ws_message ws_recv(http_ctx* x) {
 bool ws_send(http_ctx* x, int opcode, const void* data, size_t len) {
     if (x->ws_close_queued || x->ws_failed) return true;   /* closing: drop */
     ws_queue_control(x);                                /* control frames go first */
-    if (!x->ws_pong_pending && ws_put_frame(x, opcode, data, len)) return true;
+    if (!x->ws_pong_pending && ws_put_frame(x, opcode, data, len)) { MADD(x->c->r->ws_out, 1); return true; }
     x->want_write = true;
     return false;
 }

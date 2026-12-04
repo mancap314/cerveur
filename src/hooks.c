@@ -61,17 +61,15 @@ static void hooks_head(http_ctx* x, int status) {
     x->in_head_hooks = false;
 }
 
-/* The request is over: run the `after` hooks, innermost first, once. */
-static void hooks_after(struct conn* c, http_ctx* x, const char* outcome) {
-    if (!x || !x->hooks_begun || x->after_done || !x->nhooks) return;
-    x->after_done = true;
-    if (!g_after_hooks) return;
-    if (!outcome) outcome = x->status && x->status < 400 ? "ok" : "rejected";
+/* The request is over (request_done, src/metrics.c): run the `after`
+   hooks, innermost first. */
+static void hooks_after(struct conn* c, http_ctx* x, const char* outcome, int64_t dur_us) {
+    if (!x->nhooks || !g_after_hooks) return;
     http_request_info info = {
         .status = x->status,
         .bytes_in = c->rx_total - x->rx_start,
         .bytes_out = c->tx_total - x->tx_start,
-        .duration_us = (now_ns() - x->start_ns) / 1000,
+        .duration_us = dur_us,
         .outcome = outcome,
     };
     for (int i = x->nhooks - 1; i >= 0; --i) {

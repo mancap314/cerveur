@@ -291,7 +291,7 @@ static int conn_run(struct conn* c) {
                 if (c->timed_out) cco_return;
                 c->ready = 0;
             }
-            hooks_after(c, x, NULL);
+            request_done(c, x, NULL);           /* metrics, access log, `after` hooks */
             set_interest(c, EPOLLIN);
 
             /* ---- 5. Drain an unread body so the connection stays usable. If
@@ -356,7 +356,7 @@ static int conn_run(struct conn* c) {
 
         cco_finalize:                   /* runs on normal exit, cco_return, or cco_stop */
         task_end(c);                    /* interrupted mid-handler: let it clean up */
-        if (c->x && !c->x->after_done) hooks_after(c, c->x, early_outcome(c));
+        if (c->x && !c->x->after_done) request_done(c, c->x, early_outcome(c));
         if (c->x && c->x->ws && !c->x->ws_close_sent && !c->eof && !out_busy(c)
             && c->x->out_off == c->x->out_len && c->x->ext_off == c->x->ext_len) {
             /* Shutdown or timeout: tell the peer we're going away (best effort;

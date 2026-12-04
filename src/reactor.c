@@ -277,6 +277,8 @@ static bool ps_pending(struct reactor* r) {
    waits (which arms its deadline). */
 static void conn_start(struct reactor* r, struct conn* c) {
     c->r = r;
+    c->id = (uint64_t)r->id << 48 | ++r->conn_seq;
+    MADD(r->accepted, 1);
 #ifdef _WIN32
     if (!CreateIoCompletionPort((HANDLE)c->fd, r->ep, KEY_IO, 0)) {
         closesocket(c->fd);
@@ -308,7 +310,10 @@ static void adopt_one(struct reactor* r, struct conn* c, bool moved) {
         heap_push(r, c);
     }
     atomic_fetch_add_explicit(&r->active, 1, memory_order_relaxed);
-    if (moved) atomic_fetch_add_explicit(&r->migrated_in, 1, memory_order_relaxed);
+    if (moved) {
+        atomic_fetch_add_explicit(&r->migrated_in, 1, memory_order_relaxed);
+        c->nmig++;
+    }
 #ifdef _WIN32
     if (c->sub) atomic_store(&c->sub->owner, r);        /* (it may be coming back) */
     if (c->rd.state == IO_DONE) c->ready |= rd_bits(c);  /* input that arrived in transit */

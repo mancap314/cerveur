@@ -1,0 +1,454 @@
+/*
+ * src/log.c - access and error logs: per-reactor buffers, one writer thread.
+ *
+ * Part of server.c, which includes the files in src/ in order; not compiled
+ * on its own. SPDX-License-Identifier: MIT
+ */
+/* ======================================================================== */
+/* Logging                                                                  */
+/* ======================================================================== */
+/*
+ * A reactor never waits for a log write:
+ *   - Each reactor formats its lines into its own buffer (one per channel:
+ *     access, error). When the buffer is full, or LOG_FLUSH_MS after its
+ *     first line, the reactor hands it to the writer thread and continues in
+ *     its spare buffer.
+ *   - If the writer hasn't given the spare back yet (the disk is slow), new
+ *     lines are dropped and counted (log_dropped), never waited for.
+ *   - The writer thread writes handed-over buffers to the channel's file (or
+ *     to http_server_config.log_sink) and returns them as spares.
+ *   - Strings taken from requests are escaped (quotes, backslashes, control
+ *     characters, invalid UTF-8) and truncated, so a request can't forge
+ *     lines or make one huge.
+ *   - Error messages are rate-limited per reactor and per message: at most
+ *     LOG_RL_MAX a second, then one line saying how many were suppressed.
+ * Threads other than reactors (startup, the admin listener) write directly.
+ */
+enum { LOG_ACCESS, LOG_ERROR, LOG_NCHAN };
+#define LOG_BUF       (64 * 1024)
+#define LOG_LINE_MAX  8192         /* room reserved for one line */
+#define LOG_FLUSH_MS  100
+#define LOG_RL_MAX    10           /* same message, per reactor, per second */
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    FILE* f[LOG_NCHAN];            /* NULL: channel off (or the sink is used) */
+    bool own[LOG_NCHAN];           /* opened by us: closed and reopened */
+    const char* path[LOG_NCHAN];
+    bool pending, reopen, stopping, started;
+    pthread_t thread;
+    _Atomic uint64_t dropped;
+} g_log = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+static const char* const log_level_names[] = {"error", "warn", "info", "debug"};
+
+static bool log_on(int chan) { return g_log.f[chan] || (g_cfg.log_sink && g_log.started); }
+
+/* ---- Writer thread ---- */
+
+static void log_write_out(int chan, const char* p, size_t n) {
+    if (!n) return;
+    if (g_cfg.log_sink) { g_cfg.log_sink(chan == LOG_ACCESS ? HTTP_LOG_ACCESS : HTTP_LOG_ERRORS, p, n); return; }
+    FILE* f = g_log.f[chan];
+    if (!f) return;
+    fwrite(p, 1, n, f);
+    fflush(f);
+}
+
+static void log_reopen_files(void) {
+    for (int ch = 0; ch < LOG_NCHAN; ++ch) {
+        if (!g_log.own[ch]) continue;
+        FILE* f = fopen(g_log.path[ch], "a");
+        if (!f) continue;                       /* keep writing to the old one */
+        fclose(g_log.f[ch]);
+        g_log.f[ch] = f;
+    }
+}
+
+/* Take every handed-over buffer, write it, give it back as a spare. */
+static void log_drain_reactors(void) {
+    for (int i = 0; i < g_nreactors; ++i) {
+        for (int ch = 0; ch < LOG_NCHAN; ++ch) {
+            struct logbuf* lb = &g_reactors[i].log[ch];
+            char* full = lb->full;
+            size_t n = lb->full_len;
+            if (!full) continue;
+            lb->full = NULL;
+            pthread_mutex_unlock(&g_log.mu);
+            log_write_out(ch, full, n);
+            pthread_mutex_lock(&g_log.mu);
+            lb->spare = full;
+        }
+    }
+}
+
+static void* log_thread(void* arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_log.mu);
+    for (;;) {
+        while (!g_log.pending && !g_log.reopen && !g_log.stopping)
+            pthread_cond_wait(&g_log.cv, &g_log.mu);
+        if (g_log.reopen) {
+            g_log.reopen = false;
+            log_reopen_files();
+        }
+        g_log.pending = false;
+        log_drain_reactors();
+        if (g_log.stopping) break;
+    }
+    pthread_mutex_unlock(&g_log.mu);
+    return NULL;
+}
+
+/* Open the outputs and start the writer (after the reactors are allocated,
+   before they run). "stderr", "off" (or NULL), or a file path. */
+static bool log_open_channel(int ch, const char* where) {
+    g_log.f[ch] = NULL;
+    g_log.own[ch] = false;
+    if (!where || strcmp(where, "off") == 0) return true;
+    if (strcmp(where, "stderr") == 0) { g_log.f[ch] = stderr; return true; }
+    if (strcmp(where, "stdout") == 0) { g_log.f[ch] = stdout; return true; }
+    g_log.f[ch] = fopen(where, "a");
+    if (!g_log.f[ch]) { perror(where); return false; }
+    g_log.own[ch] = true;
+    g_log.path[ch] = where;
+    return true;
+}
+
+static bool log_start(void) {
+    if (!log_open_channel(LOG_ACCESS, g_cfg.access_log) || !log_open_channel(LOG_ERROR, g_cfg.error_log))
+        return false;
+    if (g_cfg.log_sink) {                       /* the sink replaces files (both channels on) */
+        for (int ch = 0; ch < LOG_NCHAN; ++ch) {
+            if (g_log.own[ch]) fclose(g_log.f[ch]);
+            g_log.own[ch] = false;
+        }
+    }
+    for (int i = 0; i < g_nreactors; ++i)
+        for (int ch = 0; ch < LOG_NCHAN; ++ch) {
+            struct logbuf* lb = &g_reactors[i].log[ch];
+            lb->cur = malloc(LOG_BUF);
+            lb->spare = malloc(LOG_BUF);
+            if (!lb->cur || !lb->spare) return false;
+        }
+    if (pthread_create(&g_log.thread, NULL, log_thread, NULL) != 0) return false;
+    g_log.started = true;
+    return true;
+}
+
+/* After the reactors stopped: write what's left, stop the writer. */
+static void log_stop(void) {
+    if (!g_log.started) return;
+    pthread_mutex_lock(&g_log.mu);
+    g_log.stopping = true;                      /* it writes what was handed over, then exits */
+    pthread_cond_signal(&g_log.cv);
+    pthread_mutex_unlock(&g_log.mu);
+    pthread_join(g_log.thread, NULL);
+    for (int i = 0; i < g_nreactors; ++i)       /* the writer is gone: the rest directly */
+        for (int ch = 0; ch < LOG_NCHAN; ++ch) {
+            struct logbuf* lb = &g_reactors[i].log[ch];
+            if (lb->cur && lb->len) log_write_out(ch, lb->cur, lb->len);
+            free(lb->cur);
+            free(lb->spare);
+            *lb = (struct logbuf){0};
+        }
+    for (int ch = 0; ch < LOG_NCHAN; ++ch) {
+        if (g_log.own[ch]) fclose(g_log.f[ch]);
+        g_log.f[ch] = NULL;
+        g_log.own[ch] = false;
+    }
+    g_log.started = false;
+}
+
+static void log_reopen_on_hup(void) { http_log_reopen(); }
+
+int http_log_reopen(void) {
+    pthread_mutex_lock(&g_log.mu);
+    g_log.reopen = true;
+    pthread_cond_signal(&g_log.cv);
+    pthread_mutex_unlock(&g_log.mu);
+    return 0;
+}
+
+/* ---- Reactor side ---- */
+
+/* Hand the current buffer to the writer, if it has given the spare back. */
+static void log_flush(struct reactor* r, int ch) {
+    struct logbuf* lb = &r->log[ch];
+    if (!lb->len) return;
+    pthread_mutex_lock(&g_log.mu);
+    if (!lb->full && lb->spare) {
+        lb->full = lb->cur;
+        lb->full_len = lb->len;
+        lb->cur = lb->spare;
+        lb->spare = NULL;
+        lb->len = 0;
+        g_log.pending = true;
+        pthread_cond_signal(&g_log.cv);
+    }
+    pthread_mutex_unlock(&g_log.mu);
+}
+
+/* Every reactor loop: hand over buffers that waited LOG_FLUSH_MS. */
+static void log_tick(struct reactor* r) {
+    for (int ch = 0; ch < LOG_NCHAN; ++ch)
+        if (r->log[ch].len && r->now - r->log[ch].since >= LOG_FLUSH_MS) log_flush(r, ch);
+}
+static int64_t log_wake_at(const struct reactor* r) {
+    int64_t at = INT64_MAX;
+    for (int ch = 0; ch < LOG_NCHAN; ++ch)
+        if (r->log[ch].len && r->log[ch].since + LOG_FLUSH_MS < at) at = r->log[ch].since + LOG_FLUSH_MS;
+    return at;
+}
+
+/* Room for one line, or NULL (dropped and counted). */
+static char* log_reserve(struct reactor* r, int ch) {
+    struct logbuf* lb = &r->log[ch];
+    if (!lb->cur) return NULL;
+    if (LOG_BUF - lb->len < LOG_LINE_MAX) {
+        log_flush(r, ch);
+        if (LOG_BUF - lb->len < LOG_LINE_MAX) {
+            atomic_fetch_add_explicit(&g_log.dropped, 1, memory_order_relaxed);
+            return NULL;
+        }
+    }
+    if (!lb->len) lb->since = r->now;
+    return lb->cur + lb->len;
+}
+static void log_commit(struct reactor* r, int ch, size_t n) { r->log[ch].len += n; }
+
+/* ---- Formatting ---- */
+
+typedef struct { char* p; size_t n, cap; } log_out;
+
+static void lo_put(log_out* o, const char* s, size_t n) {
+    if (n > o->cap - o->n) n = o->cap - o->n;
+    memcpy(o->p + o->n, s, n);
+    o->n += n;
+}
+#define lo_lit(o, lit) lo_put(o, lit, sizeof lit - 1)
+static void lo_str(log_out* o, const char* s) { lo_put(o, s, strlen(s)); }
+static void lo_uint(log_out* o, uint64_t v) {
+    char t[24];
+    int i = (int)sizeof t;
+    do t[--i] = (char)('0' + v % 10); while ((v /= 10));
+    lo_put(o, t + i, sizeof t - (size_t)i);
+}
+static void lo_int(log_out* o, int64_t v) {
+    if (v < 0) { lo_lit(o, "-"); v = -v; }
+    lo_uint(o, (uint64_t)v);
+}
+
+/* Length of the valid UTF-8 sequence at s (n bytes left), or 0. */
+static int utf8_seq(const unsigned char* s, size_t n) {
+    unsigned c = s[0];
+    int len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+    if (!len || (size_t)len > n) return 0;
+    for (int i = 1; i < len; ++i) if ((s[i] & 0xC0) != 0x80) return 0;
+    uint32_t cp = len == 1 ? c : len == 2 ? (c & 0x1F) : len == 3 ? (c & 0x0F) : (c & 0x07);
+    for (int i = 1; i < len; ++i) cp = cp << 6 | (s[i] & 0x3F);
+    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF))
+        || (cp >= 0xD800 && cp <= 0xDFFF))
+        return 0;                               /* overlong, out of range, surrogate */
+    return len;
+}
+
+/* Untrusted bytes, escaped for the log format (JSON string content, or text
+   with \xHH for anything not printable) and cut to at most `max` bytes of
+   output (with "..." when cut). */
+static void lo_esc(log_out* o, const char* s, size_t n, size_t max, bool json) {
+    static const char hex[] = "0123456789abcdef";
+    size_t limit = o->n + max;
+    if (limit > o->cap) limit = o->cap;
+    const unsigned char* p = (const unsigned char*)s;
+    for (size_t i = 0; i < n; ) {
+        char e[8];
+        size_t en;
+        int seq = utf8_seq(p + i, n - i);
+        unsigned c = p[i];
+        if (seq > 1) {                          /* valid multi-byte character: as is */
+            if (o->n + (size_t)seq + 3 > limit) goto cut;
+            lo_put(o, (const char*)p + i, (size_t)seq);
+            i += (size_t)seq;
+            continue;
+        }
+        if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; en = 2; }
+        else if (c >= 0x20 && c < 0x7F) { e[0] = (char)c; en = 1; }
+        else if (json && seq == 1) {            /* control character */
+            memcpy(e, "\\u00", 4); e[4] = hex[c >> 4]; e[5] = hex[c & 15]; en = 6;
+        } else if (json) {                      /* invalid UTF-8 byte */
+            memcpy(e, "\\ufffd", 6); en = 6;
+        } else {
+            e[0] = '\\'; e[1] = 'x'; e[2] = hex[c >> 4]; e[3] = hex[c & 15]; en = 4;
+        }
+        if (o->n + en + 3 > limit) goto cut;
+        lo_put(o, e, en);
+        ++i;
+    }
+    return;
+cut:
+    lo_lit(o, "...");
+}
+
+/* Wall-clock time from the reactor's cached clock: "2026-12-04T16:57:02.123Z". */
+static void lo_ts(log_out* o, struct reactor* r) {
+    int64_t wall_ms;
+    if (r) {
+        cached_date(r);                         /* refreshes wall_base_ms once a second */
+        wall_ms = r->wall_base_ms + (r->now - r->mono_base_ms);
+    } else {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        wall_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    }
+    time_t sec = (time_t)(wall_ms / 1000);
+    struct tm tm;
+    gmtime_r(&sec, &tm);
+    char b[32];
+    size_t k = strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%S", &tm);
+    int ms = (int)(wall_ms % 1000);
+    b[k++] = '.'; b[k++] = (char)('0' + ms / 100); b[k++] = (char)('0' + ms / 10 % 10);
+    b[k++] = (char)('0' + ms % 10); b[k++] = 'Z';
+    lo_put(o, b, k);
+}
+
+/* ---- Error log ---- */
+
+/* May a message with this key be logged now? Rate-limited per reactor and
+   key; *suppressed is how many were dropped in the window before. */
+static bool log_allow(struct reactor* r, const void* key, int* suppressed) {
+    *suppressed = 0;
+    if (!r) return true;
+    int64_t sec = r->now / 1000;
+    struct log_rl* slot = NULL;
+    for (int i = 0; i < LOG_RL_SLOTS; ++i) {
+        struct log_rl* s = &r->log_rl[i];
+        if (s->key == key) { slot = s; break; }
+        if (!slot || s->sec < slot->sec) slot = s;      /* else: the oldest */
+    }
+    if (slot->key != key) *slot = (struct log_rl){.key = key, .sec = sec};
+    if (slot->sec != sec) {
+        *suppressed = slot->suppressed;
+        slot->sec = sec;
+        slot->count = 0;
+        slot->suppressed = 0;
+    }
+    if (slot->count >= LOG_RL_MAX) { slot->suppressed++; return false; }
+    slot->count++;
+    return true;
+}
+
+/* An error-log line. `key` identifies the message for rate limiting (its
+   format string will do). x may be NULL; r is NULL off the reactors. */
+static void log_vevent(struct reactor* r, http_ctx* x, int level, const void* key, const char* fmt, va_list ap) {
+    if (level > g_cfg.log_level || !log_on(LOG_ERROR)) return;
+    int suppressed;
+    if (!log_allow(r, key, &suppressed)) return;
+    char msg[1024];
+    int mn = fmt_v(msg, sizeof msg, fmt, ap);
+    if (mn < 0) return;
+    if (mn >= (int)sizeof msg) mn = sizeof msg - 1;
+    char line[LOG_LINE_MAX];
+    log_out o = {r ? NULL : line, 0, LOG_LINE_MAX - 1};
+    if (r && !(o.p = log_reserve(r, LOG_ERROR))) return;
+    bool json = g_cfg.log_format == HTTP_LOG_JSON;
+    if (json) {
+        lo_lit(&o, "{\"ts\":\""); lo_ts(&o, r);
+        lo_lit(&o, "\",\"level\":\""); lo_str(&o, log_level_names[level]);
+        lo_lit(&o, "\",\"reactor\":"); lo_int(&o, r ? r->id : -1);
+        if (x && x->request_id[0]) { lo_lit(&o, ",\"req_id\":\""); lo_str(&o, x->request_id); lo_lit(&o, "\""); }
+        if (x && x->c) { lo_lit(&o, ",\"conn\":"); lo_uint(&o, x->c->id); }
+        lo_lit(&o, ",\"msg\":\""); lo_esc(&o, msg, (size_t)mn, 2048, true); lo_lit(&o, "\"");
+        if (suppressed) { lo_lit(&o, ",\"suppressed_before\":"); lo_int(&o, suppressed); }
+        lo_lit(&o, "}\n");
+    } else {
+        lo_ts(&o, r); lo_lit(&o, " "); lo_str(&o, log_level_names[level]);
+        lo_lit(&o, " ["); lo_int(&o, r ? r->id : -1); lo_lit(&o, "] ");
+        if (x && x->request_id[0]) { lo_str(&o, x->request_id); lo_lit(&o, " "); }
+        lo_esc(&o, msg, (size_t)mn, 2048, false);
+        if (suppressed) { lo_lit(&o, " ("); lo_int(&o, suppressed); lo_lit(&o, " similar messages suppressed before)"); }
+        lo_lit(&o, "\n");
+    }
+    if (r) log_commit(r, LOG_ERROR, o.n);
+    else log_write_out(LOG_ERROR, line, o.n);
+}
+
+static void log_event(struct reactor* r, int level, const void* key, const char* fmt, ...) HTTP_PRINTF(4, 5);
+static void log_event(struct reactor* r, int level, const void* key, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    log_vevent(r, NULL, level, key, fmt, ap);
+    va_end(ap);
+}
+
+void http_log(http_ctx* x, int level, const char* fmt, ...) {
+    if (level < HTTP_LOG_ERROR) level = HTTP_LOG_ERROR;
+    if (level > HTTP_LOG_DEBUG) level = HTTP_LOG_DEBUG;
+    va_list ap;
+    va_start(ap, fmt);
+    log_vevent(x ? x->c->r : NULL, x, level, fmt, fmt, ap);
+    va_end(ap);
+}
+
+/* A limit was hit: count it, and log it (rate-limited like every message). */
+static const struct { int level; const char* msg; } lim_log[LIM_N] = {
+    [LIM_ACCEPT_FULL]      = {HTTP_LOG_WARN,  "max_connections reached: new connections wait in the backlog"},
+    [LIM_ACCEPT_ERROR]     = {HTTP_LOG_ERROR, "accepting failed (out of file descriptors or memory): retrying in 100 ms"},
+    [LIM_PER_IP]           = {HTTP_LOG_INFO,  "connection refused: max_connections_per_ip"},
+    [LIM_MAX_REQUESTS]     = {HTTP_LOG_DEBUG, "connection closed after max_requests_per_connection"},
+    [LIM_SLOW_BODY]        = {HTTP_LOG_INFO,  "request body below body_min_rate: 408"},
+    [LIM_BODY_TIMEOUT]     = {HTTP_LOG_INFO,  "request body took longer than body_timeout_ms: 408"},
+    [LIM_SLOW_RESPONSE]    = {HTTP_LOG_INFO,  "client read the response below response_min_rate: reset"},
+    [LIM_BODY_MEMORY]      = {HTTP_LOG_WARN,  "max_buffered_total reached: 503"},
+    [LIM_RATE]             = {HTTP_LOG_DEBUG, "rate limit: 429"},
+    [LIM_TABLE_FULL]       = {HTTP_LOG_WARN,  "per-address table full: an address is not limited"},
+    [LIM_HEADERS_OVERFLOW] = {HTTP_LOG_ERROR, "response headers didn't fit (4 KB): 500 instead"},
+};
+static void lim_note(struct reactor* r, int k) {
+    atomic_store_explicit(&r->lim[k], atomic_load_explicit(&r->lim[k], memory_order_relaxed) + 1,
+                          memory_order_relaxed);
+    if (lim_log[k].level <= g_cfg.log_level && g_log.started)
+        log_event(r, lim_log[k].level, &lim_log[k], "%s", lim_log[k].msg);
+}
+
+/* ---- Access log ---- */
+
+static void log_access(struct conn* c, http_ctx* x, const char* outcome, int64_t dur_us) {
+    struct reactor* r = c->r;
+    bool ok = x->status && x->status < 400 && strcmp(outcome, "ok") == 0;
+    if (ok && g_cfg.access_log_sample > 1 && r->log_sample++ % (unsigned)g_cfg.access_log_sample) return;
+    log_out o = {log_reserve(r, LOG_ACCESS), 0, LOG_LINE_MAX};
+    if (!o.p) return;
+    bool json = g_cfg.log_format == HTTP_LOG_JSON;
+    const char* client = http_client_ip(x);
+    http_str ua = http_header_get(x, "user-agent");
+    http_str path = g_cfg.log_query ? x->target : x->path;
+    uint64_t in = c->rx_total - x->rx_start, out = c->tx_total - x->tx_start;
+    if (json) {
+        lo_lit(&o, "{\"ts\":\""); lo_ts(&o, r);
+        lo_lit(&o, "\",\"reactor\":"); lo_int(&o, r->id);
+        lo_lit(&o, ",\"conn\":"); lo_uint(&o, c->id);
+        if (x->request_id[0]) { lo_lit(&o, ",\"req_id\":\""); lo_str(&o, x->request_id); lo_lit(&o, "\""); }
+        lo_lit(&o, ",\"client\":\""); lo_str(&o, client);
+        lo_lit(&o, "\",\"method\":\""); lo_esc(&o, x->method.ptr ? x->method.ptr : "", x->method.len, 32, true);
+        lo_lit(&o, "\",\"path\":\""); lo_esc(&o, path.ptr ? path.ptr : "", path.len, 1024, true);
+        lo_lit(&o, "\",\"status\":"); lo_int(&o, x->status);
+        lo_lit(&o, ",\"bytes_in\":"); lo_uint(&o, in);
+        lo_lit(&o, ",\"bytes_out\":"); lo_uint(&o, out);
+        lo_lit(&o, ",\"dur_us\":"); lo_int(&o, dur_us);
+        lo_lit(&o, ",\"outcome\":\""); lo_str(&o, outcome);
+        lo_lit(&o, "\",\"ua\":\""); lo_esc(&o, ua.ptr ? ua.ptr : "", ua.len, 256, true);
+        lo_lit(&o, "\",\"migrated\":"); lo_str(&o, c->nmig != x->mig_start ? "true" : "false");
+        lo_lit(&o, "}\n");
+    } else {                                    /* close to the common log format */
+        lo_str(&o, client); lo_lit(&o, " - - ["); lo_ts(&o, r); lo_lit(&o, "] \"");
+        lo_esc(&o, x->method.ptr ? x->method.ptr : "", x->method.len, 32, false); lo_lit(&o, " ");
+        lo_esc(&o, path.ptr ? path.ptr : "", path.len, 1024, false); lo_lit(&o, "\" ");
+        lo_int(&o, x->status); lo_lit(&o, " "); lo_uint(&o, out); lo_lit(&o, " "); lo_int(&o, dur_us);
+        lo_lit(&o, "us \""); lo_esc(&o, ua.ptr ? ua.ptr : "", ua.len, 256, false); lo_lit(&o, "\" ");
+        lo_str(&o, x->request_id[0] ? x->request_id : "-"); lo_lit(&o, " "); lo_str(&o, outcome);
+        lo_lit(&o, "\n");
+    }
+    log_commit(r, LOG_ACCESS, o.n);
+}

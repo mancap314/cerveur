@@ -63,7 +63,9 @@ typedef struct { ipaddr net; int bits; } cidr;
     .body_min_rate = 1024, .response_min_rate = 1024,                       \
     .min_rate_grace_ms = 10000, .body_timeout_ms = 60000,                   \
     .max_buffered_total = (size_t)256 << 20,                                \
-    .rate_limit = 0, .rate_burst = 20 }
+    .rate_limit = 0, .rate_burst = 20,                                      \
+    .access_log = NULL, .error_log = "stderr", .log_format = HTTP_LOG_JSON, \
+    .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0 }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
 static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
@@ -114,8 +116,36 @@ static const char* const lim_names[LIM_N] = {
     "slow_body", "body_timeout", "slow_response", "body_memory", "rate_limited",
     "address_table_full", "headers_overflow",
 };
-#define LIMSTAT(r, k) atomic_store_explicit(&(r)->lim[k], \
-            atomic_load_explicit(&(r)->lim[k], memory_order_relaxed) + 1, memory_order_relaxed)
+struct reactor;
+static void lim_note(struct reactor* r, int k);    /* src/log.c: count it, and log it */
+#define LIMSTAT(r, k) lim_note(r, k)
+
+/* Metrics counters: one writer per field (its reactor), so no read-modify-write. */
+#define MADD(var, n) atomic_store_explicit(&(var), atomic_load_explicit(&(var), memory_order_relaxed) + (n), \
+                                           memory_order_relaxed)
+static _Atomic uint64_t g_ps_published, g_ps_delivered, g_ps_dropped, g_jobs_submitted;   /* any thread */
+static _Atomic bool g_ready;                /* /readyz: serving, and not shutting down */
+
+/* Per-reactor log buffers (src/log.c) and message rate limiting. */
+struct logbuf {
+    char* cur;                 /* lines being added */
+    size_t len;
+    int64_t since;             /* r->now of its first line */
+    char* spare;               /* given back by the writer; NULL while it's writing */
+    char* full;                /* handed to the writer */
+    size_t full_len;
+};
+#define LOG_RL_SLOTS 16
+struct log_rl { const void* key; int64_t sec; int count, suppressed; };
+
+/* Per-route request stats (src/metrics.c). */
+#define HIST_N 20              /* duration buckets: 50 us x 2^k, k = 0..18, then +Inf */
+#define NOUTCOMES 7
+struct route_stats {
+    _Atomic uint64_t code[6];  /* by status class: other, 1xx .. 5xx */
+    _Atomic uint64_t hist[HIST_N];
+    _Atomic uint64_t sum_us;
+};
 
 /* Per-thread reactor. Atomics are the only fields other threads read; the
    inbox is the only field they write (under its lock). */
@@ -168,6 +198,16 @@ struct reactor {
     _Atomic long requests, migrated_in, migrated_out;
     _Atomic long io[IO_NSTATS];/* -DIO_STATS counters; only this reactor writes them */
     _Atomic long lim[LIM_N];   /* limits counters; only this reactor writes them */
+    /* metrics (src/metrics.c), written only by this reactor */
+    struct route_stats* rstats;            /* [0 .. number of routes] */
+    _Atomic uint64_t finished, bytes_in, bytes_out, accepted, outcomes[NOUTCOMES];
+    _Atomic uint64_t ws_sessions, ws_in, ws_out, ws_too_big;
+    /* logs (src/log.c) */
+    struct logbuf log[2];
+    struct log_rl log_rl[LOG_RL_SLOTS];
+    unsigned log_sample;
+    int64_t wall_base_ms, mono_base_ms;    /* wall clock at r->now == mono_base_ms */
+    uint64_t conn_seq;                     /* numbers connections, for the logs */
     int conn_share;            /* Linux: this reactor's part of max_connections */
     bool accept_full;          /* accepting paused until below 90% of the limit */
     int64_t accept_retry_at;   /* accepting paused until then (out of descriptors) */
@@ -262,6 +302,7 @@ struct http_ctx {
     http_str allow;            /* 405: the methods the path allows (in the arena) */
     const void* hook_arg;      /* the running hook's http_hooks.arg */
     bool hooks_begun;          /* the request counts: `after` hooks will run */
+    unsigned mig_start;        /* c->nmig when it began (access log: migrated?) */
     bool hook_done;            /* a `before` hook responded: no handler */
     bool after_done, in_head_hooks, in_error_page;
     int forced_status;         /* error page: the status it must keep */
@@ -322,6 +363,8 @@ cco_task_struct (conn) {
     int64_t last_rx, last_tx;  /* ms of the last byte received / sent */
     uint64_t tx_total;         /* bytes handed to the kernel */
     uint64_t rx_total;         /* bytes received */
+    uint64_t id;               /* for the logs: reactor << 48 | sequence */
+    unsigned nmig;             /* migrations so far */
     bool too_slow;             /* cut off by response_min_rate */
     uint64_t acked_last;       /* tx_total minus the kernel's send queue at the last check:
                                   bytes the peer has actually taken (WebSocket liveness) */
@@ -533,6 +576,7 @@ static http_ctx* ctx_acquire(struct conn* c) {
     x->arena_len = x->out_off = x->out_len = 0;
     x->request_id[0] = 0;
     x->rx_start = c->rx_total - (uint64_t)(c->in_len - c->in_off);  /* already buffered: ours */
+    x->mig_start = c->nmig;
     x->tx_start = c->tx_total;
     x->start_ns = r->now_ns;   /* when this batch's input arrived: no clock read here */
     return x;

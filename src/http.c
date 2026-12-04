@@ -390,6 +390,8 @@ static const char* cached_date(struct reactor* r) {
         gmtime_r(&t, &tm);
         r->date_len = (int)strftime(r->date, sizeof r->date, "%a, %d %b %Y %H:%M:%S GMT", &tm);
         r->date_until = r->now + 1000 - ts.tv_nsec / 1000000;
+        r->wall_base_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;   /* (for the logs) */
+        r->mono_base_ms = r->now;
     }
     return r->date;
 }

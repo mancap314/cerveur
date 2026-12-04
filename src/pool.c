@@ -269,6 +269,7 @@ void http_offload(http_ctx* x, http_job* hj, http_job_fn fn, void* arg) {
         j->user = hj;
         hj->state = HJ_RUNNING;
     }
+    atomic_fetch_add_explicit(&g_jobs_submitted, 1, memory_order_relaxed);
     if (j && pool_submit(j)) return;
     /* No workers (--blocking-threads=0) or no memory: run it here. */
     if (j) {

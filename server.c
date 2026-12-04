@@ -21,6 +21,8 @@
  *   src/limits.c      limits: connections and request rates per address, minimum rates
  *   src/hooks.c       hooks (middleware), app state, per-request slots, route checks
  *   src/middleware.c  built-in hooks: request IDs, CORS, security headers
+ *   src/log.c         access and error logs: per-reactor buffers, a writer thread
+ *   src/metrics.c     metrics, the end of each request, the admin listener
  *   src/pool.c        worker pool for blocking jobs (http_offload)
  *   src/connection.c  the connection coroutine
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
@@ -269,6 +271,8 @@ struct http_task { HTTP_TASK; };
 #include "src/hooks.c"
 #include "src/middleware.c"
 #include "src/pool.c"
+#include "src/log.c"
+#include "src/metrics.c"
 #include "src/connection.c"
 #include "src/reactor.c"
 #include "src/eventloop.c"

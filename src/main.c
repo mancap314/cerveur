@@ -67,6 +67,10 @@ static const num_setting num_settings[] = {
              "                         uploads get 503 (0: no limit)"),
     NUM_INT ("rate-limit",       rate_limit, "N", 0, 1000000,
              "requests per second per client address (0: off)"),
+    NUM_INT ("access-log-sample", access_log_sample, "N", 1, 1000000,
+             "log 1 in N successful requests (errors are always logged)"),
+    NUM_INT ("drain-ms",         drain_ms, "MS", 0, 600000,
+             "on shutdown, /readyz says 503 this long before connections close"),
     NUM_INT ("rate-burst",       rate_burst, "N", 1, 1000000,
              "requests a client may send at once before rate-limit applies"),
 };
@@ -170,6 +174,20 @@ static bool config_check(const http_server_config* cfg) {
         ok = false;
     }
     if (cfg->trust_proxy && !parse_trusted(cfg->trust_proxy, false)) ok = false;
+    if (cfg->log_format != HTTP_LOG_JSON && cfg->log_format != HTTP_LOG_TEXT) {
+        fprintf(stderr, "invalid setting: log_format = %d\n", cfg->log_format);
+        ok = false;
+    }
+    if (cfg->log_level < HTTP_LOG_ERROR || cfg->log_level > HTTP_LOG_DEBUG) {
+        fprintf(stderr, "invalid setting: log_level = %d\n", cfg->log_level);
+        ok = false;
+    }
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    if (cfg->admin && !admin_parse(cfg->admin, &ss, &sl)) {
+        fprintf(stderr, "invalid setting: admin = %s (expected ADDR:PORT, e.g. 127.0.0.1:9090 or [::1]:9090)\n", cfg->admin);
+        ok = false;
+    }
     return ok;
 }
 
@@ -182,6 +200,10 @@ static void print_config(const http_server_config* cfg) {
         printf("%s = %lld\n", num_settings[i].field, num_get(cfg, &num_settings[i]));
     printf("trust_proxy = %s\n", cfg->trust_proxy ? cfg->trust_proxy : "(none)");
     printf("proxy_protocol = %s\n", cfg->proxy_protocol ? "true" : "false");
+    printf("access_log = %s\nerror_log = %s\nlog_format = %s\nlog_level = %s\nlog_query = %s\nadmin = %s\n",
+           cfg->access_log ? cfg->access_log : "off", cfg->error_log ? cfg->error_log : "off",
+           cfg->log_format == HTTP_LOG_TEXT ? "text" : "json", log_level_names[cfg->log_level],
+           cfg->log_query ? "true" : "false", cfg->admin ? cfg->admin : "(none)");
 }
 
 static void usage(const char* prog) {
@@ -201,19 +223,32 @@ static void usage(const char* prog) {
         else fprintf(stderr, "  %-22s %s (default %lld)\n", opt, s->help, num_get(&d, s));
     }
     fprintf(stderr,
+        "  --access-log=WHERE     access log: stderr, stdout, a file path, or off (default off)\n"
+        "  --error-log=WHERE      error log: stderr (default), stdout, a file path, or off\n"
+        "  --log-format=FORMAT    json (default: one object per line) or text\n"
+        "  --log-level=LEVEL      error, warn, info (default) or debug\n"
+        "  --log-query            include query strings in the access log\n"
+        "  --admin=ADDR:PORT      admin listener: /metrics, /healthz, /readyz (e.g. 127.0.0.1:9090)\n"
         "  --print-config         print the settings that would be used, and exit\n"
         "  --help                 this text\n");
 }
 
 int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
-    enum { OPT_BIND = 1000, OPT_TRUST, OPT_PROXYPROTO, OPT_PRINT, OPT_HELP, OPT_NUM = 2000 };
-    struct option opts[NNUM + 6];
+    enum { OPT_BIND = 1000, OPT_TRUST, OPT_PROXYPROTO, OPT_PRINT, OPT_HELP, OPT_ACCESS, OPT_ERRLOG,
+           OPT_FORMAT, OPT_LEVEL, OPT_QUERY, OPT_ADMIN, OPT_NUM = 2000 };
+    struct option opts[NNUM + 12];
     int n = 0;
     opts[n++] = (struct option){"bind", required_argument, 0, OPT_BIND};
     opts[n++] = (struct option){"trust-proxy", required_argument, 0, OPT_TRUST};
     opts[n++] = (struct option){"proxy-protocol", no_argument, 0, OPT_PROXYPROTO};
     opts[n++] = (struct option){"print-config", no_argument, 0, OPT_PRINT};
     opts[n++] = (struct option){"help", no_argument, 0, OPT_HELP};
+    opts[n++] = (struct option){"access-log", required_argument, 0, OPT_ACCESS};
+    opts[n++] = (struct option){"error-log", required_argument, 0, OPT_ERRLOG};
+    opts[n++] = (struct option){"log-format", required_argument, 0, OPT_FORMAT};
+    opts[n++] = (struct option){"log-level", required_argument, 0, OPT_LEVEL};
+    opts[n++] = (struct option){"log-query", no_argument, 0, OPT_QUERY};
+    opts[n++] = (struct option){"admin", required_argument, 0, OPT_ADMIN};
     for (int i = 0; i < NNUM; ++i)
         opts[n++] = (struct option){num_settings[i].opt, required_argument, 0, OPT_NUM + i};
     opts[n] = (struct option){0, 0, 0, 0};
@@ -239,6 +274,22 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
         case OPT_TRUST:      cfg->trust_proxy = optarg; break;
         case OPT_PROXYPROTO: cfg->proxy_protocol = true; break;
         case OPT_PRINT:      print = true; break;
+        case OPT_ACCESS:     cfg->access_log = optarg; break;
+        case OPT_ERRLOG:     cfg->error_log = optarg; break;
+        case OPT_QUERY:      cfg->log_query = true; break;
+        case OPT_ADMIN:      cfg->admin = optarg; break;
+        case OPT_FORMAT:
+            if (strcmp(optarg, "json") == 0) cfg->log_format = HTTP_LOG_JSON;
+            else if (strcmp(optarg, "text") == 0) cfg->log_format = HTTP_LOG_TEXT;
+            else { fprintf(stderr, "%s: --log-format: json or text, got '%s'\n", argv[0], optarg); return 2; }
+            break;
+        case OPT_LEVEL: {
+            int lv = -1;
+            for (int i = 0; i < 4; ++i) if (strcmp(optarg, log_level_names[i]) == 0) lv = i;
+            if (lv < 0) { fprintf(stderr, "%s: --log-level: error, warn, info or debug, got '%s'\n", argv[0], optarg); return 2; }
+            cfg->log_level = lv;
+            break;
+        }
         case OPT_HELP:       usage(argv[0]); return 0;
         default:             usage(argv[0]); return 2;      /* getopt printed what's wrong */
         }
@@ -341,6 +392,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
         r->conn_share = (g_cfg.max_connections + nthreads - 1) / nthreads;
         if (reactor_open(r) < 0) { net_error("reactor setup (socket/bind/listen)"); return 1; }
     }
+    if (!metrics_init(routes) || !log_start()) { fprintf(stderr, "could not set up logs and metrics\n"); return 1; }
 
     /* Workers first: reactors may hand them jobs as soon as they run. */
     if (g_cfg.blocking_threads > 0 && pool_start(g_cfg.blocking_threads) < g_cfg.blocking_threads) {
@@ -356,6 +408,8 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
         }
         if (nthreads <= ncpu) pin_thread(r->thread, i);   /* reactor i on CPU i */
     }
+    if (!admin_start()) return 1;
+    atomic_store(&g_ready, true);
 
     printf("listening on %s port %d with %d reactor thread(s)%s%s, %d trusted prox%s, "
            "%d blocking-job thread(s), up to %d connections\n",
@@ -364,8 +418,16 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
            g_pool.nthreads, g_cfg.max_connections);
     fflush(stdout);
 
-    stop_signals_wait();
+    stop_signals_wait(log_reopen_on_hup);
 
+    /* Shutting down: say so on /readyz first, so load balancers stop sending
+       new requests, and keep serving for drain_ms. */
+    atomic_store(&g_ready, false);
+    if (g_cfg.drain_ms > 0) {
+        printf("\ndraining for %d ms (/readyz now says 503)...\n", g_cfg.drain_ms);
+        fflush(stdout);
+        sleep_ms(g_cfg.drain_ms);
+    }
     int active = 0;
     for (int i = 0; i < nthreads; ++i)
         active += atomic_load(&g_reactors[i].active);
@@ -378,6 +440,8 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     /* Running jobs finish (queued ones are dropped); then whatever came back
        to a stopped reactor is released, with the task structs it kept alive. */
     pool_stop();
+    admin_stop();
+    log_stop();                                      /* (after the reactors: they log until the end) */
     for (int i = 0; i < nthreads; ++i) {             /* close after join: others wrote to them */
         struct reactor* r = &g_reactors[i];
         jobs_discard_all(r);
@@ -402,7 +466,9 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
 #ifdef _WIN32
     WSACleanup();                                    /* (each reactor closed its own port) */
 #endif
+    metrics_free();
     free(g_reactors);
+    g_reactors = NULL;
     ipt_free();
     return 0;
 }

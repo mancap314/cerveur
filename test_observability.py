@@ -195,7 +195,7 @@ with Server("--access-log=stdout", stdout=subprocess.PIPE) as srv:     # a pipe 
     check("... and the lines that didn't fit are counted as dropped", m.get("cerveur_log_dropped_total", 0) > 0,
           m.get("cerveur_log_dropped_total"))
 
-if not WIN:
+if not WIN and not os.environ.get("TSAN_OPTIONS"):    # (ThreadSanitizer intercepts sigwait: skipped there)
     print("log rotation (SIGHUP)")
     with Server() as srv:
         srv.get("/users/1"); time.sleep(0.3)

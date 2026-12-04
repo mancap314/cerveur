@@ -1,0 +1,453 @@
+# Production-readiness plan: limits, hooks, observability
+
+This plan covers the first milestone toward production use. It has five
+phases, done in this order:
+
+| Phase | What | Why first |
+|---|---|---|
+| 0 | Baselines and guardrails | Every later change is checked against them. |
+| 1 | Runtime configuration | Phases 2–4 add settings that must not need a recompile. |
+| 2 | Protection against resource exhaustion | Security: the biggest risk today. |
+| 3 | Application state and hooks (middleware) | Lets auth reject a request before its body is read; logging plugs into it. |
+| 4 | Logging and metrics | Built on the hooks of phase 3 and the counters of phase 2. |
+
+The broader roadmap is in [ROADMAP.md](ROADMAP.md).
+
+**Rules for every item**
+
+- **Performance:** nothing on the request path takes a lock, makes a system
+  call or allocates memory when the feature is turned off. When it is turned
+  on, its cost is measured (phase 0) and written next to the item. Data is
+  kept per reactor and only added up when someone reads it.
+- **Security:** limits are on by default with safe values, and turning one
+  off is an explicit choice. Every new parser or decoder of untrusted input
+  gets a fuzz target. Every rejection is counted, so an attack shows up in
+  the metrics.
+- **Done** means: code, tests (`deploy/run_tests.sh` and CI green on Linux
+  and Windows, sanitizers included), the README and `server.h` comments
+  updated, and a CHANGELOG entry.
+
+---
+
+## Phase 0: baselines and guardrails
+
+- [ ] Commit the work in progress (worker pool `src/pool.c`, outbound TCP
+      `src/tcp.c`, `http_offload`, `tcp_open`), so this plan starts from a
+      clean tree.
+- [ ] Linux benchmark: run `bench.py` on Linux (bare metal or a dedicated VM,
+      not a shared CI runner) for cerveur and the Axum comparison server; save
+      the results as `bench/baseline-linux.json` and add a Linux table to the
+      README.
+- [ ] Save the matching Windows baseline as `bench/baseline-windows.json`.
+- [ ] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive
+      `GET /` requests against a 1-thread server under
+      `valgrind --tool=callgrind` and fails if instructions per request grow
+      by more than 3% over the committed reference
+      (`bench/instructions.txt`). Shared runners are too noisy for wall-clock
+      numbers; instruction counts are stable.
+- [ ] Also record system calls per request from an `-DIO_STATS` build in the
+      same job (reads, writes, wasted calls must not grow).
+- [ ] Document the procedure in the README ("Checking a change for
+      performance regressions").
+
+---
+
+## Phase 1: runtime configuration
+
+Today every limit is a `#define` in `server.c` (`TIMEOUT_MS`,
+`DEFAULT_BODY_LIMIT`, `WS_MAX_MSG`, `WS_PING_MS`, `LINGER_MS`, ...), and only
+four settings are command-line options. Phases 2–4 add about fifteen more.
+
+**Design**
+
+```c
+typedef struct {
+    uint32_t size;                 /* sizeof(http_server_config): lets fields be added later */
+    const char* bind; int port; int threads; int blocking_threads;
+    int header_timeout_ms;         /* whole request head must arrive within this */
+    int idle_timeout_ms;           /* no bytes moving (today both are TIMEOUT_MS) */
+    int keepalive_ms;
+    size_t body_limit;             /* buffered handlers, default 1 MiB */
+    size_t ws_max_message;
+    int ws_ping_ms, ws_pong_ms, ws_stall_ms, sse_keepalive_ms;
+    const char* trust_proxy; bool proxy_protocol;
+    /* phase 2 limits, phase 3 hooks and app state, phase 4 logging: added there */
+} http_server_config;
+
+void http_config_init(http_server_config* cfg);            /* safe defaults */
+int  http_config_parse_args(http_server_config* cfg, int argc, char** argv);  /* 0, or exit code */
+int  http_server_run(const http_server_config* cfg, const http_route* routes);
+/* http_server_main(argc, argv, routes) stays: init + parse_args + run. */
+```
+
+- Settings are copied into one read-only global (`g_cfg`) before the reactors
+  start. Reactors only read it, so it needs no locking, and reading a field
+  costs the same as using a constant.
+- Buffer sizes that decide struct layouts (`IN_CAP`, `IN_BIG_CAP`, `OUT_CAP`,
+  `HDR_ARENA`, `MAX_HEADERS`, `MAX_PARAMS`) stay compile-time for now: making
+  them runtime values changes `struct conn` and `http_ctx` (see ROADMAP §P3).
+
+**Tasks**
+
+- [ ] Add `http_server_config`, `http_config_init`, `http_config_parse_args`
+      and `http_server_run` to `server.h`; rewrite `src/main.c` on top of them.
+- [ ] Split `TIMEOUT_MS` into `header_timeout_ms` and `idle_timeout_ms`.
+      Deadlines are kept in a list sorted by appending (`arm_deadline` in
+      `src/runtime.c`), which only stays sorted if every deadline is "now +
+      the same delay". Keep one list per distinct delay, two lists here, and
+      expire from the front of each.
+- [ ] Replace the remaining `#define` timeouts and limits with `g_cfg` fields;
+      keep the `-D` overrides working as defaults for the test build
+      (`deploy/build_test_server.sh`).
+- [ ] Check every value at startup (ranges, `keepalive >= idle`,
+      `pong < ping`, ...) and print a clear error instead of fixing it up
+      silently (today `--keepalive` below `TIMEOUT_MS` is quietly raised).
+- [ ] `--print-config`: print the effective settings and exit, so deployments
+      can check what they run with.
+- [ ] Tests: argument parsing (good and bad values), and a server started
+      with short timeouts through flags instead of a special build.
+- [ ] Phase 0 gate: no change in instructions per request.
+
+---
+
+## Phase 2: protection against resource exhaustion
+
+What a single client can do today:
+
+- **Hold any number of connections.** There is no limit, globally or per
+  address. Each idle connection costs about 17 KB, and one with a request in
+  progress about 61 KB.
+- **Send a body slowly.** The header phase has a hard 10 s deadline, but
+  while a body is read, every byte that arrives re-arms the deadline
+  (`touch(c)` in `src/connection.c`). A 1 MiB buffered body sent at one byte
+  every 9 s keeps a connection and its context busy for months.
+- **Read a response slowly**, the same way: progress re-arms the deadline.
+- **Make the server use a lot of memory.** Many concurrent 1 MiB buffered
+  bodies, with nothing capping the total.
+- **Send requests without limit.** There is no rate limit.
+
+There are also two bugs when the process runs out of file descriptors:
+
+- **Linux:** when `accept4` fails with `EMFILE`/`ENFILE`, `accept_all`
+  (`src/reactor.c`) stops, but the listener is level-triggered and still
+  readable, so epoll reports it again at once. The reactor spins at 100% CPU
+  until a descriptor is freed.
+- **Windows:** when `WSASocketW` or `AcceptEx` fails in `accept_post`
+  (`src/eventloop.c`), the accept slot is dropped and never posted again.
+  After `ACCEPT_OPS` such failures the server stops accepting connections
+  for good.
+
+**Design**
+
+- **Connection limits are applied by pausing accepts**, not by accepting and
+  closing: extra clients wait in the kernel's backlog, which costs us
+  nothing. Each reactor gets a share of the global limit
+  (`max_connections / threads`), so the check is a local comparison. On
+  Linux, `SO_REUSEPORT` spreads new connections across reactors, and a
+  reactor that is full takes its listener out of epoll until it drops below
+  90% of its share. On Windows, reactor 0 skips full reactors when it deals
+  out connections and stops posting `AcceptEx` when all of them are full.
+- **Per-address state** (connection counts, rate limits) lives in one fixed
+  table shared by all reactors: open addressing, 64K entries by default,
+  keyed by the 16-byte address. Each entry is updated with atomic operations
+  and no locks. The table never grows, so an attacker with many addresses
+  cannot make it use more memory; when it is full, the oldest idle entry is
+  replaced. IPv6 addresses are grouped by /64 (configurable), since one
+  client usually owns a whole /64.
+- **Rate limiting** uses GCRA (one 64-bit "theoretical arrival time" per
+  address, updated with a single compare-and-swap). It is exact across
+  reactors and doesn't need a timer to refill buckets.
+- **Which address counts:** the peer's address, except for `--trust-proxy`
+  peers. For those it is the PROXY protocol address once the header is
+  parsed, or the `X-Forwarded-For` address once the request head is parsed
+  (connection limits can't apply to that one, only rate limits).
+
+**Tasks: out of file descriptors (fix first)**
+
+- [ ] Linux: on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, take the listener out
+      of epoll and put it back after 100 ms (from the reactor's timer
+      check); log the event once per pause (rate-limited, see phase 4) and
+      count it.
+- [ ] Windows: when posting an accept fails, keep the slot and retry it after
+      100 ms; never let `naccept` fall to zero for good.
+- [ ] At startup, raise `RLIMIT_NOFILE` to its hard limit (Linux) and print
+      the result.
+- [ ] Test (Linux): `ulimit -n 64`, open 200 connections, and check that the
+      server's CPU time stays low while it is full and that it accepts again
+      once clients disconnect. Test (Windows): the same with a limit on
+      handles via a job object, or a fault-injection hook (`-DFAULT_ACCEPT`).
+
+**Tasks: connection limits**
+
+- [ ] `max_connections` (default: 90% of `RLIMIT_NOFILE` minus what the pool,
+      outbound TCP and logs need; Windows: 65,536). Pause accepting as
+      described above.
+- [ ] `max_connections_per_ip` (default 256; 0 turns it off). Counted on
+      accept and decremented on close, after the PROXY header when one is
+      expected. Over the limit: close at once, with `SO_LINGER` 0 so no
+      `TIME_WAIT` is left on our side.
+- [ ] `max_requests_per_connection` (default 10,000; 0 = unlimited), then
+      `Connection: close`. It also lets load spread out again over time.
+- [ ] Count everything: connections refused per reason, accept pauses,
+      current connections per reactor (shown by `/stats` now and by the
+      metrics in phase 4).
+- [ ] Tests (`test_limits.py`): the global limit (connection number N+1
+      waits and gets served once one closes), the per-address limit, the
+      per-connection request limit, and per-address limits behind a trusted
+      proxy (PROXY protocol).
+
+**Tasks: slow clients**
+
+- [ ] `body_min_rate` (default 1,024 bytes/s, measured after a 10 s grace
+      period; 0 turns it off): while a body is read, the connection is closed
+      when its average rate falls below it. Check it when the deadline
+      expires (`conn_still_wanted`), not on every read, so it costs nothing
+      per byte. Answer `408` if nothing has been sent yet.
+- [ ] `body_timeout_ms` (default 60 s; 0 = off): the longest a buffered body
+      may take in total. Streaming handlers use the minimum rate only, since
+      they may legitimately stream for a long time.
+- [ ] `response_min_rate` (default 1,024 bytes/s after a 10 s grace period)
+      for plain HTTP responses, computed from bytes the peer acknowledged
+      (`sock_outq`, already used for WebSockets) rather than bytes written.
+      Server-sent events and WebSockets keep their own rules (`WS_STALL_MS`).
+- [ ] Tests: a body sent at 100 bytes/s is cut off after the grace period;
+      one sent at 10 KB/s is not; a client that reads 1 byte every 5 s is
+      disconnected.
+
+**Tasks: memory**
+
+- [ ] `max_buffered_body_total` (default 256 MiB): one global atomic counter
+      of bytes held in buffered request bodies. When a request would go over
+      it (by `Content-Length`, or chunk by chunk), answer `503` with
+      `Retry-After: 1` and close. Changed once per body chunk, not per byte.
+- [ ] Cap what one WebSocket connection holds (message being assembled plus
+      unsent output) and count when it is hit.
+- [ ] `http_set_header` silently drops a header when its 1 KB buffer is full
+      (`xhdr` in `src/http.c`). The hooks of phase 3 will add more headers
+      (CORS, request ID), so make the buffer 4 KB and turn an overflow into a
+      `500` plus an error log, rather than a response missing a header that
+      may matter for security.
+
+**Tasks: rate limiting**
+
+- [ ] Shared per-address table (see design) with GCRA; `rate_limit` (requests
+      per second, 0 = off by default) and `rate_burst`.
+- [ ] `http_route.rate_limit` / `.rate_burst` to override them per route
+      (e.g. a login route).
+- [ ] Over the limit: `429` with `Retry-After`, without reading the body
+      (`Connection: close` if a body was announced). After 10 rejections in a
+      row on one connection, close it.
+- [ ] Fuzz: the table under random addresses and timestamps (counts never
+      underflow, the table stays bounded). TSan: 4 reactors hitting the same
+      entry.
+- [ ] Phase 0 gate: with rate limiting off, no change in instructions per
+      request; with it on, measure and record the cost (target under 2%).
+
+**Tasks: documentation**
+
+- [ ] A README section "Limits and abuse protection": every limit, its
+      default, what the client sees when it is hit, and which numbers to
+      watch.
+
+---
+
+## Phase 3: application state and hooks (middleware)
+
+Handlers have no way to reach application state other than globals:
+`http_route` has no user pointer and the server has no context. There is no
+way to run shared code around handlers (auth, CORS, request IDs, logging),
+and for a security check the timing matters: today `dispatch()` queues
+`100 Continue` as soon as the route is found, so an unauthenticated client is
+invited to upload its body.
+
+**Design**
+
+```c
+typedef enum { HTTP_NEXT, HTTP_DONE } http_hook_result;   /* DONE: the hook responded */
+typedef http_hook_result (*http_before_fn)(http_ctx* x);
+typedef struct { int status; uint64_t bytes_in, bytes_out; int64_t duration_us;
+                 const char* outcome; /* "ok", "timeout", "client_gone", "limit:rate", ... */
+} http_request_info;
+typedef void (*http_after_fn)(http_ctx* x, const http_request_info* info);
+
+typedef struct {
+    http_before_fn before;      /* after routing, before the body is read */
+    http_after_fn  after;       /* when the response is finished, or the request failed */
+    void (*on_response_head)(http_ctx* x, int status);    /* last chance to add headers */
+} http_hooks;
+
+/* In http_route:            const http_hooks* hooks; void* data;
+   In http_server_config:    const http_hooks* hooks;  void* app;
+   Accessors:                void* http_app(x);  void* http_route_data(x); */
+```
+
+- Order: server hooks first, then the route's hooks (before); the reverse for
+  `after`. A list of hooks is a `NULL`-terminated array, so turning hooks off
+  costs one `NULL` check per request.
+- `before` runs on the reactor and must not block (no database calls). Hooks
+  that need to wait, such as an auth service, will come later as coroutine
+  hooks (ROADMAP §D2); until then, check in the handler with
+  `http_blocking`.
+- Route groups: `{ .pattern = "/api/", .group = api_routes, .hooks = &auth }`
+  matches a prefix and then searches a nested table with the rest of the
+  path. Groups can be nested.
+- Per-request slots for passing values between hooks and handlers:
+  `int http_local_key(void)` at startup, then `http_local_set(x, key, ptr)` /
+  `http_local_get(x, key)`. A fixed array of 8 in `http_ctx`, cleared with
+  the context.
+
+**Tasks**
+
+- [ ] `void* data` in `http_route` and `void* app` in the configuration, with
+      `http_route_data()` / `http_app()`. Port `src/demo.c` and
+      `example.cpp` to use them instead of globals.
+- [ ] `before` hooks: run in `conn_run` (`src/connection.c`) right after
+      `dispatch()`. Move the `100 Continue` out of `dispatch()` (`src/http.c`)
+      so it is only sent once every `before` hook has said `HTTP_NEXT`. A hook
+      that responds with a body announced gets `Connection: close` unless the
+      body is small enough to drain (`MAX_DRAIN`).
+- [ ] `after` hooks: called exactly once per request on every path: normal
+      end, error response, timeout, client gone, limit hit, shutdown. Needs
+      `x->status` (set in `write_head`) and byte counts per request (taken
+      from the existing connection totals). For a WebSocket: once at the
+      upgrade (status 101) and once at close, with the session's duration.
+- [ ] `on_response_head` hooks: called from `write_head` before the header
+      block is written.
+- [ ] Route groups with prefix matching; patterns are checked at startup
+      (bad syntax, duplicates, a group without a trailing `/`), so mistakes
+      fail at startup and not on a request.
+- [ ] Error pages: an optional `http_error_fn` in the configuration, used for
+      404, 405, 408, 413, 429, 431 and 503 instead of the built-in text
+      bodies (e.g. for JSON errors). It runs with the same limits as a
+      handler and cannot change the status into a success.
+- [ ] Per-request slots (`http_local_*`).
+- [ ] Built-in hooks in a new file `src/middleware.c`, each optional:
+  - [ ] request ID: takes `X-Request-Id` from trusted proxies only (checked:
+        at most 64 characters from `[A-Za-z0-9._-]`), otherwise generates
+        one from the reactor number, a per-reactor counter and the start
+        time (no shared state, no random-number call); adds it to the
+        response.
+  - [ ] CORS: list of allowed origins (exact match; no reflecting the
+        request's origin by default), answers preflight `OPTIONS`.
+  - [ ] security headers: `X-Content-Type-Options: nosniff`,
+        `Referrer-Policy`, and optionally `Content-Security-Policy` and
+        `Strict-Transport-Security` (only when `http_scheme()` is
+        `https`).
+- [ ] Tests (`test_hooks.py`): order of hooks, short-circuit before the body
+      (assert no `100 Continue` and that the body is never read), `after`
+      called exactly once on each of the paths above, route groups and
+      nested groups, error pages, CORS preflight, request ID from an
+      untrusted versus a trusted peer.
+- [ ] Fuzz: extend `fuzz/fuzz_http.c` to route through groups.
+- [ ] Phase 0 gate: no hooks configured = no change in instructions per
+      request; measure the cost of the request ID, CORS and security headers.
+
+---
+
+## Phase 4: logging and metrics
+
+Today the server prints a few lines at startup and shutdown, and `/stats` is a
+demo route. There is no access log, no error log and no metrics an operator
+can collect.
+
+**Design**
+
+- **Never block a reactor on logging.** Each reactor formats its log lines
+  into its own 64 KB buffer. When the buffer is full, or every 100 ms, it
+  hands the buffer to a single log thread and switches to a spare. If the
+  log thread hasn't returned the spare yet (the disk is slow), lines are
+  dropped and counted (`log_dropped`), never waited for.
+- **Format:** one JSON object per line by default (`--log-format=json`), or a
+  readable text format (`--log-format=text`). Every string taken from a
+  request is escaped (quotes, backslash, control characters, invalid UTF-8)
+  and truncated (path 1 KB, user agent 256 bytes), so a request cannot
+  inject fake lines or blow up the log.
+- **Outputs:** stderr (the default, for systemd/Docker), a file (reopened on
+  `SIGHUP` on Linux, or with `http_log_reopen()`), or a callback
+  `void (*log_sink)(const char* lines, size_t len)` called on the log
+  thread.
+- **Error log** with levels (`error`, `warn`, `info`, `debug`), rate-limited
+  per reactor and per message (e.g. at most 10 a second for the same
+  message, then "N similar messages suppressed"), so an attacker triggering
+  errors cannot flood it.
+- **Metrics** are per-reactor counters and histograms, written only by their
+  own reactor (relaxed atomic stores, no read-modify-write between threads),
+  and added up when read. Latency histograms use fixed buckets (from 50 µs
+  to 10 s, doubling) per route. Time is taken with the monotonic clock
+  (`clock_gettime(CLOCK_MONOTONIC)`, `QueryPerformanceCounter`): two reads
+  per request, about 20 ns each.
+- **Admin listener**, off by default (`--admin=127.0.0.1:9090`): a separate
+  port with its own small route table, `/metrics` (Prometheus text format),
+  `/healthz` (the process is alive) and `/readyz` (accepting; turns to 503
+  while shutting down, so load balancers take the instance out first). It
+  is separate so metrics are never reachable on the public port by
+  accident.
+
+**Tasks: access log**
+
+- [ ] Per-reactor buffers and the log thread, with handoff and drop counting;
+      flushed at shutdown, after the reactors stop.
+- [ ] Access log written by an `after` hook (phase 3), using
+      `http_request_info`. Fields: `ts`, `reactor`, `conn`, `req_id`,
+      `client`, `method`, `path` (no query string by default, since it often
+      holds tokens; `--log-query` to include it), `status`, `bytes_in`,
+      `bytes_out`, `dur_us`, `outcome`, `ua`, and `migrated` (whether the
+      connection changed reactor during the request).
+- [ ] Options: `--access-log=PATH|stderr|off`, `--log-format=json|text`,
+      sampling of successful requests (`--access-log-sample=N`; errors are
+      always logged).
+- [ ] Fuzz target `fuzz/fuzz_log.c`: escaping and truncation of arbitrary
+      bytes always give one valid JSON line.
+
+**Tasks: error log**
+
+- [ ] `http_log(x, level, fmt, ...)` for handlers, and internal logging that
+      replaces the `fprintf(stderr)` calls (`src/main.c`, `src/platform.c`).
+- [ ] Log, with rate limiting: accept pauses, connections refused by limits,
+      memory allocation failures, timeouts by type (at `debug`), protocol
+      errors (at `debug`), worker pool queue growth.
+- [ ] `--log-level=LEVEL`.
+
+**Tasks: metrics**
+
+- [ ] Counters: requests by route and status class, bytes in and out,
+      connections accepted, closed and refused by reason, timeouts by type,
+      rate-limit rejections, WebSocket sessions and messages, pub/sub
+      published, delivered and dropped (`ps_lagged`), migrations, jobs
+      queued, running and finished, outbound TCP connections and failures,
+      log lines dropped.
+- [ ] Gauges: open connections per reactor, requests in progress, buffered
+      body bytes, reactor load (already measured for rebalancing),
+      subscribers per topic count.
+- [ ] Histograms: request duration per route, time to first byte of the
+      request head, job queue wait.
+- [ ] Prometheus text output on the admin listener; `http_metrics_write(buf,
+      cap)` for applications that want to expose it themselves; keep the demo
+      `/stats` route on top of the same data.
+- [ ] `/healthz` and `/readyz`; `readyz` returns 503 from the moment shutdown
+      starts, and shutdown waits `--drain-ms` (default 0) before closing
+      connections, so a load balancer has time to notice.
+- [ ] Tests (`test_observability.py`): one access-log line per request with
+      the right fields; escaping (request a path with quotes, newlines and
+      invalid UTF-8); metric values after a known sequence of requests;
+      `readyz` during shutdown; log lines dropped (not blocking) when the log
+      output is a pipe nobody reads.
+- [ ] Phase 0 gate: logging off = no change in instructions per request;
+      measure and record the cost with the access log on (target: under 5%)
+      and with metrics only (target: under 2%).
+
+**Tasks: documentation**
+
+- [ ] README sections "Logging", "Metrics and health checks", with a sample
+      Prometheus configuration and the alerts worth setting (refused
+      connections, 5xx rate, dropped log lines, reactor load).
+
+---
+
+## Done when
+
+- [ ] All phases checked, CI green on Linux and Windows with sanitizers and
+      fuzzing.
+- [ ] Linux and Windows benchmarks re-run against the phase 0 baselines with
+      every feature at its default, and the results in the README.
+- [ ] A release, `0.2.0`, with the changes in the CHANGELOG.

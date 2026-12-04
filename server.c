@@ -100,8 +100,9 @@
  *
  * Build:
  *   mkdir -p stc && curl -sSLo stc/coroutine.h \
- *     https://raw.githubusercontent.com/stclib/stcsingle/main/stc/coroutine.h
- *   git clone --depth 1 --branch release https://github.com/nodejs/llhttp.git
+ *     https://raw.githubusercontent.com/stclib/stcsingle/581b925fbeacea9c125e61c7a9e4f9a4721c2923/stc/coroutine.h
+ *   git clone --depth 1 --branch release/v9.4.3 https://github.com/nodejs/llhttp.git
+ *   (or deploy/fetch_deps.sh, which pins the same versions)
  *   gcc -std=gnu11 -O2 -Wall -pthread -Illhttp/include -o server server.c \
  *       llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c
  *
@@ -126,7 +127,9 @@
  *                        (trusts 127.0.0.1 and ::1 if --trust-proxy isn't given)
  *   --blocking-threads=N worker threads for blocking jobs (default 16; 0 runs
  *                        them inline on the reactor)
- * Try:   open http://localhost:8080/chat in two browser tabs (pub/sub chat)
+ *   and the limits and timeouts (--header-timeout, --idle-timeout,
+ *   --body-limit, ...): see --help, and --print-config for the values in use.
+ * Try:  open http://localhost:8080/chat in two browser tabs (pub/sub chat)
  *        open http://localhost:8080/ws-test in a browser (WebSocket demo)
  *        curl -d 'hello room' localhost:8080/rooms/lobby   (publish over HTTP)
  *        curl -N localhost:8080/events?n=5      (server-sent events, 1/s)
@@ -176,16 +179,36 @@
 
 #include "src/platform.c"
 
-/* ---- Limits ---- */
+/* ---- Limits fixed at compile time (they size structures) ---- */
 #define IN_CAP        16384    /* socket read buffer per connection */
 #define IN_BIG_CAP    65536    /* ... grown to this while it receives bulk data */
 #define HDR_ARENA     8192     /* request line + headers; beyond this -> 431 */
 #define MAX_HEADERS   64
 #define MAX_PARAMS    8
-#define DEFAULT_BODY_LIMIT (1u << 20)   /* buffered handlers (axum's default is 2 MiB) */
 #define MAX_DRAIN     (1u << 20)        /* unread body we'll discard to keep a connection */
 #define CTX_CACHE     64       /* recycled request contexts per reactor */
+#define MAX_TRUSTED   32       /* --trust-proxy entries */
+#define PS_QUEUE      4096     /* per-subscriber mailbox limit (it grows from 16 as needed);
+                                  beyond this the oldest messages are dropped */
+#define PS_MAX_TOPICS 16       /* subscriptions per handler */
+#define PS_BUCKETS    1024     /* topic registry hash buckets */
+#define LINGER_MAX    (4u << 20)   /* lingering close: max bytes discarded */
+
+/* ---- Defaults of the runtime settings (http_server_config, command-line
+        options). -D overrides change the defaults, e.g. for the test build
+        with short timers (deploy/build_test_server.sh). ---- */
+#ifndef TIMEOUT_MS
+#define TIMEOUT_MS    10000    /* header timeout, and idle timeout between bytes */
+#endif
+#ifndef DEFAULT_KEEPALIVE_MS
+#define DEFAULT_KEEPALIVE_MS 75000   /* idle keep-alive between requests */
+#endif
+#ifndef DEFAULT_BODY_LIMIT
+#define DEFAULT_BODY_LIMIT (1u << 20)   /* buffered handlers (axum's default is 2 MiB) */
+#endif
+#ifndef WS_MAX_MSG
 #define WS_MAX_MSG    (1u << 20)   /* largest incoming WebSocket message -> else 1009 */
+#endif
 #ifndef WS_PING_MS
 #define WS_PING_MS    20000    /* ping a WebSocket after this long without receiving anything */
 #endif
@@ -194,24 +217,18 @@
 #endif
 #ifndef WS_STALL_MS
 #define WS_STALL_MS   60000    /* a WebSocket peer may make no reading progress this long
-                                  (plain HTTP responses: TIMEOUT_MS) */
+                                  (plain HTTP responses: the idle timeout) */
 #endif
 #ifndef SSE_KEEPALIVE_MS
 #define SSE_KEEPALIVE_MS 20000 /* idle server-sent-event streams get a comment line */
 #endif
-#define DEFAULT_KEEPALIVE_MS 75000   /* idle keep-alive between requests (--keepalive) */
-#define MAX_TRUSTED   32       /* --trust-proxy entries */
-#define PS_QUEUE      4096     /* per-subscriber mailbox limit (it grows from 16 as needed);
-                                  beyond this the oldest messages are dropped */
-#define PS_MAX_TOPICS 16       /* subscriptions per handler */
-#define PS_BUCKETS    1024     /* topic registry hash buckets */
+#ifndef LINGER_MS
 #define LINGER_MS     2000     /* lingering close: max time to discard unread input */
-#define LINGER_MAX    (4u << 20)   /* ... and max bytes */
-#define DEFAULT_POOL_THREADS 16    /* worker threads for blocking jobs (--blocking-threads) */
-#ifndef TIMEOUT_MS
-#define TIMEOUT_MS    10000    /* header timeout, and idle timeout between bytes;
-                                  also the granularity of the timers below */
 #endif
+#ifndef DEFAULT_POOL_THREADS
+#define DEFAULT_POOL_THREADS 16    /* worker threads for blocking jobs */
+#endif
+
 #define MAX_EVENTS    256
 #ifndef WORK_US
 #define WORK_US       200      /* CPU burned by /work, to simulate expensive requests */

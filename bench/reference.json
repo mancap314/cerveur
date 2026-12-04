@@ -1,0 +1,6 @@
+{
+  "keepalive.instructions": 5547.0,
+  "keepalive.syscalls": 3.004,
+  "newconn.instructions": 9283.1,
+  "newconn.syscalls": 6.003
+}

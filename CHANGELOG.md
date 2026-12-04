@@ -13,6 +13,23 @@ change the API).
   default 16; 0 runs jobs inline) while the reactor keeps serving other
   connections. A handler that ends while its jobs run hands them its task
   struct, freed after the last one finishes. Demo route `GET /blocking`.
+- Runtime configuration: `http_server_config`, `http_config_init()`,
+  `http_config_parse_args()` and `http_server_run()`. Timeouts and limits
+  that were compile-time constants are now settings and command-line
+  options: `--header-timeout`, `--idle-timeout`, `--body-limit`,
+  `--ws-max-message`, `--ws-ping`, `--ws-pong`, `--ws-stall`,
+  `--sse-keepalive`, `--linger`. `--print-config` prints the settings in use.
+- `test_config.py`: command-line checks, and timeouts set at run time.
+
+### Changed
+- The header timeout and the idle timeout are separate settings (both still
+  default to 10 s).
+- Every setting is checked at startup and a bad value stops the server with
+  a message (exit status 2). `--keepalive` below the header timeout used to
+  be raised silently; it is now an error. Numbers must be whole numbers
+  (`--keepalive=abc` used to mean 0).
+- `deploy/fetch_deps.sh` pins STC (by commit and SHA-256) and llhttp (by
+  release tag) instead of taking the latest versions.
 
 ## [0.1.0] - 2026-09-29
 

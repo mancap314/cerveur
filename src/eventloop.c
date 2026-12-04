@@ -7,18 +7,18 @@
 /* ------------------------------------------------------------------ */
 /* Reactor setup and event loop                                       */
 /* ------------------------------------------------------------------ */
-/* A non-blocking listening socket on g_bind:port, or BAD_SOCK. */
+/* A non-blocking listening socket on the configured address and port, or BAD_SOCK. */
 static sock_t listen_open(int port) {
     struct sockaddr_storage addr;
     memset(&addr, 0, sizeof addr);
     socklen_t addrlen;
     struct sockaddr_in* a4 = (struct sockaddr_in*)&addr;
     struct sockaddr_in6* a6 = (struct sockaddr_in6*)&addr;
-    if (inet_pton(AF_INET, g_bind, &a4->sin_addr) == 1) {
+    if (inet_pton(AF_INET, g_cfg.bind, &a4->sin_addr) == 1) {
         a4->sin_family = AF_INET;
         a4->sin_port = htons((uint16_t)port);
         addrlen = sizeof *a4;
-    } else if (inet_pton(AF_INET6, g_bind, &a6->sin6_addr) == 1) {
+    } else if (inet_pton(AF_INET6, g_cfg.bind, &a6->sin6_addr) == 1) {
         a6->sin6_family = AF_INET6;
         a6->sin6_port = htons((uint16_t)port);
         addrlen = sizeof *a6;
@@ -268,6 +268,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
 
 static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
+    dlink_init(&r->live_head);
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
     pthread_mutex_init(&r->jq_lock, NULL);
@@ -327,6 +328,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
 
 static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
+    dlink_init(&r->live_head);
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
     pthread_mutex_init(&r->jq_lock, NULL);
@@ -355,6 +357,16 @@ static int reactor_open(struct reactor* r) {
 }
 #endif
 
+/* Stop every live connection: its coroutine jumps to cco_finalize, which unlinks it. */
+static void stop_all(struct reactor* r) {
+    for (dlink* L = first_list(r); L; L = next_list(r, L))
+        while (!dlink_empty(L)) {
+            struct conn* c = conn_of(L->next);
+            cco_stop(c);
+            resume(c);
+        }
+}
+
 static void* reactor_run(void* arg) {
     struct reactor* r = arg;
     bool balancing = g_nreactors > 1;
@@ -372,8 +384,9 @@ static void* reactor_run(void* arg) {
 
         /* Sleep until the earliest of: an event, the next deadline, the next tick. */
         int64_t wake_at = balancing ? r->next_tick : INT64_MAX;
-        if (!dlink_empty(&r->live) && conn_of(r->live.next)->deadline < wake_at)
-            wake_at = conn_of(r->live.next)->deadline;
+        for (dlink* L = first_list(r); L; L = next_list(r, L))
+            if (!dlink_empty(L) && conn_of(L->next)->deadline < wake_at)
+                wake_at = conn_of(L->next)->deadline;
         if (r->nheap && r->heap[0]->wake_at < wake_at)
             wake_at = r->heap[0]->wake_at;
         int timeout = -1;
@@ -392,11 +405,12 @@ static void* reactor_run(void* arg) {
             resume_timed(c);
         }
 
-        /* Expire overdue connections; they sit at the front of the list.
+        /* Expire overdue connections; they sit at the front of each list.
            conn_still_wanted() decides who lives on (keep-alive, WebSocket
            pings, sleeping or subscribed handlers). */
-        while (!dlink_empty(&r->live) && conn_of(r->live.next)->deadline <= r->now) {
-            struct conn* c = conn_of(r->live.next);
+        for (dlink* L = first_list(r); L; L = next_list(r, L))
+        while (!dlink_empty(L) && conn_of(L->next)->deadline <= r->now) {
+            struct conn* c = conn_of(L->next);
             if (conn_still_wanted(r, c)) {
                 arm_deadline(c);                     /* moves it to the tail */
                 if (!c->x) in_release_idle(c);       /* idle keep-alive: give back a grown buffer */
@@ -432,11 +446,7 @@ static void* reactor_run(void* arg) {
 #else
     close(r->lfd);
 #endif
-    while (!dlink_empty(&r->live)) {
-        struct conn* c = conn_of(r->live.next);
-        cco_stop(c);                                 /* jump to cco_finalize on resume */
-        resume(c);
-    }
+    stop_all(r);
     bury_dead(r);
     /* Jobs that finish from now on stay in the done queue (main discards
        them once the pool has stopped): no more wake-ups to this reactor. */
@@ -449,11 +459,7 @@ static void* reactor_run(void* arg) {
        wait for them (bounded), stopping any connection that couldn't leave. */
     for (int64_t end = now_ms() + 2000; (r->ndraining || r->nlimbo || r->naccept) && now_ms() < end; ) {
         reactor_poll(r, 50);
-        while (!dlink_empty(&r->live)) {
-            struct conn* c = conn_of(r->live.next);
-            cco_stop(c);
-            resume(c);
-        }
+        stop_all(r);
         bury_dead(r);
     }
     free(r->acc);

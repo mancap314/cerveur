@@ -289,12 +289,12 @@ static void ws_parse(struct conn* c) {
         /* data frame: text/binary starts a message, continuation extends it */
         if (op == 0 ? !x->ws_in_msg : (op > 2 || x->ws_in_msg)) { ws_fail(x, 1002); break; }
         if (op != 0) { x->ws_msg_op = op; x->ws_in_msg = true; x->ws_msg_len = 0; }
-        if (x->ws_msg_len + len > WS_MAX_MSG) { ws_fail(x, 1009); break; }
+        if (x->ws_msg_len + len > g_cfg.ws_max_message) { ws_fail(x, 1009); break; }
         size_t need = x->ws_msg_len + (size_t)len;
         if (need > x->ws_msg_cap) {
             size_t cap = x->ws_msg_cap ? x->ws_msg_cap : 4096;
             while (cap < need) cap *= 2;
-            if (cap > WS_MAX_MSG) cap = WS_MAX_MSG;
+            if (cap > g_cfg.ws_max_message) cap = g_cfg.ws_max_message;
             char* m = realloc(x->ws_msg, cap);
             if (!m) { ws_fail(x, 1011); break; }
             x->ws_msg = m;

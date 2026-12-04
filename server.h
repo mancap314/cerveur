@@ -85,12 +85,45 @@ typedef struct {
     size_t body_limit;         /* buffered: max request body (0 = default) */
 } http_route;
 
+/* Server settings. Start from http_config_init() (safe defaults), change what
+   you need, then http_server_run(). Every value is checked when the server
+   starts: a bad one stops it with a message instead of being adjusted
+   silently. Durations are in milliseconds; timeouts and keepalives are
+   checked at the granularity of idle_timeout_ms (and header_timeout_ms for
+   connections between requests). */
+typedef struct http_server_config {
+    uint32_t size;             /* sizeof(http_server_config), set by http_config_init */
+    const char* bind;          /* listen address: "0.0.0.0" (default), "::", "127.0.0.1" */
+    int port;                  /* default 8080 */
+    int threads;               /* reactor threads; 0 (default) = one per CPU */
+    int blocking_threads;      /* worker pool for http_offload; 0 runs jobs inline (default 16) */
+    int header_timeout_ms;     /* a request head must arrive within this (default 10000) */
+    int idle_timeout_ms;       /* no byte moving in either direction (default 10000) */
+    int keepalive_ms;          /* idle time allowed between requests (default 75000) */
+    size_t body_limit;         /* buffered request bodies, unless the route sets one (1 MiB) */
+    size_t ws_max_message;     /* largest incoming WebSocket message, else close 1009 (1 MiB) */
+    int ws_ping_ms;            /* ping a quiet WebSocket after this long (default 20000) */
+    int ws_pong_ms;            /* ... and close it if nothing comes back within this (10000) */
+    int ws_stall_ms;           /* a WebSocket peer may take none of our data this long (60000) */
+    int sse_keepalive_ms;      /* comment line on a quiet server-sent-event stream (20000) */
+    int linger_ms;             /* lingering close: max time to discard unread input (2000) */
+    const char* trust_proxy;   /* proxies allowed to set X-Forwarded-* / send PROXY headers:
+                                  comma-separated addresses or CIDRs, or NULL (default) */
+    bool proxy_protocol;       /* every connection starts with a PROXY v1/v2 header */
+} http_server_config;
+
+void http_config_init(http_server_config* cfg);
+/* Apply command-line options (see --help) to cfg. Returns -1 to go on and run
+   the server, or an exit code: 0 after --help or --print-config, 2 for a bad
+   argument (with a message on stderr). */
+int  http_config_parse_args(http_server_config* cfg, int argc, char* argv[]);
 /* Run the server with these routes (a table ended by an all-zero entry) until
-   SIGINT/SIGTERM (Windows: Ctrl+C / Ctrl+Break). argv takes the usual
-   options: [--bind=ADDR] [--keepalive=MS] [--trust-proxy=LIST]
-   [--proxy-protocol] [--blocking-threads=N] [port] [threads]. Returns the
-   process exit code. */
-int http_server_main(int argc, char* argv[], const http_route* routes);
+   SIGINT/SIGTERM (Windows: Ctrl+C / Ctrl+Break). Returns the process exit
+   code (2 if a setting is invalid). */
+int  http_server_run(const http_server_config* cfg, const http_route* routes);
+/* The same from the command line: http_config_init, http_config_parse_args,
+   then http_server_run. */
+int  http_server_main(int argc, char* argv[], const http_route* routes);
 
 /* Every streaming task struct starts with these two fields. The connection
    allocates the struct zeroed, sets x, and resumes it until it's done.

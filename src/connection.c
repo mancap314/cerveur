@@ -62,10 +62,10 @@ static int conn_run(struct conn* c) {
     http_ctx* x = c->x;                         /* re-read on every resume */
     cco_async (c) {
         /* ---- 0. PROXY protocol header, if configured: only trusted peers,
-               and it must arrive within TIMEOUT_MS ---- */
-        if (g_proxy_protocol) {
+               and it must arrive within the header timeout ---- */
+        if (g_cfg.proxy_protocol) {
             if (!ip_trusted(&c->peer)) cco_return;
-            touch(c);
+            set_phase_head(c, true);
             for (;;) {
                 int pr = proxy_header_parse(c);
                 if (pr > 0) break;
@@ -78,9 +78,10 @@ static int conn_run(struct conn* c) {
         }
 
         for (;;) {
-            /* ---- 1. Request head: must arrive within TIMEOUT_MS ---- */
+            /* ---- 1. Request head: must arrive within the header timeout
+                   (between requests, idle time counts against keepalive) ---- */
             set_interest(c, EPOLLIN);
-            touch(c);
+            set_phase_head(c, true);
             while (!(x && x->head_done)) {
                 if (c->in_off < c->in_len) {
                     if (!x && !(x = c->x = ctx_acquire(c))) cco_return;
@@ -94,6 +95,7 @@ static int conn_run(struct conn* c) {
                 if (fill(c) < 0) c->eof = true;
             }
             atomic_fetch_add_explicit(&c->r->requests, 1, memory_order_relaxed);
+            set_phase_head(c, false);           /* from now on: idle timeout */
 
             /* ---- 2. Route ---- */
             if (!x->err) dispatch(x);
@@ -279,11 +281,11 @@ static int conn_run(struct conn* c) {
             /* Lingering close: if the client may still be sending (e.g. we
                answered 413 mid-upload), closing now would make the kernel
                reset the connection and the client might never read our
-               response. Stop sending, discard input for up to LINGER_MS
+               response. Stop sending, discard input for up to linger_ms
                (bounded by LINGER_MAX bytes), then close. */
             if (c->linger && !c->eof) {
                 shutdown(c->fd, SHUT_WR);
-                timer_arm(c, c->r->now + LINGER_MS);
+                timer_arm(c, c->r->now + g_cfg.linger_ms);
                 set_interest(c, EPOLLIN);
                 c->lingered = 0;
                 for (;;) {

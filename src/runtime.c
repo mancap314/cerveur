@@ -45,11 +45,21 @@ struct job;
 typedef struct { uint8_t b[16]; } ipaddr;
 typedef struct { ipaddr net; int bits; } cidr;
 
-/* Settings from the command line. */
-static const char* g_bind = "0.0.0.0";
-static int     g_keepalive_ms = DEFAULT_KEEPALIVE_MS;
-static bool    g_proxy_protocol;
-static cidr    g_trusted[MAX_TRUSTED];
+/* Settings (http_server_config). Defaults here, so code that runs without
+   http_server_run (the fuzz targets) sees sane values; http_server_run
+   replaces them with the checked configuration before any thread starts,
+   and from then on they are only read. */
+#define HTTP_CONFIG_DEFAULTS {                                              \
+    .size = sizeof(http_server_config), .bind = "0.0.0.0", .port = 8080,    \
+    .threads = 0, .blocking_threads = DEFAULT_POOL_THREADS,                 \
+    .header_timeout_ms = TIMEOUT_MS, .idle_timeout_ms = TIMEOUT_MS,         \
+    .keepalive_ms = DEFAULT_KEEPALIVE_MS, .body_limit = DEFAULT_BODY_LIMIT, \
+    .ws_max_message = WS_MAX_MSG, .ws_ping_ms = WS_PING_MS,                 \
+    .ws_pong_ms = WS_PONG_MS, .ws_stall_ms = WS_STALL_MS,                   \
+    .sse_keepalive_ms = SSE_KEEPALIVE_MS, .linger_ms = LINGER_MS,           \
+    .trust_proxy = NULL, .proxy_protocol = false }
+static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
+static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
 
 /* I/O counters for benchmarking, compiled in with -DIO_STATS and shown by
@@ -84,7 +94,10 @@ struct reactor {
     poll_t ep;
     pthread_t thread;
     int64_t now;               /* cached monotonic ms, refreshed after each epoll_wait */
-    dlink live;                /* live connections, earliest deadline first */
+    /* Live connections, earliest deadline first, in two lists: deadlines are
+       always "now + the list's delay", so appending keeps each list sorted. */
+    dlink live;                /* idle timeout: a request or a stream in progress */
+    dlink live_head;           /* header timeout: waiting for a request head */
     bool stopping;
 
     pthread_mutex_t inbox_lock;/* migration inbox: other reactors push, we drain */
@@ -246,6 +259,7 @@ cco_task_struct (conn) {
     int heap_idx;              /* position in r->heap, or -1 */
     bool timer_moved;          /* timer detached during migration, re-add on arrival */
     bool fresh;                /* in an inbox, just accepted and not started yet */
+    bool in_head;              /* waiting for a request head: on r->live_head */
     bool timed_out, eof, paused, progress, woken, rdhup, linger;
     bool dead;                 /* finished; freed at the end of the loop iteration */
     struct conn* dead_next;
@@ -305,11 +319,27 @@ static bool io_busy(const struct conn* c) { (void)c; return false; }
 
 /* ---- Deadlines ---- */
 
-/* All deadlines armed here are now + TIMEOUT_MS, so appending keeps the list sorted. */
+static dlink* deadline_list(struct reactor* r, const struct conn* c) {
+    return c->in_head ? &r->live_head : &r->live;
+}
+/* Both deadline lists, for code that visits every live connection:
+   for (dlink* L = first_list(r); L; L = next_list(r, L)) */
+static dlink* first_list(struct reactor* r) { return &r->live; }
+static dlink* next_list(struct reactor* r, dlink* L) { return L == &r->live ? &r->live_head : NULL; }
+
+/* Deadlines armed here are now + the list's delay, so appending keeps it sorted. */
 static void arm_deadline(struct conn* c) {
-    c->deadline = c->r->now + TIMEOUT_MS;
+    c->deadline = c->r->now + (c->in_head ? g_cfg.header_timeout_ms : g_cfg.idle_timeout_ms);
     dlink_remove(&c->link);
-    dlink_push_back(&c->r->live, &c->link);
+    dlink_push_back(deadline_list(c->r, c), &c->link);
+}
+
+/* Switch between waiting for a request head and handling one, re-arming the
+   deadline with the new list's delay. */
+static void set_phase_head(struct conn* c, bool in_head) {
+    c->in_head = in_head;
+    c->last_io = c->r->now;
+    arm_deadline(c);
 }
 
 /* Re-arm the deadline because bytes moved (or a request started). */
@@ -321,8 +351,9 @@ static void touch(struct conn* c) {
 /* A migrated connection keeps its original deadline, which may be earlier than
    ones already queued here, so walk back from the tail to its sorted place. */
 static void insert_by_deadline(struct reactor* r, struct conn* c) {
-    dlink* pos = r->live.prev;
-    while (pos != &r->live && conn_of(pos)->deadline > c->deadline)
+    dlink* L = deadline_list(r, c);
+    dlink* pos = L->prev;
+    while (pos != L && conn_of(pos)->deadline > c->deadline)
         pos = pos->prev;
     dlink_insert_after(pos, &c->link);
 }

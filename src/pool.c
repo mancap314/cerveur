@@ -68,7 +68,6 @@ static struct {
     pthread_t* threads;
     _Atomic int busy;          /* workers running a job (for /stats) */
 } g_pool = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
-static int g_pool_size = DEFAULT_POOL_THREADS;
 
 static void job_keep_release(struct job_keep* k) {
     if (k && --k->refs == 0) {

@@ -31,23 +31,26 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
 
 ## Phase 0: baselines and guardrails
 
-- [ ] Commit the work in progress (worker pool `src/pool.c`, outbound TCP
-      `src/tcp.c`, `http_offload`, `tcp_open`), so this plan starts from a
-      clean tree.
-- [ ] Linux benchmark: run `bench.py` on Linux (bare metal or a dedicated VM,
+- [x] Commit the work in progress, so this plan starts from a clean tree.
+      *Done differently:* the worker pool (`src/pool.c`, `http_offload`) was
+      unfinished and got finished, tested and committed; outbound TCP
+      (`tcp_open`, `src/tcp.c` never existed) was dropped and is now part of
+      ROADMAP §F2.
+- [ ] Linux benchmark (needs a Linux machine; none was available): run `bench.py` on Linux (bare metal or a dedicated VM,
       not a shared CI runner) for cerveur and the Axum comparison server; save
       the results as `bench/baseline-linux.json` and add a Linux table to the
       README.
-- [ ] Save the matching Windows baseline as `bench/baseline-windows.json`.
-- [ ] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive
+- [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
+      (The laptop was busy: p99 latencies of 33 ms show the noise.)
+- [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive
       `GET /` requests against a 1-thread server under
       `valgrind --tool=callgrind` and fails if instructions per request grow
       by more than 3% over the committed reference
-      (`bench/instructions.txt`). Shared runners are too noisy for wall-clock
+      (`bench/reference.json`, written by `bench/gate.py --update`). Shared runners are too noisy for wall-clock
       numbers; instruction counts are stable.
-- [ ] Also record system calls per request from an `-DIO_STATS` build in the
+- [x] Also record system calls per request from an `-DIO_STATS` build in the
       same job (reads, writes, wasted calls must not grow).
-- [ ] Document the procedure in the README ("Checking a change for
+- [x] Document the procedure in the README ("Checking a change for
       performance regressions").
 
 ---
@@ -89,23 +92,24 @@ int  http_server_run(const http_server_config* cfg, const http_route* routes);
 
 **Tasks**
 
-- [ ] Add `http_server_config`, `http_config_init`, `http_config_parse_args`
+- [x] Add `http_server_config`, `http_config_init`, `http_config_parse_args`
       and `http_server_run` to `server.h`; rewrite `src/main.c` on top of them.
-- [ ] Split `TIMEOUT_MS` into `header_timeout_ms` and `idle_timeout_ms`.
+- [x] Split `TIMEOUT_MS` into `header_timeout_ms` and `idle_timeout_ms`.
       Deadlines are kept in a list sorted by appending (`arm_deadline` in
       `src/runtime.c`), which only stays sorted if every deadline is "now +
       the same delay". Keep one list per distinct delay, two lists here, and
       expire from the front of each.
-- [ ] Replace the remaining `#define` timeouts and limits with `g_cfg` fields;
+- [x] Replace the remaining `#define` timeouts and limits with `g_cfg` fields;
       keep the `-D` overrides working as defaults for the test build
       (`deploy/build_test_server.sh`).
-- [ ] Check every value at startup (ranges, `keepalive >= idle`,
+- [x] Check every value at startup (ranges, `keepalive >= idle`,
       `pong < ping`, ...) and print a clear error instead of fixing it up
       silently (today `--keepalive` below `TIMEOUT_MS` is quietly raised).
-- [ ] `--print-config`: print the effective settings and exit, so deployments
+- [x] `--print-config`: print the effective settings and exit, so deployments
       can check what they run with.
-- [ ] Tests: argument parsing (good and bad values), and a server started
-      with short timeouts through flags instead of a special build.
+- [x] Tests: argument parsing (good and bad values), and a server started
+      with short timeouts through flags instead of a special build
+      (`test_config.py`, run by `deploy/run_tests.sh`).
 - [ ] Phase 0 gate: no change in instructions per request.
 
 ---

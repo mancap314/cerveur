@@ -129,16 +129,16 @@ static void accept_all(struct reactor* r) {
 /* Deadlines: keep-alive, pings and keepalive comments                 */
 /* ------------------------------------------------------------------ */
 
-/* A connection's deadline (TIMEOUT_MS after its last activity) has passed.
+/* A connection's deadline (its list's timeout after its last activity) has passed.
    Return true to keep it: its deadline is re-armed, and if a WebSocket ping
    or SSE keepalive was requested here it is resumed to send it. */
 static bool conn_still_wanted(struct reactor* r, struct conn* c) {
     http_ctx* x = c->x;
     if (!x)                     /* between requests: keep-alive, but a fresh connection
                                    gets only the header timeout to start its first one */
-        return c->served && r->now - c->last_io < g_keepalive_ms;
+        return c->served && r->now - c->last_io < g_cfg.keepalive_ms;
     bool out_pending = x->out_off < x->out_len || x->ext_off < x->ext_len;
-    if (!x->ws && out_pending && r->now - c->last_tx >= TIMEOUT_MS)
+    if (!x->ws && out_pending && r->now - c->last_tx >= g_cfg.idle_timeout_ms)
         return false;                                       /* client stopped reading */
     if (x->ws) {
         /* Backlog includes what the kernel still holds for the peer: a ping
@@ -154,15 +154,15 @@ static bool conn_still_wanted(struct reactor* r, struct conn* c) {
             c->kq_moved_at = r->now;
         }
         if (out_pending || kq > 0) {
-            if (r->now - c->kq_moved_at >= WS_STALL_MS) return false;   /* stopped reading */
+            if (r->now - c->kq_moved_at >= g_cfg.ws_stall_ms) return false;   /* stopped reading */
             if (x->ws_ping_out) x->ws_ping_at = r->now;     /* its answer can't be due yet */
             return true;
         }
         if (x->ws_ping_out) {                               /* heard anything since the ping? */
             if (c->last_rx >= x->ws_ping_at) x->ws_ping_out = false;
-            else return r->now - x->ws_ping_at < WS_PONG_MS;
+            else return r->now - x->ws_ping_at < g_cfg.ws_pong_ms;
         }
-        if (r->now - c->last_rx >= WS_PING_MS) {            /* quiet: ping it */
+        if (r->now - c->last_rx >= g_cfg.ws_ping_ms) {            /* quiet: ping it */
             x->ws_ping_due = x->ws_ping_out = true;
             x->ws_ping_at = r->now;
         }
@@ -170,7 +170,7 @@ static bool conn_still_wanted(struct reactor* r, struct conn* c) {
     }
     if (c->heap_idx >= 0 || ps_listening(c) || c->jobs) {   /* handler sleeping / subscribed /
                                                                waiting for a blocking job */
-        if (x->sse && !out_pending && r->now - c->last_tx >= SSE_KEEPALIVE_MS)
+        if (x->sse && !out_pending && r->now - c->last_tx >= g_cfg.sse_keepalive_ms)
             x->sse_keepalive_due = true;
         return true;
     }
@@ -440,7 +440,8 @@ static void rebalance_tick(struct reactor* r) {
     struct conn* cand[MAX_MIGRATE];
     int64_t weight[MAX_MIGRATE];
     int ncand = 0;
-    for (dlink* p = r->live.next; p != &r->live; p = p->next) {
+    for (dlink* L = first_list(r); L; L = next_list(r, L))
+    for (dlink* p = L->next; p != L; p = p->next) {
         struct conn* c = conn_of(p);
         int64_t w = c->win_ns;
         c->win_ns = 0;

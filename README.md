@@ -125,10 +125,23 @@ Useful compile-time options:
 | Option | Meaning |
 |---|---|
 | `--bind=ADDR` | Listen address (default `0.0.0.0`; `::` for dual stack; `127.0.0.1` behind a proxy). |
-| `--keepalive=MS` | Idle keep-alive between requests (default 75000). |
 | `--trust-proxy=LIST` | Comma-separated addresses/CIDRs of your proxies, e.g. `127.0.0.1,::1,10.0.0.0/8`; only these may set `X-Forwarded-*` or send PROXY headers. |
 | `--proxy-protocol` | Every connection starts with a PROXY v1/v2 header. |
 | `--blocking-threads=N` | Worker threads for blocking jobs (default 16; 0 runs jobs inline on the reactor). |
+| `--header-timeout=MS` | Time for a whole request head to arrive (default 10000). |
+| `--idle-timeout=MS` | Time without a byte moving while a request is handled (default 10000). |
+| `--keepalive=MS` | Idle keep-alive between requests (default 75000; at least the header timeout). |
+| `--body-limit=SIZE` | Largest buffered request body, unless the route sets its own (default 1M; `K`, `M`, `G` suffixes). |
+| `--ws-max-message=SIZE` | Largest incoming WebSocket message; larger ones close the connection with 1009 (default 1M). |
+| `--ws-ping=MS`, `--ws-pong=MS` | Ping a quiet WebSocket after this long (default 20000), and close it if nothing answers within this (default 10000). |
+| `--ws-stall=MS` | How long a WebSocket peer may take none of our data (default 60000). |
+| `--sse-keepalive=MS` | Comment line on a quiet server-sent-event stream (default 20000). |
+| `--linger=MS` | Lingering close: how long to discard unread input before closing (default 2000). |
+| `--print-config` | Print the settings that would be used, and exit. |
+
+Every value is checked at startup: a bad one stops the server with a message
+(exit status 2) instead of being adjusted silently. `--print-config` shows
+what a deployment actually runs with.
 
 The demo routes show every feature:
 
@@ -170,7 +183,18 @@ int main(int argc, char** argv) { return http_server_main(argc, argv, routes); }
     gcc -c -O2 -pthread -Illhttp/include -DSERVER_NO_MAIN server.c llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c
     g++ -std=c++17 -O2 -pthread -Illhttp/include example.cpp *.o -o example    # Windows: add -lws2_32
 
-`http_server_main` takes the same command-line options as the demo.
+`http_server_main` takes the same command-line options as the demo. To set
+things from code instead, fill an `http_server_config`:
+
+```c
+http_server_config cfg;
+http_config_init(&cfg);                 /* safe defaults */
+cfg.port = 9000;
+cfg.body_limit = 8 << 20;
+int rc = http_config_parse_args(&cfg, argc, argv);   /* optional: command line on top */
+if (rc >= 0) return rc;                 /* --help, --print-config, or a bad option */
+return http_server_run(&cfg, routes);   /* checks every value first */
+```
 `example.cpp` shows a buffered handler (a plain function or a capture-less
 lambda), a streaming handler with a timer, and a WebSocket handler in C++. The
 demo handlers in `src/demo.c` cover the rest of the API.
@@ -288,12 +312,13 @@ a `-DIO_STATS` build it also shows system calls per request.
 The test suites run against a running server (they need Python 3 and
 `pip install websockets`, and exit with status 1 if a check fails):
 
-    deploy/run_tests.sh ./server       # starts it, runs the three suites, stops it
+    deploy/run_tests.sh ./server       # starts it, runs the four suites, stops it
 
     ./server 8080 &                    # or by hand:
     python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (29 checks)
     python3 test_ws.py 8080        # WebSocket protocol, timers, idle timeouts (35 checks)
     python3 test_ps.py 8080        # pub/sub: rooms, fan-out, ordering, slow subscribers (14 checks)
+    python3 test_config.py ./server    # settings and run-time timeouts (starts its own servers)
 
 `deploy/run_tests.sh` also fails if the server dies, if a sanitizer reports
 anything, or (on Linux) if it doesn't shut down cleanly. On Windows, run it
@@ -338,7 +363,7 @@ and builds and tests on Windows (MinGW-w64).
 |---|---|
 | `server.c` | What you compile: overview, includes and tunable limits; includes the files in `src/` in order. |
 | `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `demo.c` (demo routes), `main.c`. Not compiled on their own. |
-| `server.h` | Public API for handlers, and `http_server_main()` for library builds. |
+| `server.h` | Public API for handlers, and `http_server_config` / `http_server_run()` for library builds. |
 | `example.cpp` | Using the server from C++. |
 | `bench.py` | Benchmark driver (oha-based). |
 | `test_http.py`, `test_ws.py`, `test_ps.py`, `test_proxy.py` | Test suites. |

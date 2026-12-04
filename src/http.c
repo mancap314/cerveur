@@ -855,7 +855,7 @@ static void dispatch(http_ctx* x) {
         x->body_mode = BODY_STREAM;
     } else {
         x->body_mode = BODY_BUFFER;
-        x->body_limit = x->route->body_limit ? x->route->body_limit : DEFAULT_BODY_LIMIT;
+        x->body_limit = x->route->body_limit ? x->route->body_limit : g_cfg.body_limit;
         if (x->content_length > (int64_t)x->body_limit) {
             x->err = 413;                       /* reject before reading anything */
             x->close = true;                    /* the body isn't worth draining */

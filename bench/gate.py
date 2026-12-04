@@ -106,6 +106,7 @@ def stop(p):
 
 
 PROFILE = None                          # --profile: print where the instructions go
+SERVER_ARGS = []                        # --server-args: options for the server (e.g. a feature on)
 
 
 def instructions(server, port, fn, n):
@@ -113,7 +114,7 @@ def instructions(server, port, fn, n):
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "cg.out")
         p = start(["valgrind", "--tool=callgrind", f"--callgrind-out-file={out}",
-                   server, "--bind=127.0.0.1", "--blocking-threads=0", str(port), "1"], port, 60)
+                   server, "--bind=127.0.0.1", "--blocking-threads=0", *SERVER_ARGS, str(port), "1"], port, 60)
         try:
             fn(port, n)
         finally:
@@ -153,7 +154,7 @@ def stats(port):
 
 def syscalls(server, port, fn, n):
     """System calls per request (recv + send + epoll_ctl + epoll_wait + accept)."""
-    p = start([server, "--bind=127.0.0.1", "--blocking-threads=0", str(port), "1"], port, 10)
+    p = start([server, "--bind=127.0.0.1", "--blocking-threads=0", *SERVER_ARGS, str(port), "1"], port, 10)
     try:
         before = stats(port)
         fn(port, n)
@@ -175,10 +176,13 @@ def main():
     ap.add_argument("--max-growth", type=float, default=0.03, help="allowed instruction growth (0.03 = 3%%)")
     ap.add_argument("--port", type=int, default=18300)
     ap.add_argument("--update", action="store_true", help="write the measured values as the reference")
+    ap.add_argument("--server-args", default="",
+                    help="extra server options, e.g. '--access-log=/dev/null' to measure a feature's cost")
     ap.add_argument("--profile", action="store_true",
                     help="also print, per scenario, the functions the instructions go to")
     args = ap.parse_args()
-    global PROFILE
+    global PROFILE, SERVER_ARGS
+    SERVER_ARGS = args.server_args.split()
 
     ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}
     got, failed = {}, False

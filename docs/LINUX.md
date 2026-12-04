@@ -6,8 +6,10 @@ laptop: the Linux benchmark (`docs/PLAN.md`, phase 0 and "Done when").
 
 Written for Ubuntu 24.04 (also fine on Debian 12 or another recent
 Debian-based system). Run every command from a normal user account with
-`sudo` rights. Each step says what you should see; if you see something
-else, stop and keep the output.
+`sudo` rights, in **bash** (in zsh, `$LLHTTP` below isn't split into its
+three file names; start `bash` first). Each step says what you should see;
+if you see something else, stop and keep the output. Results of a run on
+Debian 12: [LINUX_RESULTS.md](LINUX_RESULTS.md).
 
 | Steps | Needed for | Time |
 |---|---|---|

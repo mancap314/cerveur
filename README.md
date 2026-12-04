@@ -464,10 +464,24 @@ connection; Axum moves large bodies about 10% more cheaply (building cerveur
 with `-DOUT_CAP=131072` closes most of that gap). Axum does far more (HTTP/2,
 TLS, middleware), so this compares the core HTTP/1.1 path only.
 
-**Caveats.** One laptop, loopback only, Windows only: the Linux build has not
-been benchmarked, and a real network changes the cost of sending. Run-to-run
-noise on this machine reached 10–30%, so compare builds by alternating them
-and looking at paired differences rather than single runs.
+**Caveats.** One laptop, loopback only, and a real network changes the cost
+of sending. Run-to-run noise on this machine reached 10–30%, so compare
+builds by alternating them and looking at paired differences rather than
+single runs.
+
+**On Linux.** `bench.py` on another laptop: Intel Core i5-10300H, Debian 12,
+gcc 12, `performance` CPU governor; the server on 2 physical cores, oha on 2
+others; medians of 3 runs of 5 s (`bench/baseline-linux.json`; details in
+[docs/LINUX_RESULTS.md](docs/LINUX_RESULTS.md)):
+
+| Scenario | Requests/s | Latency p50 / p99 | Server CPU per request | Server CPU busy |
+|---|---|---|---|---|
+| `GET /`, 64 keep-alive connections | 202,800 | 0.17 / 0.31 ms | 7.3 µs | 68% |
+| `GET /`, 32 connections, a new TCP connection per request | 32,600 | 0.48 / 20.5 ms | 28.6 µs | 46% |
+| `GET /stream?n=2000`, 16 connections | 15,500 (293 MB/s) | 1.0 / 2.1 ms | 129 µs | 99% |
+| `POST /echo` with 64 KB bodies, 16 connections | 44,300 (2.9 GB/s) | 0.20 / 2.1 ms | 42.6 µs | 93% |
+
+Run-to-run noise there was about 1%, much lower than on the Windows laptop.
 
 **Since 0.1.0.** The limits, hooks, logging and metrics added in 0.2 were
 measured two ways. Counting instructions under callgrind on Linux (CI's
@@ -475,9 +489,11 @@ performance gate, every feature at its default), a keep-alive `GET /`
 costs 3,836 instructions against 5,547 in 0.1.0 (−31%), and a request on a
 new connection 7,619 against 9,283 (−18%): writing response heads without
 the printf-like formatter more than paid for the new features. On this
-laptop, four rounds alternating 0.1.0 and 0.2 builds on the `hello`,
-`stream` and `echo` scenarios showed no difference beyond the noise in
-either direction. The Linux throughput benchmark is still to be done.
+Windows laptop, four rounds alternating 0.1.0 and 0.2 builds on the
+`hello`, `stream` and `echo` scenarios showed no difference beyond the
+noise in either direction. On Linux, three alternating rounds put
+throughput and CPU per request within 1.5% of 0.1.0 in every scenario,
+with mixed signs between rounds: the new features cost nothing measurable.
 
 **Running the benchmark yourself:**
 

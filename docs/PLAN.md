@@ -36,10 +36,13 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       unfinished and got finished, tested and committed; outbound TCP
       (`tcp_open`, `src/tcp.c` never existed) was dropped and is now part of
       ROADMAP §F2.
-- [ ] Linux benchmark (needs a Linux machine; none was available): run `bench.py` on Linux (bare metal or a dedicated VM,
-      not a shared CI runner) for cerveur and the Axum comparison server; save
-      the results as `bench/baseline-linux.json` and add a Linux table to the
-      README.
+- [x] Linux benchmark: run `bench.py` on Linux (bare metal or a dedicated VM,
+      not a shared CI runner) for cerveur; save the results as
+      `bench/baseline-linux.json` and add a Linux table to the README. *Done
+      on a Debian 12 laptop following docs/LINUX.md; results in
+      docs/LINUX_RESULTS.md.*
+- [ ] The same for the Axum comparison server (its source isn't in the
+      repository yet).
 - [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
       (The laptop was busy: p99 latencies of 33 ms show the noise.)
 - [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive
@@ -517,5 +520,6 @@ can collect.
       feature at its default, and the results in the README: no difference
       beyond this laptop's noise (four alternating rounds against the 0.1.0
       build); the instruction counts show −31% / −18%.
-- [ ] Linux benchmark (needs a Linux machine).
+- [x] Linux benchmark: same throughput and CPU per request as 0.1.0, within
+      1.5% (docs/LINUX_RESULTS.md).
 - [ ] A release, `0.2.0`, with the changes in the CHANGELOG.

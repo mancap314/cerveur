@@ -99,6 +99,8 @@ jobs:
             echo "=== $opts"
             python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
           done
+          echo "=== where an access-log line goes"
+          python3 bench/gate.py --server ./server --server-args="--access-log=/dev/null" --profile               --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
       - name: Where the instructions go, here and at the reference's commit
         if: failure()
         run: |

@@ -510,6 +510,9 @@ can collect.
 
 - [ ] All phases checked, CI green on Linux and Windows with sanitizers and
       fuzzing.
-- [ ] Linux and Windows benchmarks re-run against the phase 0 baselines with
-      every feature at its default, and the results in the README.
+- [x] Windows benchmark re-run against the phase 0 baseline with every
+      feature at its default, and the results in the README: no difference
+      beyond this laptop's noise (four alternating rounds against the 0.1.0
+      build); the instruction counts show −31% / −18%.
+- [ ] Linux benchmark (needs a Linux machine).
 - [ ] A release, `0.2.0`, with the changes in the CHANGELOG.

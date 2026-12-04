@@ -469,6 +469,16 @@ been benchmarked, and a real network changes the cost of sending. Run-to-run
 noise on this machine reached 10–30%, so compare builds by alternating them
 and looking at paired differences rather than single runs.
 
+**Since 0.1.0.** The limits, hooks, logging and metrics added in 0.2 were
+measured two ways. Counting instructions under callgrind on Linux (CI's
+performance gate, every feature at its default), a keep-alive `GET /`
+costs 3,836 instructions against 5,547 in 0.1.0 (−31%), and a request on a
+new connection 7,619 against 9,283 (−18%): writing response heads without
+the printf-like formatter more than paid for the new features. On this
+laptop, four rounds alternating 0.1.0 and 0.2 builds on the `hello`,
+`stream` and `echo` scenarios showed no difference beyond the noise in
+either direction. The Linux throughput benchmark is still to be done.
+
 **Running the benchmark yourself:**
 
     python bench.py --oha path/to/oha --save before.json

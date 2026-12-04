@@ -132,6 +132,7 @@ static const ipaddr* client_addr(http_ctx* x) {
 }
 
 const char* http_client_ip(http_ctx* x) {
+    if (!ip_trusted(&x->c->client)) return x->c->client_str;   /* no proxy to look behind */
     if (!x->client_ip[0]) ip_to_str(client_addr(x), x->client_ip, sizeof x->client_ip);
     return x->client_ip;
 }

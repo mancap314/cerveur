@@ -97,7 +97,7 @@ jobs:
         run: |
           for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000"; do
             echo "=== $opts"
-            python3 bench/gate.py --server ./server --server-args "$opts" --port 18330 || true
+            python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
           done
       - name: Where the instructions go, here and at the reference's commit
         if: failure()

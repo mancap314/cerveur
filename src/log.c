@@ -263,6 +263,19 @@ static void lo_esc(log_out* o, const char* s, size_t n, size_t max, bool json) {
     if (limit > o->cap) limit = o->cap;
     const unsigned char* p = (const unsigned char*)s;
     for (size_t i = 0; i < n; ) {
+        size_t run = i;                         /* plain printable ASCII: copied in one go */
+        while (run < n && p[run] >= 0x20 && p[run] < 0x7F && p[run] != '"' && p[run] != '\\') ++run;
+        if (run > i) {
+            size_t k = run - i;
+            if (o->n + k + 3 > limit) {         /* cut: as much as fits, then "..." */
+                k = limit > o->n + 3 ? limit - o->n - 3 : 0;
+                lo_put(o, s + i, k);
+                goto cut;
+            }
+            lo_put(o, s + i, k);
+            i = run;
+            if (i == n) break;
+        }
         char e[8];
         size_t en;
         int seq = utf8_seq(p + i, n - i);
@@ -303,14 +316,22 @@ static void lo_ts(log_out* o, struct reactor* r) {
         wall_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
     }
     time_t sec = (time_t)(wall_ms / 1000);
-    struct tm tm;
-    gmtime_r(&sec, &tm);
-    char b[32];
-    size_t k = strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%S", &tm);
+    char tmp[32];
+    const char* date = tmp;
+    size_t k;
+    if (r && r->iso_sec == sec) {               /* the same second as the last line: cached */
+        date = r->iso;
+        k = 19;
+    } else {
+        struct tm tm;
+        gmtime_r(&sec, &tm);
+        k = strftime(tmp, sizeof tmp, "%Y-%m-%dT%H:%M:%S", &tm);
+        if (r && k == 19) { memcpy(r->iso, tmp, 19); r->iso_sec = sec; }
+    }
+    lo_put(o, date, k);
     int ms = (int)(wall_ms % 1000);
-    b[k++] = '.'; b[k++] = (char)('0' + ms / 100); b[k++] = (char)('0' + ms / 10 % 10);
-    b[k++] = (char)('0' + ms % 10); b[k++] = 'Z';
-    lo_put(o, b, k);
+    char frac[5] = {'.', (char)('0' + ms / 100), (char)('0' + ms / 10 % 10), (char)('0' + ms % 10), 'Z'};
+    lo_put(o, frac, sizeof frac);
 }
 
 /* ---- Error log ---- */

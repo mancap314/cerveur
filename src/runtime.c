@@ -208,6 +208,8 @@ struct reactor {
     struct log_rl log_rl[LOG_RL_SLOTS];
     unsigned log_sample;
     int64_t wall_base_ms, mono_base_ms;    /* wall clock at r->now == mono_base_ms */
+    time_t iso_sec;                        /* the second iso[] shows */
+    char iso[20];                          /* "2026-12-04T16:57:02" for log timestamps */
     uint64_t conn_seq;                     /* numbers connections, for the logs */
     int conn_share;            /* Linux: this reactor's part of max_connections */
     bool accept_full;          /* accepting paused until below 90% of the limit */

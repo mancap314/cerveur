@@ -122,12 +122,14 @@ static bool conn_admit(struct reactor* r, struct conn* c) {
     return true;
 }
 
-/* Total open connections, across reactors. */
+#ifdef _WIN32
+/* Total open connections, across reactors (Windows: one acceptor for all). */
 static int conns_total(void) {
     int n = 0;
     for (int i = 0; i < g_nreactors; ++i) n += atomic_load_explicit(&g_reactors[i].active, memory_order_relaxed);
     return n;
 }
+#endif
 
 #define ACCEPT_RETRY_MS 100    /* accepting paused this long when out of descriptors */
 

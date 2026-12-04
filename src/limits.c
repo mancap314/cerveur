@@ -77,11 +77,14 @@ static void ip_group(const ipaddr* a, ipaddr* out) {
     }
 }
 
+/* The key as two 64-bit words (cheaper to hash and compare than 16 bytes). */
+static void ipt_words(const ipaddr* k, uint64_t w[2]) { memcpy(w, k->b, 16); }
+
 static uint32_t ipt_hash(const ipaddr* k, int scope) {
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < 16; ++i) h = (h ^ k->b[i]) * 16777619u;
-    h = (h ^ (uint32_t)scope) * 16777619u;
-    return h ^ (h >> 15);
+    uint64_t w[2];
+    ipt_words(k, w);
+    uint64_t h = (w[0] ^ (w[1] * 0x9E3779B97F4A7C15u) ^ (uint64_t)scope) * 0xFF51AFD7ED558CCDu;
+    return (uint32_t)(h >> 32) ^ (uint32_t)h;
 }
 
 /* The entry for (k, scope) in its stripe (locked by the caller), claiming a
@@ -90,9 +93,12 @@ static struct ipt_entry* ipt_slot(struct ipt_stripe* st, uint32_t h, const ipadd
                                   int64_t now_ms) {
     struct ipt_entry* victim = NULL;
     int start = (int)((h >> 8) % IPT_WAYS);
+    uint64_t kw[2], ew[2];
+    ipt_words(k, kw);
     for (int i = 0; i < IPT_PROBES; ++i) {
         struct ipt_entry* e = &st->e[(start + i) % IPT_WAYS];
-        if (e->used && e->scope == scope && memcmp(&e->key, k, sizeof *k) == 0) {
+        ipt_words(&e->key, ew);
+        if (e->used && e->scope == scope && ew[0] == kw[0] && ew[1] == kw[1]) {
             e->last_ms = now_ms;
             return e;
         }
@@ -219,11 +225,17 @@ static bool response_still_moving(struct reactor* r, struct conn* c, http_ctx* x
     if (moved < 0) moved = 0;
     if (moved) c->rate_acked = (uint64_t)acked;
     c->rate_at = r->now;
-    if (!moved && r->now - c->last_tx >= g_cfg.idle_timeout_ms)
-        return false;                                       /* client stopped reading */
+    /* Cut off with a reset: a graceful close would leave the kernel delivering
+       what it still holds (megabytes) at the client's pace, keeping the
+       connection alive after all. */
+    if (!moved && r->now - c->last_tx >= g_cfg.idle_timeout_ms) {
+        c->reset = true;                                    /* client stopped reading */
+        return false;
+    }
     if (g_cfg.response_min_rate && window > 0 && r->now - x->resp_at >= g_cfg.min_rate_grace_ms
         && moved * 1000 < (int64_t)g_cfg.response_min_rate * window) {
         LIMSTAT(r, LIM_SLOW_RESPONSE);
+        c->reset = true;
         return false;
     }
     return true;

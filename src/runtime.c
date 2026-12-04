@@ -245,9 +245,8 @@ struct http_ctx {
     char* ext;                 /* large buffered response body (heap) */
     size_t ext_len, ext_off;
     int64_t resp_at;           /* ms the response head was written */
-    int xhdr_len;
+    int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
-    char xhdr[4096];           /* extra response headers from http_set_header() */
 
     /* proxy awareness */
     ipaddr client_addr;        /* resolved client address (client_addr()), cached... */
@@ -272,7 +271,8 @@ struct http_ctx {
     size_t ws_msg_len, ws_msg_cap;
     char ws_pong[125], ws_closebuf[125];
 
-    /* buffers (not zeroed on reuse) */
+    /* buffers (not zeroed on reuse: only their lengths above and below are) */
+    char xhdr[4096];           /* extra response headers from http_set_header() */
     int arena_len;
     char arena[HDR_ARENA];
     int out_off, out_len;
@@ -495,7 +495,7 @@ static http_ctx* ctx_acquire(struct conn* c) {
     struct reactor* r = c->r;
     http_ctx* x = r->nctx_cache ? r->ctx_cache[--r->nctx_cache] : malloc(sizeof *x);
     if (!x) return NULL;
-    memset(x, 0, offsetof(http_ctx, arena));
+    memset(x, 0, offsetof(http_ctx, xhdr));    /* not the buffers: their lengths say what's valid */
     x->c = c;
     x->content_length = -1;
     x->open_chunk = -1;

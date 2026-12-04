@@ -304,7 +304,8 @@ static void reactor_poll(struct reactor* r, int timeout) {
     ULONG n = 0;
     if (!GetQueuedCompletionStatusEx(r->ep, ev, MAX_EVENTS, &n, timeout < 0 ? INFINITE : (DWORD)timeout, FALSE))
         n = 0;                          /* timed out */
-    r->now = now_ms();
+    r->now_ns = now_ns();
+    r->now = r->now_ns / 1000000;
     IOSTAT(r, IO_WAIT, 1);
     for (ULONG i = 0; i < n; ++i) {
         switch (ev[i].lpCompletionKey) {
@@ -367,7 +368,8 @@ static int64_t accept_wake_at(const struct reactor* r) {
 static void reactor_poll(struct reactor* r, int timeout) {
     struct epoll_event evs[MAX_EVENTS];
     int nev = epoll_wait(r->ep, evs, MAX_EVENTS, timeout);
-    r->now = now_ms();
+    r->now_ns = now_ns();
+    r->now = r->now_ns / 1000000;
     IOSTAT(r, IO_WAIT, 1);
 
     for (int i = 0; i < nev; ++i) {
@@ -460,7 +462,8 @@ static void* reactor_run(void* arg) {
     bool balancing = g_nreactors > 1;
 
     tls_reactor = r;
-    r->now = now_ms();
+    r->now_ns = now_ns();
+    r->now = r->now_ns / 1000000;
     r->next_tick = r->now + REBALANCE_MS;
     r->tick_wall_ns = now_ns();
     r->tick_cpu_ns = thread_cpu_ns();

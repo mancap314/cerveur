@@ -65,6 +65,7 @@ typedef struct { ipaddr net; int bits; } cidr;
     .max_buffered_total = (size_t)256 << 20,                                \
     .rate_limit = 0, .rate_burst = 20 }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
+static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
 
@@ -124,6 +125,7 @@ struct reactor {
     poll_t ep;
     pthread_t thread;
     int64_t now;               /* cached monotonic ms, refreshed after each epoll_wait */
+    int64_t now_ns;            /* ... the same in ns (when the batch's events arrived) */
     /* Live connections, earliest deadline first, in two lists: deadlines are
        always "now + the list's delay", so appending keeps each list sorted. */
     dlink live;                /* idle timeout: a request or a stream in progress */
@@ -136,6 +138,7 @@ struct reactor {
     unsigned next_home;        /* Windows acceptor: round-robin cursor over reactors */
 
     int64_t next_tick, tick_wall_ns, tick_cpu_ns;
+    uint64_t reqid_seq;        /* HTTP_REQUEST_ID_HOOKS: requests numbered per reactor */
 
     sock_t psfd;               /* wake-up handle: subscribers here have mail */
     pthread_mutex_t wq_lock;   /* pub/sub wake queue: any thread pushes, we drain */
@@ -207,6 +210,10 @@ static __thread struct reactor* tls_reactor;    /* the reactor running on this t
 
 enum { BODY_DISCARD, BODY_BUFFER, BODY_STREAM };
 
+#define MAX_GROUP_DEPTH 4      /* route groups inside groups */
+#define MAX_HOOKS       16     /* hook sets on one request's path: server, groups, route */
+#define HTTP_LOCALS     8      /* http_local_key() slots */
+
 /* Per-request state. Allocated when a request's first byte arrives and
    recycled through the reactor's cache afterwards, so idle keep-alive
    connections only cost their socket buffer. */
@@ -233,6 +240,8 @@ struct http_ctx {
     http_str chunk;            /* streaming: current chunk, points into conn->in */
     bool want_body;            /* streaming handler is awaiting http_body_ready() */
     int64_t head_at;           /* ms the request head was complete */
+    int64_t start_ns;          /* first byte (only measured if an `after` hook exists) */
+    uint64_t rx_start, tx_start;   /* the connection's byte counts when it started */
     uint64_t body_rx;          /* body bytes received (body_min_rate) */
     int64_t body_wait_ms;      /* ... and time spent waiting for them */
     int64_t wait_from;         /* start of the current wait */
@@ -245,6 +254,19 @@ struct http_ctx {
     char* ext;                 /* large buffered response body (heap) */
     size_t ext_len, ext_off;
     int64_t resp_at;           /* ms the response head was written */
+    int status;                /* status of the response head written, 0 until then */
+
+    /* routing and hooks (the arrays below are valid up to their counts) */
+    int nchain;                /* groups the route was found in: chain[0 .. nchain) */
+    int nhooks;                /* hook sets that apply: hooks[0 .. nhooks) */
+    const http_route* preflight;   /* OPTIONS to a path routed for other methods only */
+    http_str allow;            /* 405: the methods the path allows (in the arena) */
+    const void* hook_arg;      /* the running hook's http_hooks.arg */
+    bool hooks_begun;          /* the request counts: `after` hooks will run */
+    bool hook_done;            /* a `before` hook responded: no handler */
+    bool after_done, in_head_hooks, in_error_page;
+    int forced_status;         /* error page: the status it must keep */
+    void* locals[HTTP_LOCALS]; /* http_local_set() */
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
 
@@ -272,6 +294,9 @@ struct http_ctx {
     char ws_pong[125], ws_closebuf[125];
 
     /* buffers (not zeroed on reuse: only their lengths above and below are) */
+    const http_route* chain[MAX_GROUP_DEPTH];
+    const http_hooks* hooks[MAX_HOOKS];
+    char request_id[65];       /* HTTP_REQUEST_ID_HOOKS; request_id[0] is cleared */
     char xhdr[4096];           /* extra response headers from http_set_header() */
     int arena_len;
     char arena[HDR_ARENA];
@@ -292,6 +317,8 @@ cco_task_struct (conn) {
     int64_t last_io;           /* ms of the last byte in or out */
     int64_t last_rx, last_tx;  /* ms of the last byte received / sent */
     uint64_t tx_total;         /* bytes handed to the kernel */
+    uint64_t rx_total;         /* bytes received */
+    bool too_slow;             /* cut off by response_min_rate */
     uint64_t acked_last;       /* tx_total minus the kernel's send queue at the last check:
                                   bytes the peer has actually taken (WebSocket liveness) */
     int64_t kq_moved_at;       /* ms the peer was last seen taking our data */
@@ -500,6 +527,10 @@ static http_ctx* ctx_acquire(struct conn* c) {
     x->content_length = -1;
     x->open_chunk = -1;
     x->arena_len = x->out_off = x->out_len = 0;
+    x->request_id[0] = 0;
+    x->rx_start = c->rx_total - (uint64_t)(c->in_len - c->in_off);  /* already buffered: ours */
+    x->tx_start = c->tx_total;
+    x->start_ns = r->now_ns;   /* when this batch's input arrived: no clock read here */
     return x;
 }
 

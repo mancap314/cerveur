@@ -1,0 +1,120 @@
+/*
+ * src/middleware.c - built-in hooks: request IDs, CORS, security headers.
+ *
+ * Part of server.c, which includes the files in src/ in order; not compiled
+ * on its own. SPDX-License-Identifier: MIT
+ */
+/* ======================================================================== */
+/* Request ID                                                               */
+/* ======================================================================== */
+
+static uint32_t g_boot_id;                 /* distinguishes this process's IDs */
+
+static bool request_id_valid(http_str v) {
+    if (v.len < 1 || v.len > 64) return false;
+    for (size_t i = 0; i < v.len; ++i) {
+        char ch = v.ptr[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+              || ch == '.' || ch == '_' || ch == '-'))
+            return false;
+    }
+    return true;
+}
+
+/* One from a trusted proxy, or a new one: <process>-<reactor>-<sequence>,
+   with no shared state between reactors. */
+static void request_id_make(http_ctx* x) {
+    if (x->request_id[0]) return;
+    http_str in = http_header_get(x, "x-request-id");
+    if (in.ptr && ip_trusted(&x->c->peer) && request_id_valid(in)) {
+        memcpy(x->request_id, in.ptr, in.len);
+        x->request_id[in.len] = 0;
+        return;
+    }
+    struct reactor* r = x->c->r;
+    fmt_to(x->request_id, sizeof x->request_id, "%08x-%x-%llx", g_boot_id, (unsigned)r->id,
+           (unsigned long long)++r->reqid_seq);
+}
+
+http_hook_result http_request_id_before(http_ctx* x) {
+    request_id_make(x);
+    return HTTP_NEXT;
+}
+
+void http_request_id_head(http_ctx* x, int status) {
+    (void)status;
+    request_id_make(x);                         /* (error responses skip `before`) */
+    http_set_header(x, "X-Request-Id", x->request_id);
+}
+
+const char* http_request_id(const http_ctx* x) { return x->request_id; }
+
+/* ======================================================================== */
+/* CORS                                                                     */
+/* ======================================================================== */
+
+/* The configured origin matching the request's Origin, "*", or NULL. */
+static const char* cors_allowed(const http_cors_options* o, http_str origin) {
+    if (!o || !origin.ptr) return NULL;
+    for (const char* const* p = o->origins; p && *p; ++p) {
+        if (strcmp(*p, "*") == 0) return o->credentials ? NULL : "*";
+        if (http_str_eq(origin, *p)) return *p;
+    }
+    return NULL;
+}
+
+static bool cors_is_preflight(const http_ctx* x) {
+    return http_str_eq(x->method, "OPTIONS") && http_header_get(x, "origin").ptr
+        && http_header_get(x, "access-control-request-method").ptr;
+}
+
+http_hook_result http_cors_before(http_ctx* x) {
+    if (!cors_is_preflight(x)) return HTTP_NEXT;
+    if (!cors_allowed(http_hook_arg(x), http_header_get(x, "origin"))) {
+        static const char msg[] = "origin not allowed\n";
+        http_respond(x, 403, "text/plain", msg, sizeof msg - 1);
+        return HTTP_DONE;
+    }
+    http_respond(x, 204, NULL, "", 0);          /* the headers come from http_cors_head */
+    return HTTP_DONE;
+}
+
+void http_cors_head(http_ctx* x, int status) {
+    (void)status;
+    const http_cors_options* o = http_hook_arg(x);
+    const char* allowed = cors_allowed(o, http_header_get(x, "origin"));
+    if (!allowed) return;
+    http_set_header(x, "Access-Control-Allow-Origin", allowed);
+    if (strcmp(allowed, "*") != 0) http_set_header(x, "Vary", "Origin");
+    if (o->credentials) http_set_header(x, "Access-Control-Allow-Credentials", "true");
+    if (!cors_is_preflight(x)) return;
+    http_set_header(x, "Access-Control-Allow-Methods",
+                    o->methods ? o->methods : "GET, POST, PUT, PATCH, DELETE");
+    if (o->headers) http_set_header(x, "Access-Control-Allow-Headers", o->headers);
+    if (o->max_age > 0) {
+        char v[16];
+        fmt_to(v, sizeof v, "%d", o->max_age);
+        http_set_header(x, "Access-Control-Max-Age", v);
+    }
+}
+
+/* ======================================================================== */
+/* Security headers                                                         */
+/* ======================================================================== */
+
+void http_security_head(http_ctx* x, int status) {
+    (void)status;
+    const http_security_options* o = http_hook_arg(x);
+    http_set_header(x, "X-Content-Type-Options", "nosniff");
+    http_set_header(x, "Referrer-Policy", o && o->referrer_policy ? o->referrer_policy
+                                                                  : "strict-origin-when-cross-origin");
+    http_set_header(x, "X-Frame-Options", o && o->frame_options ? o->frame_options : "DENY");
+    if (o && o->content_security_policy)
+        http_set_header(x, "Content-Security-Policy", o->content_security_policy);
+    if (o && o->hsts_max_age > 0 && strcmp(http_scheme(x), "https") == 0) {
+        char v[64];
+        fmt_to(v, sizeof v, "max-age=%d%s", o->hsts_max_age,
+               o->hsts_include_subdomains ? "; includeSubDomains" : "");
+        http_set_header(x, "Strict-Transport-Security", v);
+    }
+}

@@ -29,6 +29,8 @@ echo "=== test_config.py"                 # starts its own servers
 "$PY" test_config.py "$SERVER" $((PORT + 100)) || status=1
 echo "=== test_limits.py"                 # starts its own servers
 "$PY" test_limits.py "$SERVER" $((PORT + 200)) || status=1
+echo "=== test_hooks.py"                  # starts its own servers
+"$PY" test_hooks.py "$SERVER" $((PORT + 300)) || status=1
 
 if ! kill -0 "$PID" 2>/dev/null; then
     echo "!!! the server died during the tests"

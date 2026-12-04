@@ -269,6 +269,16 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
 int http_server_run(const http_server_config* cfg, const http_route* routes) {
     if (!config_check(cfg)) return 2;
     g_cfg = *cfg;               /* from here on read-only, shared by every thread */
+    g_after_hooks = hooks_have_after(g_cfg.hooks);
+    if (count_hooks(g_cfg.hooks) > MAX_HOOKS) {
+        fprintf(stderr, "invalid settings: more than %d server hook sets\n", MAX_HOOKS);
+        return 2;
+    }
+    if (!routes || !routes_check(routes, 0, count_hooks(g_cfg.hooks), "")) {
+        if (!routes) fprintf(stderr, "invalid settings: no route table\n");
+        return 2;
+    }
+    g_boot_id = (uint32_t)(now_ns() ^ (int64_t)time(NULL) * 2654435761u);
     g_ntrusted = 0;
     if (g_cfg.trust_proxy) parse_trusted(g_cfg.trust_proxy, true);
     /* PROXY protocol without --trust-proxy: trust a local proxy only. Exactly
@@ -406,5 +416,5 @@ int http_server_main(int argc, char* argv[], const http_route* routes) {
 }
 
 #ifndef SERVER_NO_MAIN
-int main(int argc, char* argv[]) { return http_server_main(argc, argv, app_routes); }
+int main(int argc, char* argv[]) { return demo_main(argc, argv); }   /* src/demo.c */
 #endif

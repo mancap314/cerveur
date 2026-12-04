@@ -125,10 +125,13 @@ static int ws_handshake(http_ctx* x) {
     char accept[32];
     base64_encode(digest, 20, accept);
 
+    hooks_head(x, 101);
+    if (x->xhdr_overflow) return 500;
     out_compact(x);
     x->out_len += fmt_to(x->out + x->out_len, OUT_CAP - (size_t)x->out_len,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-        "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept);
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n%.*s\r\n", accept, x->xhdr_len, x->xhdr);
+    x->status = 101;
     x->head_sent = x->ended = true;   /* the HTTP part is over */
     x->ws = true;
     x->close = true;                  /* no HTTP keep-alive after a WebSocket */

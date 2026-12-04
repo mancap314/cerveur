@@ -55,11 +55,29 @@ static void ipt_lock(struct ipt_stripe* st) {
 static void ipt_unlock(struct ipt_stripe* st) { atomic_flag_clear_explicit(&st->lock, memory_order_release); }
 static struct ipt_stripe* g_ipt;   /* NULL: no per-address limit configured */
 
+/* Routes with their own rate limit (in any group), numbered for the table:
+   route i counts under scope i + 1. */
+#define MAX_RATE_ROUTES 1024
+static const http_route* g_rate_routes[MAX_RATE_ROUTES];
+static int g_nrate_routes;
+
+static void rate_routes_collect(const http_route* table) {
+    for (const http_route* rt = table; rt && rt->pattern; ++rt) {
+        if (rt->group) rate_routes_collect(rt->group);
+        else if (rt->rate_limit > 0 && g_nrate_routes < MAX_RATE_ROUTES) g_rate_routes[g_nrate_routes++] = rt;
+    }
+}
+
+static int rate_route_scope(const http_route* rt) {
+    for (int i = 0; i < g_nrate_routes; ++i)
+        if (g_rate_routes[i] == rt) return i + 1;
+    return 0;
+}
+
 static bool ipt_needed(const http_route* routes) {
-    if (g_cfg.max_connections_per_ip > 0 || g_cfg.rate_limit > 0) return true;
-    for (const http_route* rt = routes; rt && rt->pattern; ++rt)
-        if (rt->rate_limit > 0) return true;
-    return false;
+    g_nrate_routes = 0;
+    rate_routes_collect(routes);
+    return g_cfg.max_connections_per_ip > 0 || g_cfg.rate_limit > 0 || g_nrate_routes > 0;
 }
 
 static bool ipt_init(void) {
@@ -188,7 +206,7 @@ static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate,
 static void rate_limit_check(http_ctx* x, const http_route* route) {
     struct conn* c = x->c;
     int64_t wait = route
-        ? ipt_rate(c->r, client_addr(x), (int)(route - g_routes) + 1, route->rate_limit,
+        ? ipt_rate(c->r, client_addr(x), rate_route_scope(route), route->rate_limit,
                    route->rate_burst ? route->rate_burst : g_cfg.rate_burst)
         : ipt_rate(c->r, client_addr(x), 0, g_cfg.rate_limit, g_cfg.rate_burst);
     if (!wait) {
@@ -244,7 +262,7 @@ static bool response_still_moving(struct reactor* r, struct conn* c, http_ctx* x
     if (g_cfg.response_min_rate && window > 0 && r->now - x->resp_at >= g_cfg.min_rate_grace_ms
         && moved * 1000 < (int64_t)g_cfg.response_min_rate * window) {
         LIMSTAT(r, LIM_SLOW_RESPONSE);
-        c->reset = true;
+        c->reset = c->too_slow = true;
         return false;
     }
     return true;

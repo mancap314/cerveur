@@ -116,14 +116,29 @@ static int conn_run(struct conn* c) {
                 LIMSTAT(c->r, LIM_MAX_REQUESTS);
             }
 
-            /* ---- 2. Route (rate limits: server-wide first, so 404s count too) ---- */
+            /* ---- 2. Route (rate limits: server-wide first, so 404s count too),
+                   then the `before` hooks: they may answer instead of the
+                   handler, before the body is read (no 100 Continue until
+                   they all agree). ---- */
+            hooks_begin(x);
             if (!x->err && g_cfg.rate_limit) rate_limit_check(x, NULL);
             if (!x->err) dispatch(x);
             if (!x->err && x->route && x->route->rate_limit) rate_limit_check(x, x->route);
+            hooks_route(x);
+            if (x->nhooks && (!x->err || (x->err == 405 && x->preflight))
+                && hooks_before(x) == HTTP_DONE) {
+                x->err = 0;
+                x->hook_done = true;
+                x->body_mode = BODY_DISCARD;
+                if (!x->head_sent) { x->err = 500; x->close = true; }   /* it said done but didn't respond */
+            }
+            if (!x->err && !x->hook_done) send_continue(x);
 
             /* ---- 3. Handle ---- */
             if (x->err) {
                 respond_error(x);
+            } else if (x->hook_done) {
+                /* answered by a hook */
             } else if (x->body_mode == BODY_BUFFER) {
                 /* Read the whole body (bounded by body_limit), then call once. */
                 while (!x->msg_done && !x->err) {
@@ -276,6 +291,7 @@ static int conn_run(struct conn* c) {
                 if (c->timed_out) cco_return;
                 c->ready = 0;
             }
+            hooks_after(c, x, NULL);
             set_interest(c, EPOLLIN);
 
             /* ---- 5. Drain an unread body so the connection stays usable. If
@@ -340,6 +356,7 @@ static int conn_run(struct conn* c) {
 
         cco_finalize:                   /* runs on normal exit, cco_return, or cco_stop */
         task_end(c);                    /* interrupted mid-handler: let it clean up */
+        if (c->x && !c->x->after_done) hooks_after(c, c->x, early_outcome(c));
         if (c->x && c->x->ws && !c->x->ws_close_sent && !c->eof && !out_busy(c)
             && c->x->out_off == c->x->out_len && c->x->ext_off == c->x->ext_len) {
             /* Shutdown or timeout: tell the peer we're going away (best effort;

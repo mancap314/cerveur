@@ -72,6 +72,8 @@ static int on_headers_complete(llhttp_t* p) {
     return HPE_PAUSED;          /* stop here: route before touching the body */
 }
 
+static void hooks_head(http_ctx* x, int status);      /* src/hooks.c */
+
 /* Reserve `more` bytes of buffered body against max_buffered_total. */
 static bool body_reserve(http_ctx* x, size_t more) {
     size_t total = atomic_fetch_add_explicit(&g_buffered_total, more, memory_order_relaxed) + more;
@@ -203,6 +205,7 @@ static int rd_take(struct conn* c) {
     op->state = IO_IDLE;
     if (op->failed || op->bytes == 0) return -1;
     c->in_len += (int)op->bytes;
+    c->rx_total += op->bytes;
     c->last_rx = c->r->now;
     if (c->in_len == c->in_cap && c->in == c->in_small) in_grow(c);
     return (int)op->bytes;
@@ -254,6 +257,7 @@ static int fill(struct conn* c) {
     IOSTAT(c->r, IO_RECV, 1);
     if (n > 0) {
         c->in_len += (int)n;
+        c->rx_total += (uint64_t)n;
         c->last_rx = c->r->now;
         if (c->in_len == c->in_cap && c->in == c->in_small) in_grow(c);
         return (int)n;
@@ -550,6 +554,8 @@ static bool headers_overflowed(http_ctx* x) {
 /* Status line + headers. content_length < 0 means a streamed body. */
 static void write_head(http_ctx* x, int status, const char* ctype, int64_t content_length) {
     if (x->head_sent) return;
+    if (x->forced_status) status = x->forced_status;     /* an error page */
+    x->status = status;
     bool streamed = content_length < 0;
     x->chunked_out = streamed && (x->version_major > 1 || x->version_minor >= 1);
     if (streamed && !x->chunked_out) x->close = true;   /* HTTP/1.0: body ends at close */
@@ -569,7 +575,7 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
         x->sse = true;          /* eligible for keepalive comments */
         n += fmt_to(p + n, cap - (size_t)n, "X-Accel-Buffering: no\r\n");   /* nginx: don't buffer */
     }
-    if (!streamed)
+    if (!streamed && status != 204 && status != 304)    /* (those never have one) */
         n += fmt_to(p + n, cap - (size_t)n, "Content-Length: %lld\r\n", (long long)content_length);
     else if (x->chunked_out)
         n += fmt_to(p + n, cap - (size_t)n, "Transfer-Encoding: chunked\r\n");
@@ -583,7 +589,9 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
 }
 
 void http_respond(http_ctx* x, int status, const char* ctype, const void* body, size_t len) {
-    if (x->head_sent || headers_overflowed(x)) return;
+    if (x->head_sent) return;
+    hooks_head(x, status);
+    if (headers_overflowed(x)) return;
     write_head(x, status, ctype, (int64_t)len);
     x->ended = true;
     if (x->is_head || len == 0) return;
@@ -611,6 +619,8 @@ void http_respondf(http_ctx* x, int status, const char* ctype, const char* fmt, 
 }
 
 void http_start(http_ctx* x, int status, const char* ctype) {
+    if (x->head_sent) return;
+    hooks_head(x, status);
     if (headers_overflowed(x)) return;          /* (ended: later sends are dropped) */
     write_head(x, status, ctype, -1);
 }
@@ -808,9 +818,16 @@ static void respond_error(http_ctx* x) {
     }
     if (!x->head_sent) {
         if (x->err == 503) http_set_header(x, "Retry-After", "1");
-        else if (x->err != 405 && x->err != 426 && x->err != 429)
-            x->xhdr_len = 0;    /* keep only Allow / Upgrade / Retry-After headers */
-        http_respond(x, x->err, "text/plain", msg, strlen(msg));
+        else if (x->err != 426 && x->err != 429)
+            x->xhdr_len = 0;    /* keep only Upgrade / Retry-After headers */
+        if (x->err == 405 && x->allow.len) http_set_header(x, "Allow", x->allow.ptr);
+        if (g_cfg.error_page && !x->in_error_page) {
+            x->in_error_page = true;
+            x->forced_status = x->err;          /* it may replace the body, not the status */
+            g_cfg.error_page(x, x->err);
+            x->forced_status = 0;
+        }
+        http_respond(x, x->err, "text/plain", msg, strlen(msg));    /* (if it didn't) */
     } else {
         x->close = true;        /* a response was already under way: cut it off */
     }
@@ -823,11 +840,10 @@ static void respond_error(http_ctx* x) {
 /* Match a pattern against x->path. ":name" matches one non-empty segment,
    "*name" (only at the end) matches the rest of the path. Parameters are
    percent-decoded into the arena. */
-static bool match_pattern(http_ctx* x, const char* pat) {
-    const char* p = x->path.ptr;
-    const char* pend = p + x->path.len;
-    x->nparams = 0;
-    int arena_mark = x->arena_len;
+static bool match_pattern(http_ctx* x, const char* pat, size_t off, bool prefix, size_t* next) {
+    const char* p = x->path.ptr + off;
+    const char* pend = x->path.ptr + x->path.len;
+    int param_mark = x->nparams, arena_mark = x->arena_len;
     while (*pat) {
         if (*pat == ':' || *pat == '*') {
             bool rest = *pat == '*';
@@ -851,9 +867,13 @@ static bool match_pattern(http_ctx* x, const char* pat) {
         if (p == pend || *p != *pat) goto fail;
         ++p, ++pat;
     }
+    if (prefix) {               /* a group: the rest of the path, from its last "/" */
+        *next = (size_t)(p - x->path.ptr) - 1;
+        return true;
+    }
     if (p == pend) return true;
 fail:
-    x->nparams = 0;
+    x->nparams = param_mark;
     x->arena_len = arena_mark;
     return false;
 }
@@ -864,22 +884,73 @@ static bool method_matches(const http_route* rt, const http_ctx* x) {
     return x->is_head && strcmp(rt->method, "GET") == 0;
 }
 
+/* What a route search found besides the route: the methods the path allows
+   (for 405), and the first route whose path matched, with its groups (an
+   OPTIONS request there may be a CORS preflight for the hooks to answer). */
+struct route_search {
+    char allow[128];
+    size_t alen;
+    const http_route* path_match;
+    const http_route* path_chain[MAX_GROUP_DEPTH];
+    int path_depth;
+};
+
+/* Search a route table (and the groups in it) for the request, matching from
+   path offset `off`. The groups it went through are x->chain[0 .. depth). */
+static const http_route* find_route(http_ctx* x, const http_route* table, size_t off, int depth,
+                                    struct route_search* s) {
+    for (const http_route* rt = table; rt->pattern; ++rt) {
+        int param_mark = x->nparams, arena_mark = x->arena_len;
+        if (rt->group) {
+            size_t next;
+            if (depth == MAX_GROUP_DEPTH || !match_pattern(x, rt->pattern, off, true, &next)) continue;
+            x->chain[depth] = rt;
+            const http_route* found = find_route(x, rt->group, next, depth + 1, s);
+            if (found) return found;
+            x->nparams = param_mark;
+            x->arena_len = arena_mark;
+            continue;
+        }
+        if (!match_pattern(x, rt->pattern, off, false, NULL)) continue;
+        if (method_matches(rt, x)) {
+            x->nchain = depth;
+            return rt;
+        }
+        if (!s->path_match) {
+            s->path_match = rt;
+            s->path_depth = depth;
+            memcpy(s->path_chain, x->chain, (size_t)depth * sizeof x->chain[0]);
+        }
+        if (rt->method && s->alen + strlen(rt->method) + 3 < sizeof s->allow)
+            s->alen += (size_t)snprintf(s->allow + s->alen, sizeof s->allow - s->alen, "%s%s",
+                                        s->alen ? ", " : "", rt->method);
+        x->nparams = param_mark;
+        x->arena_len = arena_mark;
+    }
+    return NULL;
+}
+
 /* Pick the route and body mode, or set x->err. */
 static void dispatch(http_ctx* x) {
-    char allow[128] = "";
-    size_t alen = 0;
-    bool path_found = false;
-    for (const http_route* rt = g_routes; rt->pattern; ++rt) {
-        if (!match_pattern(x, rt->pattern)) continue;
-        path_found = true;
-        if (method_matches(rt, x)) { x->route = rt; break; }
-        if (rt->method && alen + strlen(rt->method) + 3 < sizeof allow)
-            alen += (size_t)snprintf(allow + alen, sizeof allow - alen, "%s%s", alen ? ", " : "", rt->method);
-    }
+    struct route_search s;
+    s.allow[0] = 0;
+    s.alen = 0;
+    s.path_match = NULL;
+    x->route = find_route(x, g_routes, 0, 0, &s);
     if (!x->route) {
-        x->err = path_found ? 405 : 404;
-        if (alen) http_set_header(x, "Allow", allow);
+        x->err = s.path_match ? 405 : 404;
+        if (s.alen && (size_t)(HDR_ARENA - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */
+            memcpy(x->arena + x->arena_len, s.allow, s.alen + 1);
+            x->allow = (http_str){x->arena + x->arena_len, s.alen};
+            x->arena_len += (int)s.alen + 1;
+        }
         x->body_mode = BODY_DISCARD;
+        if (s.path_match && http_str_eq(x->method, "OPTIONS") && http_header_get(x, "origin").ptr
+            && http_header_get(x, "access-control-request-method").ptr) {   /* a CORS preflight */
+            x->preflight = s.path_match;
+            x->nchain = s.path_depth;
+            memcpy(x->chain, s.path_chain, (size_t)s.path_depth * sizeof x->chain[0]);
+        }
         return;
     }
     bool has_body = x->content_length > 0 || x->chunked;
@@ -909,12 +980,17 @@ static void dispatch(http_ctx* x) {
             return;
         }
     }
-    if (x->expect_continue && has_body) {       /* client is waiting for our go-ahead */
-        static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        memcpy(x->out + x->out_len, cont, sizeof cont - 1);
-        x->out_len += (int)sizeof cont - 1;
-        x->sent_continue = true;
-    }
+}
+
+/* The request may go ahead (routed, and every `before` hook agreed): a client
+   waiting for our go-ahead before sending its body gets it. */
+static void send_continue(http_ctx* x) {
+    if (!x->expect_continue || !(x->content_length > 0 || x->chunked) || x->body_mode == BODY_DISCARD)
+        return;
+    static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    memcpy(x->out + x->out_len, cont, sizeof cont - 1);
+    x->out_len += (int)sizeof cont - 1;
+    x->sent_continue = true;
 }
 
 /* ======================================================================== */

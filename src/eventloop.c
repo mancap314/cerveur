@@ -232,20 +232,28 @@ static void accept_post(struct reactor* r, struct accept_op* op) {
     r->naccept++;
 }
 
-/* Post the parked accept operations again once that's possible: after the
-   retry delay, and below 90% of max_connections if they were parked for it. */
+/* max_connections on Windows: open connections plus AcceptEx operations
+   in flight never exceed it, so the limit holds exactly (an operation that is
+   posted may take a connection at any moment, and can't be withdrawn
+   reliably). Connections on their way to another reactor's inbox aren't
+   counted yet, so with several reactors it can be passed by a few. */
+static bool accept_room(struct reactor* r) {
+    return conns_total() + r->naccept < g_cfg.max_connections;
+}
+
+/* Post parked accept operations again once that's possible: after the retry
+   delay, and below 90% of max_connections if they were parked for it. */
 static void accept_resume(struct reactor* r) {
     if (!r->nparked || r->stopping || r->lfd == BAD_SOCK || r->now < r->accept_retry_at) return;
-    int total = conns_total();
-    if (total >= (r->accept_full ? g_cfg.max_connections - g_cfg.max_connections / 10 : g_cfg.max_connections))
+    if (r->accept_full && conns_total() >= g_cfg.max_connections - g_cfg.max_connections / 10)
         return;
     r->accept_full = false;
-    for (int i = 0; i < ACCEPT_OPS; ++i) {
+    for (int i = 0; i < ACCEPT_OPS && accept_room(r) && r->now >= r->accept_retry_at; ++i) {
         struct accept_op* op = &r->acc[i];
         if (!op->parked) continue;
         op->parked = false;
         r->nparked--;
-        accept_post(r, op);
+        accept_post(r, op);             /* (parks it again, with a retry delay, if it fails) */
     }
 }
 
@@ -279,21 +287,14 @@ static void accept_done(struct reactor* r, OVERLAPPED_ENTRY* e) {
         if (home == r || !hand_off_new(home, c)) conn_start(r, c);
     }
     if (r->stopping || r->lfd == BAD_SOCK) return;
-    if (conns_total() >= g_cfg.max_connections) {   /* new clients wait in the backlog */
-        if (!r->accept_full) {
-            LIMSTAT(r, LIM_ACCEPT_FULL);
-            /* The other posted AcceptEx operations would keep accepting:
-               cancel them (they complete cancelled and get parked here). One
-               that already took a connection completes normally, so the limit
-               may be passed by up to ACCEPT_OPS - 1. */
-            for (int i = 0; i < ACCEPT_OPS; ++i)
-                if (&r->acc[i] != op && !r->acc[i].parked && r->acc[i].s != BAD_SOCK)
-                    CancelIoEx((HANDLE)r->lfd, &r->acc[i].ov);
-        }
-        r->accept_full = true;
-        accept_park(r, op, false);
-    } else {
+    if (accept_room(r)) {
         accept_post(r, op);
+        return;
+    }
+    accept_park(r, op, false);          /* new clients wait in the backlog */
+    if (conns_total() >= g_cfg.max_connections && !r->accept_full) {
+        r->accept_full = true;
+        LIMSTAT(r, LIM_ACCEPT_FULL);
     }
 }
 
@@ -345,7 +346,10 @@ static int reactor_open(struct reactor* r) {
     r->lfamily = la.ss_family;
     r->acc = calloc(ACCEPT_OPS, sizeof *r->acc);
     if (!r->acc) return -1;
-    for (int i = 0; i < ACCEPT_OPS; ++i) accept_post(r, &r->acc[i]);
+    for (int i = 0; i < ACCEPT_OPS; ++i) {      /* as many as max_connections allows */
+        if (r->naccept < g_cfg.max_connections) accept_post(r, &r->acc[i]);
+        else accept_park(r, &r->acc[i], false);
+    }
     return r->naccept ? 0 : -1;
 }
 

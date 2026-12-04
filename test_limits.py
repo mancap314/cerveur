@@ -27,9 +27,12 @@ class Server:
         self.err = tempfile.TemporaryFile()      # checked for sanitizer reports at the end
         self.p = subprocess.Popen([SERVER, "--bind=127.0.0.1", *flags, str(self.port), str(threads)],
                                   stdout=subprocess.DEVNULL, stderr=self.err, preexec_fn=preexec)
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close(); break
+        for _ in range(100):         # ready? (a whole request, so its connection is
+            try:                         # released before the checks count connections)
+                s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                while s.recv(65536): pass
+                s.close(); break
             except OSError: time.sleep(0.05)
     def __enter__(self): return self
     def __exit__(self, *a):
@@ -212,6 +215,7 @@ with Server("--max-buffered-total=1M", "--body-min-rate=0") as srv:
 
 print("rate limits")
 with Server("--rate-limit=5", "--rate-burst=5") as srv:
+    time.sleep(0.5)                     # the start-up probe took one request of the burst
     s = srv.conn()
     sts = [request(s, GET)[:2] for _ in range(6)]
     check("rate-limit: 5 requests at once pass, the 6th gets 429 with Retry-After",

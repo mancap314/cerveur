@@ -17,8 +17,9 @@
  *     if a per-address limit is configured. It never grows, so a flood of
  *     addresses can't make it use more memory.
  *   - Split into stripes, each with its own lock, so reactors rarely contend.
- *     Connection counts change only on accept and close; the rate limit takes
- *     one lock per request, and only when it's turned on.
+ *     The locks are spin locks: what they guard takes a few dozen
+ *     instructions. Connection counts change only on accept and close; the
+ *     rate limit takes one lock per request, and only when it's turned on.
  *   - An address has a fixed set of IPT_PROBES slots in its stripe. A new one
  *     takes a free slot, or replaces the least recently used entry that holds
  *     nothing (no connections, rate state back to neutral). If every slot is
@@ -40,9 +41,18 @@ struct ipt_entry {
     int64_t last_ms;           /* last use, to pick which entry to replace */
 };
 struct ipt_stripe {
-    pthread_mutex_t mu;
+    atomic_flag lock;
     struct ipt_entry e[IPT_WAYS];
 };
+
+static void ipt_lock(struct ipt_stripe* st) {
+    while (atomic_flag_test_and_set_explicit(&st->lock, memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+static void ipt_unlock(struct ipt_stripe* st) { atomic_flag_clear_explicit(&st->lock, memory_order_release); }
 static struct ipt_stripe* g_ipt;   /* NULL: no per-address limit configured */
 
 static bool ipt_needed(const http_route* routes) {
@@ -55,13 +65,12 @@ static bool ipt_needed(const http_route* routes) {
 static bool ipt_init(void) {
     g_ipt = calloc(IPT_STRIPES, sizeof *g_ipt);
     if (!g_ipt) return false;
-    for (int i = 0; i < IPT_STRIPES; ++i) pthread_mutex_init(&g_ipt[i].mu, NULL);
+    for (int i = 0; i < IPT_STRIPES; ++i) atomic_flag_clear(&g_ipt[i].lock);
     return true;
 }
 
 static void ipt_free(void) {
     if (!g_ipt) return;
-    for (int i = 0; i < IPT_STRIPES; ++i) pthread_mutex_destroy(&g_ipt[i].mu);
     free(g_ipt);
     g_ipt = NULL;
 }
@@ -69,12 +78,10 @@ static void ipt_free(void) {
 /* The key an address is counted under: IPv6 cut to its prefix. */
 static void ip_group(const ipaddr* a, ipaddr* out) {
     *out = *a;
-    if (ip_is_v4(a)) return;
-    int bits = g_cfg.ipv6_prefix;
-    for (int i = 0; i < 16; ++i, bits -= 8) {
-        if (bits >= 8) continue;
-        out->b[i] &= bits <= 0 ? 0 : (uint8_t)(0xFF << (8 - bits));
-    }
+    if (ip_is_v4(a) || g_cfg.ipv6_prefix >= 128) return;
+    int full = g_cfg.ipv6_prefix / 8, rest = g_cfg.ipv6_prefix % 8;
+    if (rest) out->b[full++] &= (uint8_t)(0xFF << (8 - rest));
+    memset(out->b + full, 0, (size_t)(16 - full));
 }
 
 /* The key as two 64-bit words (cheaper to hash and compare than 16 bytes). */
@@ -88,7 +95,9 @@ static uint32_t ipt_hash(const ipaddr* k, int scope) {
 }
 
 /* The entry for (k, scope) in its stripe (locked by the caller), claiming a
-   slot for a new one. NULL if all of its slots are busy. */
+   slot for a new one. NULL if all of its slots are busy. Entries are replaced
+   but never emptied, and a new key takes the first empty slot of its probe
+   sequence, so the search can stop at the first empty one. */
 static struct ipt_entry* ipt_slot(struct ipt_stripe* st, uint32_t h, const ipaddr* k, int scope,
                                   int64_t now_ms) {
     struct ipt_entry* victim = NULL;
@@ -97,14 +106,14 @@ static struct ipt_entry* ipt_slot(struct ipt_stripe* st, uint32_t h, const ipadd
     ipt_words(k, kw);
     for (int i = 0; i < IPT_PROBES; ++i) {
         struct ipt_entry* e = &st->e[(start + i) % IPT_WAYS];
+        if (!e->used) { victim = e; break; }
         ipt_words(&e->key, ew);
-        if (e->used && e->scope == scope && ew[0] == kw[0] && ew[1] == kw[1]) {
+        if (e->scope == scope && ew[0] == kw[0] && ew[1] == kw[1]) {
             e->last_ms = now_ms;
             return e;
         }
-        bool free_slot = !e->used || (e->conns == 0 && e->tat_us <= now_ms * 1000);
-        if (free_slot && (!victim || !e->used || (victim->used && e->last_ms < victim->last_ms)))
-            victim = e;
+        if (e->conns == 0 && e->tat_us <= now_ms * 1000 && (!victim || e->last_ms < victim->last_ms))
+            victim = e;                         /* holds nothing: may be replaced */
     }
     if (!victim) return NULL;
     *victim = (struct ipt_entry){.key = *k, .scope = (uint16_t)scope, .used = true, .last_ms = now_ms};
@@ -121,7 +130,7 @@ static int ipt_conn_acquire(struct reactor* r, const ipaddr* a) {
     ip_group(a, &k);
     uint32_t h = ipt_hash(&k, 0);
     struct ipt_stripe* st = &g_ipt[h % IPT_STRIPES];
-    pthread_mutex_lock(&st->mu);
+    ipt_lock(st);
     struct ipt_entry* e = ipt_slot(st, h, &k, 0, r->now);
     int idx = IPT_UNTRACKED;
     if (e && e->conns >= g_cfg.max_connections_per_ip) {
@@ -130,7 +139,7 @@ static int ipt_conn_acquire(struct reactor* r, const ipaddr* a) {
         e->conns++;
         idx = (int)(st - g_ipt) * IPT_WAYS + (int)(e - st->e);
     }
-    pthread_mutex_unlock(&st->mu);
+    ipt_unlock(st);
     if (!e) LIMSTAT(r, LIM_TABLE_FULL);
     else if (idx == IPT_REFUSED) LIMSTAT(r, LIM_PER_IP);
     return idx;
@@ -141,9 +150,9 @@ static int ipt_conn_acquire(struct reactor* r, const ipaddr* a) {
 static void ipt_conn_release(int idx) {
     if (idx < 0 || !g_ipt) return;
     struct ipt_stripe* st = &g_ipt[idx / IPT_WAYS];
-    pthread_mutex_lock(&st->mu);
+    ipt_lock(st);
     st->e[idx % IPT_WAYS].conns--;
-    pthread_mutex_unlock(&st->mu);
+    ipt_unlock(st);
 }
 
 /* GCRA: one more request from `a` in `scope`, allowed at `rate` per second
@@ -157,14 +166,14 @@ static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate,
     struct ipt_stripe* st = &g_ipt[h % IPT_STRIPES];
     int64_t now_us = r->now * 1000, T = 1000000 / rate, wait_us = 0;
     if (T < 1) T = 1;
-    pthread_mutex_lock(&st->mu);
+    ipt_lock(st);
     struct ipt_entry* e = ipt_slot(st, h, &k, scope, r->now);
     if (e) {
         int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + T;
         if (tat - now_us <= T * burst) e->tat_us = tat;
         else wait_us = tat - now_us - T * burst;
     }
-    pthread_mutex_unlock(&st->mu);
+    ipt_unlock(st);
     if (!e) LIMSTAT(r, LIM_TABLE_FULL);
     return wait_us ? (wait_us + 999) / 1000 : 0;
 }

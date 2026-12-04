@@ -168,7 +168,8 @@ static bool conn_still_wanted(struct reactor* r, struct conn* c) {
         }
         return true;
     }
-    if (c->heap_idx >= 0 || ps_listening(c)) {              /* handler sleeping / subscribed */
+    if (c->heap_idx >= 0 || ps_listening(c) || c->jobs) {   /* handler sleeping / subscribed /
+                                                               waiting for a blocking job */
         if (x->sse && !out_pending && r->now - c->last_tx >= SSE_KEEPALIVE_MS)
             x->sse_keepalive_due = true;
         return true;
@@ -338,9 +339,11 @@ static void migrate_finish(struct reactor* from, struct conn* c) {
 }
 
 /* Can this connection move now? Not with a send in flight (its buffers must
-   stay put), nor while it's already waiting for a cancelled read. */
+   stay put), nor while it's already waiting for a cancelled read, nor while
+   its handler waits for blocking jobs (they report back to this reactor). */
 static bool can_migrate(const struct conn* c) {
-    return c->wr.state != IO_PENDING && !c->kick_pending && !c->migrating && !c->shrink_wanted;
+    return c->wr.state != IO_PENDING && !c->kick_pending && !c->migrating && !c->shrink_wanted
+        && !c->jobs;
 }
 
 /* Hand a suspended connection to another reactor. Returns false (and leaves
@@ -367,7 +370,8 @@ static bool migrate(struct reactor* from, struct conn* c, struct reactor* to) {
     return true;
 }
 #else
-static bool can_migrate(const struct conn* c) { (void)c; return true; }
+/* Not while its handler waits for blocking jobs: they report back to this reactor. */
+static bool can_migrate(const struct conn* c) { return !c->jobs; }
 
 /* Hand a suspended connection to another reactor. Returns false (and leaves the
    connection untouched and still ours) if the target is shutting down. */

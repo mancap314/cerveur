@@ -259,6 +259,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
         case KEY_ACCEPT: accept_done(r, &ev[i]); break;
         case KEY_INBOX:  adopt_inbox(r); break;
         case KEY_PS:     ps_drain(r); break;         /* other threads posted mail */
+        case KEY_JOB:    jobs_drain(r); break;       /* blocking jobs finished */
         case KEY_KICK:   kick_done(r, ev[i].lpOverlapped); break;
         case KEY_STOP:   r->stopping = true; break;
         }
@@ -269,6 +270,7 @@ static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
+    pthread_mutex_init(&r->jq_lock, NULL);
     r->lfd = BAD_SOCK;
     r->ep = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     if (!r->ep) return -1;
@@ -312,6 +314,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
             ps_drain(r);
             continue;
         }
+        if (tag == &JOB_TAG)      { jobs_drain(r); continue; }   /* blocking jobs finished */
         if (tag == &WAKE_TAG)     { r->stopping = true; continue; }
         struct conn* c = tag;
         if (c->dead) continue;                   /* finished earlier in this batch */
@@ -326,6 +329,7 @@ static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
+    pthread_mutex_init(&r->jq_lock, NULL);
     r->lfd = listen_open(r->port);
     if (r->lfd == BAD_SOCK) return -1;
 
@@ -333,10 +337,14 @@ static int reactor_open(struct reactor* r) {
     r->wakefd = notify_open();
     r->inboxfd = notify_open();
     r->psfd = notify_open();
-    if (r->ep == BAD_POLL || r->wakefd == BAD_SOCK || r->inboxfd == BAD_SOCK || r->psfd == BAD_SOCK)
+    r->jobfd = notify_open();
+    if (r->ep == BAD_POLL || r->wakefd == BAD_SOCK || r->inboxfd == BAD_SOCK || r->psfd == BAD_SOCK
+        || r->jobfd == BAD_SOCK)
         return -1;
     struct epoll_event pev = {.events = EPOLLIN, .data.ptr = &PS_TAG};
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->psfd, &pev);
+    struct epoll_event jev = {.events = EPOLLIN, .data.ptr = &JOB_TAG};
+    epoll_ctl(r->ep, EPOLL_CTL_ADD, r->jobfd, &jev);
     struct epoll_event lev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
     struct epoll_event wev = {.events = EPOLLIN, .data.ptr = &WAKE_TAG};
     struct epoll_event iev = {.events = EPOLLIN, .data.ptr = &INBOX_TAG};
@@ -430,6 +438,11 @@ static void* reactor_run(void* arg) {
         resume(c);
     }
     bury_dead(r);
+    /* Jobs that finish from now on stay in the done queue (main discards
+       them once the pool has stopped): no more wake-ups to this reactor. */
+    pthread_mutex_lock(&r->jq_lock);
+    r->jq_closed = true;
+    pthread_mutex_unlock(&r->jq_lock);
 #ifdef _WIN32
     /* Closed sockets' operations, the cancelled reads of connections that were
        on their way to another reactor, and cancelled accepts still complete:

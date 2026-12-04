@@ -40,7 +40,9 @@ static void task_end(struct conn* c) {
         cco_stop(c->task);
         c->task_fn(c->task);
     }
-    free(c->task);
+    /* Jobs still running may point into the task struct: they free it
+       after the last of them finishes. */
+    if (!jobs_abandon(c, c->task)) free(c->task);
     c->task = NULL;
     ps_release(c);              /* subscriptions end with the handler */
 }
@@ -155,7 +157,7 @@ static int conn_run(struct conn* c) {
                         }
                     }
                     if (c->progress) { touch(c); continue; }
-                    if (!x->want_body && fr == 1 && c->heap_idx < 0 && !ps_listening(c))
+                    if (!x->want_body && fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs)
                         cco_return;                     /* waits on nothing */
                     set_interest(c, (x->want_body ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup ? 0 : EPOLLRDHUP));
@@ -200,7 +202,7 @@ static int conn_run(struct conn* c) {
                         }
                     }
                     if (c->progress) { touch(c); continue; }
-                    if (!ws_reading(x) && fr == 1 && c->heap_idx < 0 && !ps_listening(c)
+                    if (!ws_reading(x) && fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs
                         && !x->ws_pong_pending && !x->ws_close_pending) cco_return;  /* waits on nothing */
                     set_interest(c, (ws_reading(x) ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup || ws_reading(x) ? 0 : EPOLLRDHUP));

@@ -146,6 +146,29 @@ static int s_events(void* p) {
     return cco_DONE;
 }
 
+/* GET /blocking?ms=200 - a blocking call (here a sleep standing in for a
+   database query) run on the worker pool: the reactor keeps serving other
+   connections meanwhile. What the job uses and produces lives in the task. */
+struct blocking_task { HTTP_TASK; http_job job; long ms; long thread_ok; };
+static void slow_lookup(void* arg) {
+    struct blocking_task* t = arg;
+    sleep_ms(t->ms);
+    t->thread_ok = tls_reactor == NULL;     /* ran on a worker, not on a reactor */
+}
+static int s_blocking(void* p) {
+    struct blocking_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        char buf[32];
+        t->ms = http_query(x, "ms", buf, sizeof buf) ? atol(buf) : 200;
+        if (t->ms < 0 || t->ms > 10000) t->ms = 200;
+        http_blocking(x, &t->job, slow_lookup, t);
+        http_respondf(x, 200, "text/plain", "slept %ld ms on a %s thread\n",
+                      t->ms, t->thread_ok ? "worker" : "reactor");
+    }
+    return cco_DONE;
+}
+
 /* WebSocket /ws/echo - every message is sent back as-is (text or binary). */
 struct wsecho_task { HTTP_TASK; ws_message m; };
 static int ws_echo(void* p) {
@@ -329,6 +352,7 @@ static const http_route app_routes[] = {
     {"POST", "/echo",         .stream = s_echo,    .task_size = sizeof(struct echo_task)},
     {"GET",  "/stream",       .stream = s_numbers, .task_size = sizeof(struct numbers_task)},
     {"GET",  "/events",       .stream = s_events,  .task_size = sizeof(struct events_task)},
+    {"GET",  "/blocking",     .stream = s_blocking, .task_size = sizeof(struct blocking_task)},
     {"GET",  "/ws/echo",      .websocket = ws_echo,  .task_size = sizeof(struct wsecho_task)},
     {"GET",  "/ws/clock",     .websocket = ws_clock, .task_size = sizeof(struct clock_task)},
     {"GET",  "/ws-test",      .handle = h_ws_test},

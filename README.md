@@ -29,6 +29,9 @@ your own C or C++ program.
   close handshake, keepalive pings, and detection of peers that stop reading.
 - **Server-sent events** with keepalive comments.
 - **Timers** a handler can wait on, alone or together with other events.
+- **Blocking work on a worker pool**: a handler hands a slow call (a database
+  client, file I/O, a heavy computation) to a pool of threads and awaits the
+  result, so its reactor keeps serving every other connection.
 - **Publish/subscribe between connections** on any thread (chat rooms, live
   feeds), with per-subscriber mailboxes that never block the publisher.
 - **Load-based rebalancing**: every 250 ms each core measures its CPU load and,
@@ -120,6 +123,7 @@ Useful compile-time options:
 | `--keepalive=MS` | Idle keep-alive between requests (default 75000). |
 | `--trust-proxy=LIST` | Comma-separated addresses/CIDRs of your proxies, e.g. `127.0.0.1,::1,10.0.0.0/8`; only these may set `X-Forwarded-*` or send PROXY headers. |
 | `--proxy-protocol` | Every connection starts with a PROXY v1/v2 header. |
+| `--blocking-threads=N` | Worker threads for blocking jobs (default 16; 0 runs jobs inline on the reactor). |
 
 The demo routes show every feature:
 
@@ -129,6 +133,7 @@ The demo routes show every feature:
     curl -N 'localhost:8080/events?n=5'                    # server-sent events, one per second
     curl 'localhost:8080/users/42?verbose=1'               # path parameter and query string
     curl -N 'localhost:8080/stream?n=5'                    # streamed response
+    curl 'localhost:8080/blocking?ms=500'                  # a blocking call run on the worker pool
     curl --data-binary @bigfile localhost:8080/echo | cmp - bigfile   # full-duplex streaming
     curl localhost:8080/stats                              # per-core load, requests, migrations
 
@@ -308,7 +313,7 @@ and builds and tests on Windows (MinGW-w64).
 | File | Contents |
 |---|---|
 | `server.c` | What you compile: overview, includes and tunable limits; includes the files in `src/` in order. |
-| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `connection.c`, `reactor.c`, `eventloop.c`, `demo.c` (demo routes), `main.c`. Not compiled on their own. |
+| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `demo.c` (demo routes), `main.c`. Not compiled on their own. |
 | `server.h` | Public API for handlers, and `http_server_main()` for library builds. |
 | `example.cpp` | Using the server from C++. |
 | `bench.py` | Benchmark driver (oha-based). |

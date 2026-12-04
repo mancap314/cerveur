@@ -32,8 +32,10 @@ static void usage(const char* prog) {
         "  --keepalive=MS       idle keep-alive between requests (default %d, min %d)\n"
         "  --trust-proxy=LIST   proxies allowed to set X-Forwarded-* / send PROXY headers,\n"
         "                       e.g. 127.0.0.1,::1,10.0.0.0/8\n"
-        "  --proxy-protocol     expect a PROXY v1/v2 header on every connection\n",
-        prog, DEFAULT_KEEPALIVE_MS, TIMEOUT_MS);
+        "  --proxy-protocol     expect a PROXY v1/v2 header on every connection\n"
+        "  --blocking-threads=N worker threads for blocking jobs (default %d; 0 runs them\n"
+        "                       inline on the reactor)\n",
+        prog, DEFAULT_KEEPALIVE_MS, TIMEOUT_MS, DEFAULT_POOL_THREADS);
 }
 
 int http_server_main(int argc, char* argv[], const http_route* routes) {
@@ -47,6 +49,7 @@ int http_server_main(int argc, char* argv[], const http_route* routes) {
         {"keepalive",      required_argument, 0, 'k'},
         {"trust-proxy",    required_argument, 0, 't'},
         {"proxy-protocol", no_argument,       0, 'p'},
+        {"blocking-threads", required_argument, 0, 'w'},
         {"help",           no_argument,       0, 'h'},
         {0, 0, 0, 0},
     };
@@ -56,6 +59,7 @@ int http_server_main(int argc, char* argv[], const http_route* routes) {
         case 'k': g_keepalive_ms = atoi(optarg); break;
         case 't': if (!add_trusted(optarg)) return 2; break;
         case 'p': g_proxy_protocol = true; break;
+        case 'w': g_pool_size = atoi(optarg); break;
         default:  usage(argv[0]); return ch == 'h' ? 0 : 2;
         }
     }
@@ -93,6 +97,12 @@ int http_server_main(int argc, char* argv[], const http_route* routes) {
         if (reactor_open(r) < 0) { net_error("reactor setup (socket/bind/listen)"); return 1; }
     }
 
+    /* Workers first: reactors may hand them jobs as soon as they run. */
+    if (g_pool_size > 0 && pool_start(g_pool_size) < g_pool_size) {
+        fprintf(stderr, "could not start %d blocking-job threads\n", g_pool_size);
+        return 1;
+    }
+
     for (int i = 0; i < nthreads; ++i) {
         struct reactor* r = &g_reactors[i];
         if (pthread_create(&r->thread, NULL, reactor_run, r) != 0) {
@@ -102,9 +112,11 @@ int http_server_main(int argc, char* argv[], const http_route* routes) {
         if (nthreads <= ncpu) pin_thread(r->thread, i);   /* reactor i on CPU i */
     }
 
-    printf("listening on %s port %d with %d reactor thread(s)%s%s, %d trusted prox%s\n",
+    printf("listening on %s port %d with %d reactor thread(s)%s%s, %d trusted prox%s, "
+           "%d blocking-job thread(s)\n",
            g_bind, port, nthreads, nthreads > 1 ? ", rebalancing on" : "",
-           g_proxy_protocol ? ", PROXY protocol" : "", g_ntrusted, g_ntrusted == 1 ? "y" : "ies");
+           g_proxy_protocol ? ", PROXY protocol" : "", g_ntrusted, g_ntrusted == 1 ? "y" : "ies",
+           g_pool.nthreads);
     fflush(stdout);
 
     stop_signals_wait();
@@ -118,12 +130,18 @@ int http_server_main(int argc, char* argv[], const http_route* routes) {
         reactor_notify(&g_reactors[i], NOTE_STOP);
     for (int i = 0; i < nthreads; ++i)
         pthread_join(g_reactors[i].thread, NULL);
+    /* Running jobs finish (queued ones are dropped); then whatever came back
+       to a stopped reactor is released, with the task structs it kept alive. */
+    pool_stop();
     for (int i = 0; i < nthreads; ++i) {             /* close after join: others wrote to them */
         struct reactor* r = &g_reactors[i];
+        jobs_discard_all(r);
+        pthread_mutex_destroy(&r->jq_lock);
 #ifndef _WIN32
         sock_close(r->wakefd);
         sock_close(r->inboxfd);
         sock_close(r->psfd);
+        sock_close(r->jobfd);
 #endif
         pthread_mutex_destroy(&r->inbox_lock);
         /* wake-ups posted after a reactor stopped: just drop their references */

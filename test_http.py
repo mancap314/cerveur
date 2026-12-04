@@ -135,6 +135,27 @@ check("oversized headers -> 431", st == 431)
 c = Conn(); c.send(b"POST /count HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZZZ\r\n")
 st, h, b = c.response(); check("malformed chunk framing in streamed body -> 400", st == 400)
 
+print("blocking jobs (worker pool)")
+_, (st, h, b) = req("GET", "/blocking?ms=50"); check("job runs on a worker thread", st == 200 and b"on a worker thread" in b, b)
+results = []
+def slow():
+    try: results.append(req("GET", "/blocking?ms=500")[1][0])
+    except Exception as e: results.append(repr(e))
+t0 = time.time()
+threads = [threading.Thread(target=slow) for _ in range(20)]
+for t in threads: t.start()
+time.sleep(0.1)
+t1 = time.time(); _, (st, _, _) = req("GET", "/"); fast = time.time() - t1
+for t in threads: t.join()
+elapsed = time.time() - t0
+check("reactors keep serving while jobs block (GET / in < 0.3 s)", st == 200 and fast < 0.3, f"{fast:.2f} s")
+check("20 jobs of 500 ms run concurrently (< 2.5 s in all)", results == [200] * 20 and elapsed < 2.5,
+      f"{elapsed:.2f} s, {results}")
+for _ in range(10):                     # client gone while its job runs: the job owns the task now
+    c = Conn(); c.send(b"GET /blocking?ms=300 HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(0.02); c.s.close()
+time.sleep(0.5)
+_, (st, _, _) = req("GET", "/"); check("clients leaving mid-job leave the server healthy", st == 200)
+
 print("real client (curl)")
 import tempfile
 big = os.urandom(30_000_000)

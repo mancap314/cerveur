@@ -5,6 +5,15 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/) (before 1.0, minor versions may
 change the API).
 
+## [Unreleased]
+
+### Added
+- Worker pool for blocking work: `http_offload()`, `http_job_done()` and
+  `http_blocking()` run a slow call on a pool of threads (`--blocking-threads`,
+  default 16; 0 runs jobs inline) while the reactor keeps serving other
+  connections. A handler that ends while its jobs run hands them its task
+  struct, freed after the last one finishes. Demo route `GET /blocking`.
+
 ## [0.1.0] - 2026-09-29
 
 First release.

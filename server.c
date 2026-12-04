@@ -18,6 +18,7 @@
  *   src/websocket.c   WebSocket handshake, framing, handler API
  *   src/pubsub.c      publish/subscribe between connections
  *   src/proxy.c       client addresses behind a proxy, PROXY protocol
+ *   src/pool.c        worker pool for blocking jobs (http_offload)
  *   src/connection.c  the connection coroutine
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
  *   src/eventloop.c   listener, IOCP (Windows) / epoll (Linux) event loops
@@ -85,6 +86,8 @@
  *     alongside other events (e.g. server-sent events, periodic pushes).
  *   - Pub/sub between connections on any thread (chat rooms, live feeds),
  *     safe across connection migration.
+ *   - Blocking work: handlers hand slow calls to a worker pool and await
+ *     the result, so the reactor keeps serving everyone else.
  *
  *   - Behind a proxy: real client address from X-Forwarded-For (only from
  *     --trust-proxy peers) or the PROXY protocol (--proxy-protocol), and
@@ -121,6 +124,8 @@
  *                        X-Forwarded-For/-Proto or send PROXY headers
  *   --proxy-protocol     every connection starts with a PROXY v1/v2 header
  *                        (trusts 127.0.0.1 and ::1 if --trust-proxy isn't given)
+ *   --blocking-threads=N worker threads for blocking jobs (default 16; 0 runs
+ *                        them inline on the reactor)
  * Try:   open http://localhost:8080/chat in two browser tabs (pub/sub chat)
  *        open http://localhost:8080/ws-test in a browser (WebSocket demo)
  *        curl -d 'hello room' localhost:8080/rooms/lobby   (publish over HTTP)
@@ -202,6 +207,7 @@
 #define PS_BUCKETS    1024     /* topic registry hash buckets */
 #define LINGER_MS     2000     /* lingering close: max time to discard unread input */
 #define LINGER_MAX    (4u << 20)   /* ... and max bytes */
+#define DEFAULT_POOL_THREADS 16    /* worker threads for blocking jobs (--blocking-threads) */
 #ifndef TIMEOUT_MS
 #define TIMEOUT_MS    10000    /* header timeout, and idle timeout between bytes;
                                   also the granularity of the timers below */
@@ -238,6 +244,7 @@ struct http_task { HTTP_TASK; };
 #include "src/websocket.c"
 #include "src/pubsub.c"
 #include "src/proxy.c"
+#include "src/pool.c"
 #include "src/connection.c"
 #include "src/reactor.c"
 #include "src/eventloop.c"

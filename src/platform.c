@@ -76,6 +76,7 @@ static void stop_signals_init(void) {
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 }
 static void stop_signals_wait(void) { WaitForSingleObject(g_stop_event, INFINITE); }
+static inline void sleep_ms(long ms) { Sleep((DWORD)ms); }
 
 #else  /* Linux */
 typedef int sock_t;
@@ -135,6 +136,10 @@ static void stop_signals_init(void) {
 static void stop_signals_wait(void) {
     int sig;
     sigwait(&g_stop_sigs, &sig);
+}
+static inline void sleep_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
 }
 #endif
 

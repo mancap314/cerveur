@@ -39,6 +39,7 @@ static void dlink_push_back(dlink* l, dlink* n) { dlink_insert_after(l->prev, n)
 
 struct conn;
 struct ps_sub;
+struct job;
 
 /* An IPv4 or IPv6 address (IPv4 stored as IPv4-mapped IPv6). */
 typedef struct { uint8_t b[16]; } ipaddr;
@@ -105,6 +106,11 @@ struct reactor {
 
     struct conn* graveyard;    /* finished connections, freed after the current batch */
 
+    pthread_mutex_t jq_lock;   /* finished blocking jobs: pool workers push, we drain */
+    struct job *jq_head, *jq_tail;
+    bool jq_closed;            /* stopped: workers no longer wake us */
+    sock_t jobfd;              /* wake-up handle: jobs finished (Linux) */
+
     http_ctx* ctx_cache[CTX_CACHE];
     int nctx_cache;
     time_t date_sec;
@@ -128,22 +134,24 @@ static int g_nreactors;
 static const http_route* g_routes;
 static llhttp_settings_t g_parser_settings;
 
-/* Wake a reactor: stop, adopt its inbox, or deliver pub/sub mail. */
-enum { NOTE_STOP, NOTE_INBOX, NOTE_PS };
+/* Wake a reactor: stop, adopt its inbox, deliver pub/sub mail, or finished jobs. */
+enum { NOTE_STOP, NOTE_INBOX, NOTE_PS, NOTE_JOB };
 #ifdef _WIN32
-enum { KEY_IO = 1, KEY_ACCEPT, KEY_STOP, KEY_INBOX, KEY_PS, KEY_KICK };   /* completion keys */
+enum { KEY_IO = 1, KEY_ACCEPT, KEY_STOP, KEY_INBOX, KEY_PS, KEY_KICK, KEY_JOB };   /* completion keys */
 static void reactor_notify(struct reactor* r, int what) {
-    PostQueuedCompletionStatus(r->ep, 0, what == NOTE_STOP ? KEY_STOP : what == NOTE_INBOX ? KEY_INBOX : KEY_PS, NULL);
+    static const ULONG_PTR keys[] = {KEY_STOP, KEY_INBOX, KEY_PS, KEY_JOB};
+    PostQueuedCompletionStatus(r->ep, 0, keys[what], NULL);
 }
 #else
 static void reactor_notify(struct reactor* r, int what) {
-    notify_signal(what == NOTE_STOP ? r->wakefd : what == NOTE_INBOX ? r->inboxfd : r->psfd);
+    sock_t fds[] = {r->wakefd, r->inboxfd, r->psfd, r->jobfd};
+    notify_signal(fds[what]);
 }
 #endif
 
 #ifndef _WIN32
 /* epoll data.ptr tags for the non-connection fds */
-static char LISTENER_TAG, WAKE_TAG, INBOX_TAG, PS_TAG;
+static char LISTENER_TAG, WAKE_TAG, INBOX_TAG, PS_TAG, JOB_TAG;
 #endif
 
 static __thread struct reactor* tls_reactor;    /* the reactor running on this thread */
@@ -269,6 +277,7 @@ cco_task_struct (conn) {
     struct http_task* task;    /* current streaming/WebSocket handler, or NULL */
     http_stream_fn task_fn;    /* ... and its function */
     struct ps_sub* sub;        /* pub/sub subscription of the current handler, or NULL */
+    struct job* jobs;          /* blocking jobs the current handler is waiting for */
     llhttp_t parser;
     int in_off, in_len;        /* unparsed input is in[in_off .. in_len) */
     int in_cap;                /* size of in: IN_CAP, or IN_BIG_CAP while grown (in_grow) */

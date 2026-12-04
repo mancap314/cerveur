@@ -87,12 +87,17 @@ anything else: printf was the main cost of handlers that format their output.
 
 ## Building
 
-The server needs two dependencies, downloaded next to `server.c` by
-`deploy/fetch_deps.sh` (or by hand):
+The server needs two dependencies, downloaded next to `server.c` at the
+versions it is tested with (STC's coroutine header at a fixed commit, checked
+against its SHA-256, and an llhttp release tag):
+
+    deploy/fetch_deps.sh
+
+or by hand (the versions are in that script):
 
     mkdir -p stc && curl -sSLo stc/coroutine.h \
-        https://raw.githubusercontent.com/stclib/stcsingle/main/stc/coroutine.h
-    git clone --depth 1 --branch release https://github.com/nodejs/llhttp.git
+        https://raw.githubusercontent.com/stclib/stcsingle/581b925fbeacea9c125e61c7a9e4f9a4721c2923/stc/coroutine.h
+    git clone --depth 1 --branch release/v9.4.3 https://github.com/nodejs/llhttp.git
 
 **Linux** (gcc or clang):
 
@@ -252,6 +257,25 @@ and looking at paired differences rather than single runs.
     python bench.py --oha path/to/oha --save before.json
     python bench.py --oha path/to/oha --compare before.json
     python bench.py --server path/to/other/server --only hello,echo
+
+**Checking a change for performance regressions.** Timings on a laptop or a
+shared CI runner are too noisy to catch a few percent, so CI counts work
+instead: `bench/gate.py` (Linux, needs valgrind) measures the server's
+instructions per request under callgrind and its system calls per request
+with an `-DIO_STATS` build, for keep-alive requests and for a new connection
+per request, and fails if instructions grow by more than 3% or system calls
+by more than 0.05 per request over `bench/reference.json`:
+
+    gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP
+    gcc -std=gnu11 -O2 -pthread -Illhttp/include -DIO_STATS -o server_io server.c $LLHTTP
+    python3 bench/gate.py --server ./server --iostats-server ./server_io
+    python3 bench/gate.py --server ./server --iostats-server ./server_io --update   # new reference
+
+The reference depends on the compiler, so it is recorded with CI's gcc
+(Ubuntu 24.04). A change that costs more on purpose updates it in the same
+commit, with the reason. For throughput and latency, compare `bench.py` runs
+(`bench/baseline-windows.json` is this laptop's baseline) by alternating the
+builds, as described above.
 
 `bench.py` pins the server and oha to separate CPUs (`--server-cpus`,
 `--client-cpus`) and reports throughput, latency, the server's CPU time per

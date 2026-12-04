@@ -1,0 +1,202 @@
+"""Performance regression gate that doesn't depend on timing (Linux).
+
+Wall-clock benchmarks are too noisy on shared CI machines to catch a 3%
+regression, so this counts work instead:
+
+  - instructions per request, with the server running under valgrind's
+    callgrind. Each scenario runs twice, with N1 and N2 requests; the
+    difference divided by N2 - N1 cancels startup and shutdown.
+  - system calls per request, from a server built with -DIO_STATS (its /stats
+    route counts them), run normally.
+
+    python3 bench/gate.py --server ./server --iostats-server ./server_io
+    python3 bench/gate.py ... --update          # record the current values as the reference
+
+It fails (exit 1) if instructions per request grow by more than --max-growth
+(default 3%) or system calls per request by more than 0.05 over the values in
+bench/reference.json. Scenarios without a reference are reported, not checked.
+The server runs with 1 reactor and --blocking-threads=0, so nothing else runs
+in the background.
+"""
+import argparse, glob, json, os, socket, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REQ = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+REQ_CLOSE = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+
+
+def wait_port(port, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError(f"server didn't start on port {port}")
+
+
+def read_response(s, buf):
+    """Read one response with a Content-Length body; return leftover bytes."""
+    while b"\r\n\r\n" not in buf:
+        d = s.recv(65536)
+        if not d:
+            raise EOFError
+        buf += d
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    n = 0
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            n = int(v)
+    while len(rest) < n:
+        d = s.recv(65536)
+        if not d:
+            raise EOFError
+        rest += d
+    if not head.startswith(b"HTTP/1.1 200"):
+        raise RuntimeError(f"unexpected response: {head[:40]!r}")
+    return rest[n:]
+
+
+def keepalive(port, n, conns=4):
+    """n requests round-robin over a few keep-alive connections, one at a time."""
+    socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(conns)]
+    bufs = [b""] * conns
+    for i in range(n):
+        k = i % conns
+        socks[k].sendall(REQ)
+        bufs[k] = read_response(socks[k], bufs[k])
+    for s in socks:
+        s.close()
+
+
+def newconn(port, n):
+    """n requests, each on a new connection that the server closes."""
+    for _ in range(n):
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(REQ_CLOSE)
+        read_response(s, b"")
+        while s.recv(65536):
+            pass
+        s.close()
+
+
+SCENARIOS = {"keepalive": (keepalive, 1000, 6000), "newconn": (newconn, 300, 1800)}
+
+
+def start(cmd, port, timeout):
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        wait_port(port, timeout)
+    except Exception:
+        p.kill()
+        raise
+    return p
+
+
+def stop(p):
+    p.terminate()                       # SIGTERM: graceful shutdown, callgrind writes its file
+    try:
+        _, err = p.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise RuntimeError("server didn't stop")
+    return err.decode(errors="replace")
+
+
+def instructions(server, port, fn, n):
+    """Total instructions the server executed while serving n requests."""
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "cg.out")
+        p = start(["valgrind", "--tool=callgrind", f"--callgrind-out-file={out}",
+                   server, "--bind=127.0.0.1", "--blocking-threads=0", str(port), "1"], port, 60)
+        try:
+            fn(port, n)
+        finally:
+            err = stop(p)
+        files = glob.glob(out + "*")
+        if not files:
+            raise RuntimeError("callgrind wrote no output:\n" + err)
+        total = 0
+        for f in files:                 # one file per thread with --separate-threads; one otherwise
+            for line in open(f):
+                if line.startswith(("summary:", "totals:")):
+                    total = max(total, int(line.split()[1]))
+        return total
+
+
+def stats(port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(b"GET /stats HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    out = b""
+    while d := s.recv(65536):
+        out += d
+    s.close()
+    io = {}
+    for line in out.partition(b"\r\n\r\n")[2].decode().splitlines():
+        if line.startswith("served_by="):
+            io["requests"] = int(line.split("total_requests=")[1].split()[0])
+        elif line.startswith("io "):
+            io.update((k, int(v)) for k, v in (kv.split("=") for kv in line.split()[1:]))
+    return io
+
+
+def syscalls(server, port, fn, n):
+    """System calls per request (recv + send + epoll_ctl + epoll_wait + accept)."""
+    p = start([server, "--bind=127.0.0.1", "--blocking-threads=0", str(port), "1"], port, 10)
+    try:
+        before = stats(port)
+        fn(port, n)
+        after = stats(port)
+    finally:
+        stop(p)
+    reqs = after["requests"] - before["requests"] - 1          # minus our first /stats
+    keys = ("recv", "send", "mod", "wait", "accept")
+    if not all(k in after for k in keys):
+        raise RuntimeError("the --iostats-server build has no I/O counters (build it with -DIO_STATS)")
+    return sum(after[k] - before[k] for k in keys) / reqs
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--server", default="./server", help="normal build, run under callgrind")
+    ap.add_argument("--iostats-server", help="build with -DIO_STATS, for system call counts")
+    ap.add_argument("--reference", default=os.path.join(HERE, "reference.json"))
+    ap.add_argument("--max-growth", type=float, default=0.03, help="allowed instruction growth (0.03 = 3%%)")
+    ap.add_argument("--port", type=int, default=18300)
+    ap.add_argument("--update", action="store_true", help="write the measured values as the reference")
+    args = ap.parse_args()
+
+    ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}
+    got, failed = {}, False
+    for name, (fn, n1, n2) in SCENARIOS.items():
+        i1 = instructions(args.server, args.port, fn, n1)
+        i2 = instructions(args.server, args.port, fn, n2)
+        got[f"{name}.instructions"] = round((i2 - i1) / (n2 - n1), 1)
+        if args.iostats_server:
+            got[f"{name}.syscalls"] = round(syscalls(args.iostats_server, args.port, fn, n2), 3)
+
+    for key, v in got.items():
+        old = ref.get(key)
+        if old is None:
+            print(f"  {key:24} {v:>12,.3f}   (no reference)")
+            continue
+        if key.endswith(".instructions"):
+            growth = v / old - 1
+            bad = growth > args.max_growth
+            print(f"  {key:24} {v:>12,.1f}   reference {old:,.1f}  {growth:+.1%}{'  FAIL' if bad else ''}")
+        else:
+            bad = v > old + 0.05
+            print(f"  {key:24} {v:>12,.3f}   reference {old:,.3f}  {v - old:+.3f}{'  FAIL' if bad else ''}")
+        failed |= bad
+
+    if args.update:
+        json.dump(got, open(args.reference, "w"), indent=2)
+        print(f"reference written to {args.reference}")
+        return 0
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

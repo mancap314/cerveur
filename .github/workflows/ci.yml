@@ -72,6 +72,28 @@ jobs:
       - name: Tests
         run: env ${{ matrix.options }} deploy/run_tests.sh ./server
 
+  perf-gate:
+    # Instructions and system calls per request, compared with bench/reference.json
+    # (recorded with this runner image's gcc: update it with --update when the
+    # compiler changes). Counting work instead of timing it is stable on shared runners.
+    name: Performance gate (instructions per request)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          sudo apt-get update -q && sudo apt-get install -y -q valgrind
+      - name: Build (normal, and with I/O counters)
+        run: |
+          gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -DIO_STATS -o server_io server.c $LLHTTP
+      - name: Compare with the reference
+        run: python3 bench/gate.py --server ./server --iostats-server ./server_io
+
   fuzz:
     name: Fuzzing (libFuzzer)
     runs-on: ubuntu-24.04

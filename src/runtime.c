@@ -224,10 +224,8 @@ struct http_ctx {
     /* request head (all strings point into arena) */
     http_str method, target, path, query;
     int version_major, version_minor;
-    http_header headers[MAX_HEADERS];
-    int nheaders;
-    struct { http_str name, value; } params[MAX_PARAMS];
-    int nparams;
+    int nheaders;              /* headers[0 .. nheaders), below */
+    int nparams;               /* params[0 .. nparams), below */
     int64_t content_length;    /* -1 if absent */
     bool chunked, expect_continue, is_head, keep_alive;
     bool head_done, msg_done;
@@ -266,7 +264,7 @@ struct http_ctx {
     bool hook_done;            /* a `before` hook responded: no handler */
     bool after_done, in_head_hooks, in_error_page;
     int forced_status;         /* error page: the status it must keep */
-    void* locals[HTTP_LOCALS]; /* http_local_set() */
+    uint8_t locals_set;        /* which locals[] (below) hold a value */
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
 
@@ -293,7 +291,12 @@ struct http_ctx {
     size_t ws_msg_len, ws_msg_cap;
     char ws_pong[125], ws_closebuf[125];
 
-    /* buffers (not zeroed on reuse: only their lengths above and below are) */
+    /* Not zeroed on reuse (that would cost every request ~3 KB of stores):
+       arrays and buffers, valid only up to their counts and lengths above
+       and below. */
+    http_header headers[MAX_HEADERS];
+    struct { http_str name, value; } params[MAX_PARAMS];
+    void* locals[HTTP_LOCALS];
     const http_route* chain[MAX_GROUP_DEPTH];
     const http_hooks* hooks[MAX_HOOKS];
     char request_id[65];       /* HTTP_REQUEST_ID_HOOKS; request_id[0] is cleared */

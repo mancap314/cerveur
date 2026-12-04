@@ -112,10 +112,12 @@ int http_local_key(void) {
     return k < HTTP_LOCALS ? k : -1;
 }
 void http_local_set(http_ctx* x, int key, void* value) {
-    if (key >= 0 && key < HTTP_LOCALS) x->locals[key] = value;
+    if (key < 0 || key >= HTTP_LOCALS) return;
+    x->locals[key] = value;
+    x->locals_set |= (uint8_t)(1u << key);
 }
 void* http_local_get(const http_ctx* x, int key) {
-    return key >= 0 && key < HTTP_LOCALS ? x->locals[key] : NULL;
+    return key >= 0 && key < HTTP_LOCALS && (x->locals_set >> key & 1) ? x->locals[key] : NULL;
 }
 
 /* ======================================================================== */
@@ -160,8 +162,13 @@ static bool routes_check(const http_route* table, int depth, int nhooks, const c
             if (pat[strlen(pat) - 1] != '/') ROUTE_ERR("a group's pattern must end with '/'");
             if (depth + 1 > MAX_GROUP_DEPTH) ROUTE_ERR("groups nest at most %d deep", MAX_GROUP_DEPTH);
             else {
-                char inner[256];
-                snprintf(inner, sizeof inner, "%s%.*s", where, (int)strlen(pat) - 1, pat);
+                char inner[256];            /* where + the pattern without its '/' (for messages) */
+                size_t a = strlen(where), b = strlen(pat) - 1;
+                if (a > 127) a = 127;
+                if (b > 127) b = 127;
+                memcpy(inner, where, a);
+                memcpy(inner + a, pat, b);
+                inner[a + b] = 0;
                 if (!routes_check(rt->group, depth + 1, n, inner)) ok = false;
             }
         } else {

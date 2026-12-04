@@ -326,49 +326,62 @@ typedef struct {
 
 **Tasks**
 
-- [ ] `void* data` in `http_route` and `void* app` in the configuration, with
-      `http_route_data()` / `http_app()`. Port `src/demo.c` and
-      `example.cpp` to use them instead of globals.
-- [ ] `before` hooks: run in `conn_run` (`src/connection.c`) right after
+- [x] `void* data` in `http_route` and `void* app` in the configuration, with
+      `http_route_data()` / `http_app()`. Port `src/demo.c` to use them
+      (its `/api/` routes do).
+- [ ] Port `example.cpp` to them as well.
+- [x] `before` hooks: run in `conn_run` (`src/connection.c`) right after
       `dispatch()`. Move the `100 Continue` out of `dispatch()` (`src/http.c`)
       so it is only sent once every `before` hook has said `HTTP_NEXT`. A hook
       that responds with a body announced gets `Connection: close` unless the
       body is small enough to drain (`MAX_DRAIN`).
-- [ ] `after` hooks: called exactly once per request on every path: normal
+- [x] `after` hooks: called exactly once per request on every path: normal
       end, error response, timeout, client gone, limit hit, shutdown. Needs
       `x->status` (set in `write_head`) and byte counts per request (taken
       from the existing connection totals). For a WebSocket: once at the
       upgrade (status 101) and once at close, with the session's duration.
-- [ ] `on_response_head` hooks: called from `write_head` before the header
-      block is written.
-- [ ] Route groups with prefix matching; patterns are checked at startup
+      *As built:* a WebSocket gets one call, when it closes (status 101, the
+      whole session's duration), keeping "exactly once per request".
+- [x] `on_response_head` hooks: called before the header block is written
+      (from `http_respond`/`http_start` and the WebSocket handshake, so a
+      header that doesn't fit still turns the response into a 500).
+- [x] Route groups with prefix matching; patterns are checked at startup
       (bad syntax, duplicates, a group without a trailing `/`), so mistakes
       fail at startup and not on a request.
-- [ ] Error pages: an optional `http_error_fn` in the configuration, used for
+- [x] Error pages: an optional `http_error_fn` in the configuration, used for
       404, 405, 408, 413, 429, 431 and 503 instead of the built-in text
       bodies (e.g. for JSON errors). It runs with the same limits as a
       handler and cannot change the status into a success.
-- [ ] Per-request slots (`http_local_*`).
-- [ ] Built-in hooks in a new file `src/middleware.c`, each optional:
-  - [ ] request ID: takes `X-Request-Id` from trusted proxies only (checked:
+- [x] Per-request slots (`http_local_*`).
+- [x] Built-in hooks in a new file `src/middleware.c`, each optional:
+  - [x] request ID: takes `X-Request-Id` from trusted proxies only (checked:
         at most 64 characters from `[A-Za-z0-9._-]`), otherwise generates
         one from the reactor number, a per-reactor counter and the start
         time (no shared state, no random-number call); adds it to the
         response.
-  - [ ] CORS: list of allowed origins (exact match; no reflecting the
+  - [x] CORS: list of allowed origins (exact match; no reflecting the
         request's origin by default), answers preflight `OPTIONS`.
-  - [ ] security headers: `X-Content-Type-Options: nosniff`,
+  - [x] security headers: `X-Content-Type-Options: nosniff`,
         `Referrer-Policy`, and optionally `Content-Security-Policy` and
         `Strict-Transport-Security` (only when `http_scheme()` is
         `https`).
-- [ ] Tests (`test_hooks.py`): order of hooks, short-circuit before the body
+- [x] Tests (`test_hooks.py`): order of hooks, short-circuit before the body
       (assert no `100 Continue` and that the body is never read), `after`
       called exactly once on each of the paths above, route groups and
       nested groups, error pages, CORS preflight, request ID from an
       untrusted versus a trusted peer.
-- [ ] Fuzz: extend `fuzz/fuzz_http.c` to route through groups.
-- [ ] Phase 0 gate: no hooks configured = no change in instructions per
-      request; measure the cost of the request ID, CORS and security headers.
+- [x] Fuzz: extend `fuzz/fuzz_http.c` to route through groups (and run hooks).
+- [x] Phase 0 gate: no hooks configured = no change in instructions per
+      request. *Result:* the phase itself cost about 150 instructions per
+      request (routing through groups, bookkeeping). The gate's new profile
+      (printed on failure, here and at the reference's commit) showed that
+      formatting response heads with the general printf-like formatter took
+      ~2000 instructions per response; writing them directly brought the
+      totals, against the reference from before phase 1, to −33.5% per
+      keep-alive request (3,691) and −19.9% per new connection (7,435). The
+      reference was then updated to these numbers.
+- [ ] Measure the cost of the request ID, CORS and security headers (the
+      gate measures the plain path only).
 
 ---
 

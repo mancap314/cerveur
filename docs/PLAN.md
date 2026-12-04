@@ -240,17 +240,17 @@ There are also two bugs when the process runs out of file descriptors:
       of bytes held in buffered request bodies. When a request would go over
       it (by `Content-Length`, or chunk by chunk), answer `503` with
       `Retry-After: 1` and close. Changed once per body chunk, not per byte.
-- [ ] Cap what one WebSocket connection holds (message being assembled plus
+- [x] Cap what one WebSocket connection holds (message being assembled plus
       unsent output) and count when it is hit. *Already capped*
       (`ws_max_message`, the fixed `OUT_CAP` output buffer, `PS_QUEUE` for
-      pub/sub mail); counting the 1009 closes is left for the phase 4
-      metrics.
-- [ ] `http_set_header` silently drops a header when its 1 KB buffer is full
+      pub/sub mail); the 1009 closes are counted since phase 4
+      (`cerveur_websocket_too_big_total`).
+- [x] `http_set_header` silently drops a header when its 1 KB buffer is full
       (`xhdr` in `src/http.c`). The hooks of phase 3 will add more headers
       (CORS, request ID), so make the buffer 4 KB and turn an overflow into a
       `500` plus an error log, rather than a response missing a header that
-      may matter for security. *Done, counted (`headers_overflow`); the
-      error log line comes with phase 4.*
+      may matter for security. *Done, counted (`headers_overflow`) and
+      logged at `error` since phase 4.*
 
 **Tasks: rate limiting**
 
@@ -268,8 +268,11 @@ There are also two bugs when the process runs out of file descriptors:
       request. *Result (whole phase, defaults):* keep-alive −0.5% (the
       header buffer moved out of the zeroed region paid for the rest), new
       connection +2.3% (per-address counting, on by default).
-- [ ] With rate limiting on, measure and record the cost (target under 2%):
-      the gate measures defaults only so far.
+- [x] With rate limiting on, measure and record the cost (target under 2%).
+      *Measured (CI step "Cost of optional features"): +6.1% per keep-alive
+      request (~235 instructions: the client address, a hash, a spin lock),
+      over the target.*
+- [ ] Bring rate limiting under 2%.
 
 **Tasks: documentation**
 

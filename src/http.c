@@ -560,10 +560,19 @@ static void out_compact(http_ctx* x) {
 
 void http_set_header(http_ctx* x, const char* name, const char* value) {
     if (x->head_sent) return;
-    int n = fmt_to(x->xhdr + x->xhdr_len, sizeof x->xhdr - (size_t)x->xhdr_len,
-                   "%s: %s\r\n", name, value);
-    if (n > 0 && x->xhdr_len + n < (int)sizeof x->xhdr) x->xhdr_len += n;
-    else if (n > 0) x->xhdr_overflow = true;    /* never send a response missing a header */
+    size_t nl = strlen(name), vl = strlen(value), need = nl + vl + 4;     /* "name: value\r\n" */
+    if ((size_t)x->xhdr_len + need >= sizeof x->xhdr) {
+        x->xhdr_overflow = true;                /* never send a response missing a header */
+        return;
+    }
+    char* p = x->xhdr + x->xhdr_len;
+    memcpy(p, name, nl);
+    p[nl] = ':';
+    p[nl + 1] = ' ';
+    memcpy(p + nl + 2, value, vl);
+    p[nl + 2 + vl] = '\r';
+    p[nl + 3 + vl] = '\n';
+    x->xhdr_len += (int)need;
 }
 
 /* A header didn't fit (http_set_header): answer 500 instead of the response

@@ -107,6 +107,9 @@ jobs:
             python3 bench/gate.py --server ./server --server-args="$opts" --profile \
                 --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
           done
+          echo "=== profile: built-in hooks"
+          python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --profile \
+              --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
       - name: Where the instructions go, here and at the reference's commit
         if: failure()
         run: |

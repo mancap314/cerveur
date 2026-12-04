@@ -32,8 +32,20 @@ static void request_id_make(http_ctx* x) {
         return;
     }
     struct reactor* r = x->c->r;
-    fmt_to(x->request_id, sizeof x->request_id, "%08x-%x-%llx", g_boot_id, (unsigned)r->id,
-           (unsigned long long)++r->reqid_seq);
+    static const char hex[] = "0123456789abcdef";
+    char* p = x->request_id;                    /* "%08x-%x-%llx", written directly */
+    for (int s = 28; s >= 0; s -= 4) *p++ = hex[g_boot_id >> s & 15];
+    *p++ = '-';
+    unsigned id = (unsigned)r->id;
+    int s = 28;
+    while (s > 0 && !(id >> s & 15)) s -= 4;
+    for (; s >= 0; s -= 4) *p++ = hex[id >> s & 15];
+    *p++ = '-';
+    uint64_t seq = ++r->reqid_seq;
+    s = 60;
+    while (s > 0 && !(seq >> s & 15)) s -= 4;
+    for (; s >= 0; s -= 4) *p++ = hex[seq >> s & 15];
+    *p = 0;
 }
 
 http_hook_result http_request_id_before(http_ctx* x) {

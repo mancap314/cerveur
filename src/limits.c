@@ -175,17 +175,39 @@ static void ipt_conn_release(int idx) {
 
 /* GCRA: one more request from `a` in `scope`, allowed at `rate` per second
    with bursts of `burst`. Returns 0 if allowed, else the ms until it would be. */
-static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate, int burst) {
+/* `cache` (or NULL) remembers the slot between calls for the same address
+   and scope (a connection's requests): it is checked, not trusted, since the
+   slot may have been given to another address meanwhile. */
+static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate, int burst, int* cache) {
     if (!g_ipt || rate <= 0) return 0;
     if (burst < 1) burst = 1;
     ipaddr k;
     ip_group(a, &k);
-    uint32_t h = ipt_hash(&k, scope);
-    struct ipt_stripe* st = &g_ipt[h % IPT_STRIPES];
     int64_t now_us = r->now * 1000, T = 1000000 / rate, wait_us = 0;
     if (T < 1) T = 1;
-    ipt_lock(st);
-    struct ipt_entry* e = ipt_slot(st, h, &k, scope, r->now);
+    struct ipt_stripe* st;
+    struct ipt_entry* e = NULL;
+    if (cache && *cache >= 0) {                 /* the slot this connection used last */
+        st = &g_ipt[*cache / IPT_WAYS];
+        ipt_lock(st);
+        struct ipt_entry* c = &st->e[*cache % IPT_WAYS];
+        uint64_t kw[2], ew[2];
+        ipt_words(&k, kw);
+        ipt_words(&c->key, ew);
+        if (c->used && c->scope == scope && kw[0] == ew[0] && kw[1] == ew[1]) {
+            e = c;
+            e->last_ms = r->now;
+        } else {
+            ipt_unlock(st);
+        }
+    }
+    if (!e) {
+        uint32_t h = ipt_hash(&k, scope);
+        st = &g_ipt[h % IPT_STRIPES];
+        ipt_lock(st);
+        e = ipt_slot(st, h, &k, scope, r->now);
+        if (cache) *cache = e ? (int)(st - g_ipt) * IPT_WAYS + (int)(e - st->e) : -1;
+    }
     if (e) {
         int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + T;
         if (tat - now_us <= T * burst) e->tat_us = tat;
@@ -207,8 +229,8 @@ static void rate_limit_check(http_ctx* x, const http_route* route) {
     struct conn* c = x->c;
     int64_t wait = route
         ? ipt_rate(c->r, client_addr(x), rate_route_scope(route), route->rate_limit,
-                   route->rate_burst ? route->rate_burst : g_cfg.rate_burst)
-        : ipt_rate(c->r, client_addr(x), 0, g_cfg.rate_limit, g_cfg.rate_burst);
+                   route->rate_burst ? route->rate_burst : g_cfg.rate_burst, NULL)
+        : ipt_rate(c->r, client_addr(x), 0, g_cfg.rate_limit, g_cfg.rate_burst, &c->rl_slot);
     if (!wait) {
         c->rl_rejects = 0;
         return;

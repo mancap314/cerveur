@@ -93,6 +93,7 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     c->settled_at = r->now - COOLDOWN_MS;       /* cooldown only applies after a migration */
     c->heap_idx = -1;
     c->ipt = IPT_UNTRACKED;
+    c->rl_slot = -1;
     c->last_io = c->last_rx = c->last_tx = c->kq_moved_at = r->now;
     ip_from_sockaddr(sa, &c->peer);
     c->client = c->peer;

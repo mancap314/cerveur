@@ -44,6 +44,8 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     int64_t first_ms[FZ_ADDRS];
     for (int i = 0; i < FZ_ADDRS; ++i) first_ms[i] = -1;
     fz_reactor.now = 1000000;
+    int slot_cache[2][FZ_ADDRS];                /* as connections keep them (ipt_rate's cache) */
+    for (int i = 0; i < FZ_ADDRS; ++i) slot_cache[0][i] = slot_cache[1][i] = -1;
 
     for (; size >= 4; data += 4, size -= 4) {
         int op = data[0] % 4, ai = data[1] % FZ_ADDRS;
@@ -73,7 +75,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             }
             break;
         default: {                              /* a request, rate limited at 10/s, burst 5 */
-            if (ipt_rate(&fz_reactor, &a, 1 + (op == 3), 10, 5) == 0 && op == 2 && ai % 2 == 1) {
+            if (ipt_rate(&fz_reactor, &a, 1 + (op == 3), 10, 5, &slot_cache[op == 3][ai]) == 0 && op == 2 && ai % 2 == 1) {
                 /* IPv4 addresses don't share a key: count what each was allowed */
                 if (first_ms[ai] < 0) first_ms[ai] = fz_reactor.now;
                 long budget = 5 + (fz_reactor.now - first_ms[ai]) * 10 / 1000 + 1;

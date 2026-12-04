@@ -222,17 +222,33 @@ static void log_commit(struct reactor* r, int ch, size_t n) { r->log[ch].len += 
 
 typedef struct { char* p; size_t n, cap; } log_out;
 
-static void lo_put(log_out* o, const char* s, size_t n) {
+static inline void lo_put(log_out* o, const char* s, size_t n) {
     if (n > o->cap - o->n) n = o->cap - o->n;
     memcpy(o->p + o->n, s, n);
     o->n += n;
 }
-#define lo_lit(o, lit) lo_put(o, lit, sizeof lit - 1)
+/* A literal: a copy of known size, which the compiler turns into a few moves. */
+#define lo_lit(o, lit) do { log_out* o_ = (o);                                  \
+        if (o_->cap - o_->n >= sizeof lit - 1) {                                \
+            memcpy(o_->p + o_->n, lit, sizeof lit - 1); o_->n += sizeof lit - 1; \
+        } } while (0)
 static void lo_str(log_out* o, const char* s) { lo_put(o, s, strlen(s)); }
+/* Two digits at a time. */
+static const char lo_digits[] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
 static void lo_uint(log_out* o, uint64_t v) {
     char t[24];
     int i = (int)sizeof t;
-    do t[--i] = (char)('0' + v % 10); while ((v /= 10));
+    while (v >= 100) {
+        unsigned d = (unsigned)(v % 100) * 2;
+        v /= 100;
+        t[--i] = lo_digits[d + 1];
+        t[--i] = lo_digits[d];
+    }
+    if (v >= 10) { t[--i] = lo_digits[v * 2 + 1]; t[--i] = lo_digits[v * 2]; }
+    else t[--i] = (char)('0' + v);
     lo_put(o, t + i, sizeof t - (size_t)i);
 }
 static void lo_int(log_out* o, int64_t v) {

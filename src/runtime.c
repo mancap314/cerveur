@@ -401,6 +401,7 @@ cco_task_struct (conn) {
     int ipt;                   /* slot counting it in the per-address table, or -1 */
     int nreq;                  /* requests served on this connection */
     int rl_rejects;            /* 429s in a row on this connection */
+    int rl_slot;               /* its server-wide rate-limit slot, last time (-1: none) */
     uint64_t rate_acked;       /* response_min_rate: bytes acknowledged at the window start */
     int64_t rate_at;           /* ... and when that window started */
     bool timed_out, eof, paused, progress, woken, rdhup, linger;

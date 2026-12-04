@@ -534,6 +534,10 @@ static int demo_main(int argc, char* argv[]) {
     cfg.error_page = demo_error_page;
     const char* env = getenv("DEMO_SERVER_HOOKS");
     if (env && *env == '1') cfg.hooks = server_hooks;
+    /* DEMO_BUILTIN_HOOKS=1: the built-in hooks on every route (to measure their cost) */
+    static const http_hooks* const builtin_hooks[] = {&hk_request_id, &hk_cors, &hk_security, NULL};
+    env = getenv("DEMO_BUILTIN_HOOKS");
+    if (env && *env == '1') cfg.hooks = builtin_hooks;
     env = getenv("DEMO_BAD_ROUTES");
     return http_server_run(&cfg, env && *env == '1' ? bad_routes : app_routes);
 }

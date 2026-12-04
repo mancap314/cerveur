@@ -85,8 +85,12 @@ def newconn(port, n):
 SCENARIOS = {"keepalive": (keepalive, 1000, 6000), "newconn": (newconn, 300, 1800)}
 
 
+SERVER_ENV = {}                         # --server-env: environment for the server
+
+
 def start(cmd, port, timeout):
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         env=dict(os.environ, **SERVER_ENV) if SERVER_ENV else None)
     try:
         wait_port(port, timeout)
     except Exception:
@@ -178,11 +182,14 @@ def main():
     ap.add_argument("--update", action="store_true", help="write the measured values as the reference")
     ap.add_argument("--server-args", default="",
                     help="extra server options, e.g. '--access-log=/dev/null' to measure a feature's cost")
+    ap.add_argument("--server-env", action="append", default=[], metavar="NAME=VALUE",
+                    help="environment variable for the server (repeatable)")
     ap.add_argument("--profile", action="store_true",
                     help="also print, per scenario, the functions the instructions go to")
     args = ap.parse_args()
     global PROFILE, SERVER_ARGS
     SERVER_ARGS = args.server_args.split()
+    SERVER_ENV.update(kv.split("=", 1) for kv in args.server_env)
 
     ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}
     got, failed = {}, False

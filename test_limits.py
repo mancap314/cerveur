@@ -22,11 +22,12 @@ def check(name, cond, detail=""):
 
 
 class Server:
-    def __init__(self, *flags, preexec=None, threads=1):
+    def __init__(self, *flags, preexec=None, threads=1, env=None, server=None):
         self.port = _port[0]; _port[0] += 1
         self.err = tempfile.TemporaryFile()      # checked for sanitizer reports at the end
-        self.p = subprocess.Popen([SERVER, "--bind=127.0.0.1", *flags, str(self.port), str(threads)],
-                                  stdout=subprocess.DEVNULL, stderr=self.err, preexec_fn=preexec)
+        self.p = subprocess.Popen([server or SERVER, "--bind=127.0.0.1", *flags, str(self.port), str(threads)],
+                                  stdout=subprocess.DEVNULL, stderr=self.err, preexec_fn=preexec,
+                                  env=dict(os.environ, **env) if env else None)
         for _ in range(100):         # ready? (a whole request, so its connection is
             try:                         # released before the checks count connections)
                 s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
@@ -256,6 +257,28 @@ with Server() as srv:
     check("headers that fit are sent", st == 200 and h.get("x-demo-4", "").startswith("a value"), st)
     st, h, b = request(srv.conn(), "GET /headers?n=200 HTTP/1.1\r\nHost: x\r\n\r\n")
     check("headers that don't fit: 500 instead of a response missing some", st == 500 and "x-demo-0" not in h, (st, list(h)[:5]))
+
+FAULT_SERVER = os.environ.get("FAULT_SERVER")   # a build with -DFAULT_ACCEPT (Windows)
+if WIN and FAULT_SERVER:
+    print("accepting fails (Windows, fault injection)")
+    def cpu_seconds(p):
+        import ctypes
+        from ctypes import wintypes
+        t = [wintypes.FILETIME() for _ in range(4)]
+        ctypes.windll.kernel32.GetProcessTimes(int(p._handle), *[ctypes.byref(x) for x in t])
+        secs = lambda f: ((f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7
+        return secs(t[2]) + secs(t[3])
+    with Server("--max-conns-per-ip=0", "--blocking-threads=0", server=os.path.abspath(FAULT_SERVER),
+                env={"CERVEUR_FAULT_ACCEPT": "60"}) as srv:
+        c0, t0 = cpu_seconds(srv.p), time.time()
+        sts = []
+        for _ in range(40):                 # each accept's re-post fails until 60 failures are used up
+            try: sts.append(request(srv.conn(), "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")[0])
+            except OSError as e: sts.append(repr(e))
+        used, dt = cpu_seconds(srv.p) - c0, time.time() - t0
+        check("failed AcceptEx posts are retried: every connection is served", sts == [200] * 40, sts)
+        check("... without spinning (CPU < 0.5 s)", used < 0.5, f"{used:.2f} s CPU in {dt:.1f} s")
+        check("... and the failures are counted", srv.stats().get("accept_paused_error", 0) >= 1)
 
 if not WIN:
     print("out of file descriptors (Linux)")

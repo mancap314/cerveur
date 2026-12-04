@@ -217,8 +217,26 @@ static void accept_park(struct reactor* r, struct accept_op* op, bool failed) {
     }
 }
 
+#ifdef FAULT_ACCEPT
+/* Tests only (-DFAULT_ACCEPT): CERVEUR_FAULT_ACCEPT=N makes the next N
+   accept posts after startup fail, as when the process is out of sockets. */
+static int fault_accept_left = -1;
+static bool fault_accept(struct reactor* r) {
+    if (fault_accept_left < 0) {
+        const char* v = getenv("CERVEUR_FAULT_ACCEPT");
+        fault_accept_left = v ? atoi(v) : 0;
+    }
+    if (!r->now || fault_accept_left <= 0) return false;    /* (not at startup) */
+    --fault_accept_left;
+    return true;
+}
+#else
+static bool fault_accept(struct reactor* r) { (void)r; return false; }
+#endif
+
 static void accept_post(struct reactor* r, struct accept_op* op) {
     memset(&op->ov, 0, sizeof op->ov);
+    if (fault_accept(r)) { op->s = BAD_SOCK; accept_park(r, op, true); return; }
     op->s = WSASocketW(r->lfamily, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (op->s == BAD_SOCK) { accept_park(r, op, true); return; }
     DWORD got = 0;

@@ -99,8 +99,14 @@ jobs:
             echo "=== $opts"
             python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
           done
-          echo "=== where an access-log line goes"
-          python3 bench/gate.py --server ./server --server-args="--access-log=/dev/null" --profile               --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
+          echo "=== built-in hooks on every route (request ID, CORS, security headers)"
+          python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --port 18330 || true
+          # Profiles (keep-alive), to see where each feature's instructions go
+          for opts in "" "--rate-limit=1000000" "--access-log=/dev/null"; do
+            echo "=== profile: ${opts:-defaults}"
+            python3 bench/gate.py --server ./server --server-args="$opts" --profile \
+                --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
+          done
       - name: Where the instructions go, here and at the reference's commit
         if: failure()
         run: |
@@ -199,6 +205,10 @@ jobs:
           g++ -std=c++17 -O2 -Wall -pthread -Illhttp/include example.cpp lib.o api.o http.o llhttp.o -o example.exe -lws2_32
       - name: Tests
         run: PYTHON=python deploy/run_tests.sh ./server.exe
+      - name: Accepting fails (fault injection)
+        run: |
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -DFAULT_ACCEPT -o server_fault.exe server.c $LLHTTP -lws2_32
+          FAULT_SERVER=./server_fault.exe python test_limits.py ./server.exe 18700
       - name: Fuzz each target for 30 s (standalone driver)
         run: |
           for t in http ws proxy fmt limits log; do

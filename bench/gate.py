@@ -105,6 +105,9 @@ def stop(p):
     return err.decode(errors="replace")
 
 
+PROFILE = None                          # --profile: print where the instructions go
+
+
 def instructions(server, port, fn, n):
     """Total instructions the server executed while serving n requests."""
     with tempfile.TemporaryDirectory() as d:
@@ -118,6 +121,12 @@ def instructions(server, port, fn, n):
         files = glob.glob(out + "*")
         if not files:
             raise RuntimeError("callgrind wrote no output:\n" + err)
+        if PROFILE and n == PROFILE[1]:
+            r = subprocess.run(["callgrind_annotate", "--inclusive=no", "--threshold=99", files[0]],
+                               capture_output=True, text=True)
+            lines = [l for l in r.stdout.splitlines() if l.strip()][:45]
+            print(f"--- {PROFILE[0]}: {n} requests, {server}, self instructions by function", flush=True)
+            print("\n".join(lines), flush=True)
         total = 0
         for f in files:                 # one file per thread with --separate-threads; one otherwise
             for line in open(f):
@@ -166,11 +175,15 @@ def main():
     ap.add_argument("--max-growth", type=float, default=0.03, help="allowed instruction growth (0.03 = 3%%)")
     ap.add_argument("--port", type=int, default=18300)
     ap.add_argument("--update", action="store_true", help="write the measured values as the reference")
+    ap.add_argument("--profile", action="store_true",
+                    help="also print, per scenario, the functions the instructions go to")
     args = ap.parse_args()
+    global PROFILE
 
     ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}
     got, failed = {}, False
     for name, (fn, n1, n2) in SCENARIOS.items():
+        PROFILE = (name, n2) if args.profile else None
         i1 = instructions(args.server, args.port, fn, n1)
         i2 = instructions(args.server, args.port, fn, n2)
         got[f"{name}.instructions"] = round((i2 - i1) / (n2 - n1), 1)

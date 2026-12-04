@@ -93,6 +93,15 @@ jobs:
           gcc -std=gnu11 -O2 -pthread -Illhttp/include -DIO_STATS -o server_io server.c $LLHTTP
       - name: Compare with the reference
         run: python3 bench/gate.py --server ./server --iostats-server ./server_io
+      - name: Where the instructions go, here and at the reference's commit
+        if: failure()
+        run: |
+          git fetch -q --depth=1 origin "$(cat bench/reference.commit)"
+          git worktree add -q /tmp/ref FETCH_HEAD
+          cp -r stc llhttp /tmp/ref/
+          (cd /tmp/ref && gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP)
+          python3 bench/gate.py --server ./server --profile --reference /tmp/no-reference.json --port 18310 || true
+          python3 bench/gate.py --server /tmp/ref/server --profile --reference /tmp/no-reference.json --port 18320 || true
 
   fuzz:
     name: Fuzzing (libFuzzer)

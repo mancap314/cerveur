@@ -20,6 +20,27 @@ change the API).
   `--ws-max-message`, `--ws-ping`, `--ws-pong`, `--ws-stall`,
   `--sse-keepalive`, `--linger`. `--print-config` prints the settings in use.
 - `test_config.py`: command-line checks, and timeouts set at run time.
+- Limits against resource exhaustion, each a setting and an option, all on
+  by default except the rate limit: `--max-connections` (accepting pauses;
+  clients wait in the backlog), `--max-conns-per-ip`, `--max-requests-per-conn`,
+  `--body-min-rate`, `--response-min-rate`, `--body-timeout`,
+  `--max-buffered-total`, `--rate-limit` / `--rate-burst` and a per-route
+  `http_route.rate_limit`. Every refusal is counted (`limits` in `/stats`).
+  See "Limits and abuse protection" in the README.
+- `test_limits.py` and `fuzz/fuzz_limits.c`.
+
+### Fixed
+- Linux: running out of file descriptors made a reactor spin at 100% CPU
+  (the level-triggered listener was reported again at once). The listener
+  now pauses for 100 ms.
+- Windows: an `AcceptEx` that couldn't be posted (out of sockets or memory)
+  was dropped; after 16 such failures the server stopped accepting
+  connections for good. It is now retried.
+- A response header that didn't fit was dropped silently; the response is
+  now a `500` (the buffer also grew from 1 KB to 4 KB).
+- A request body or a response trickling one byte at a time kept a
+  connection and its 44 KB request context busy indefinitely; the minimum
+  rates now cut them off.
 
 ### Changed
 - The header timeout and the idle timeout are separate settings (both still

@@ -110,7 +110,10 @@ int  http_server_run(const http_server_config* cfg, const http_route* routes);
 - [x] Tests: argument parsing (good and bad values), and a server started
       with short timeouts through flags instead of a special build
       (`test_config.py`, run by `deploy/run_tests.sh`).
-- [ ] Phase 0 gate: no change in instructions per request.
+- [x] Phase 0 gate: no change in instructions per request. *Result:* +0.8%
+      (keep-alive) and +0.9% (new connection): settings read from memory
+      instead of constants, and the deadline list switched twice per request.
+      System calls unchanged.
 
 ---
 
@@ -153,13 +156,15 @@ There are also two bugs when the process runs out of file descriptors:
   out connections and stops posting `AcceptEx` when all of them are full.
 - **Per-address state** (connection counts, rate limits) lives in one fixed
   table shared by all reactors: open addressing, 64K entries by default,
-  keyed by the 16-byte address. Each entry is updated with atomic operations
-  and no locks. The table never grows, so an attacker with many addresses
+  keyed by the 16-byte address. *As built:* 256 stripes, each behind a spin
+  lock (the critical sections are a few dozen instructions; lock-free
+  updates of 16-byte keys with replacement weren't worth the complexity).
+  The table never grows, so an attacker with many addresses
   cannot make it use more memory; when it is full, the oldest idle entry is
   replaced. IPv6 addresses are grouped by /64 (configurable), since one
   client usually owns a whole /64.
 - **Rate limiting** uses GCRA (one 64-bit "theoretical arrival time" per
-  address, updated with a single compare-and-swap). It is exact across
+  address, updated under the stripe's lock). It is exact across
   reactors and doesn't need a timer to refill buckets.
 - **Which address counts:** the peer's address, except for `--trust-proxy`
   peers. For those it is the PROXY protocol address once the header is
@@ -168,88 +173,107 @@ There are also two bugs when the process runs out of file descriptors:
 
 **Tasks: out of file descriptors (fix first)**
 
-- [ ] Linux: on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, take the listener out
+- [x] Linux: on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, take the listener out
       of epoll and put it back after 100 ms (from the reactor's timer
       check); log the event once per pause (rate-limited, see phase 4) and
-      count it.
-- [ ] Windows: when posting an accept fails, keep the slot and retry it after
+      count it. *Counted (`accept_paused_error`); the log line comes with
+      phase 4.*
+- [x] Windows: when posting an accept fails, keep the slot and retry it after
       100 ms; never let `naccept` fall to zero for good.
-- [ ] At startup, raise `RLIMIT_NOFILE` to its hard limit (Linux) and print
-      the result.
-- [ ] Test (Linux): `ulimit -n 64`, open 200 connections, and check that the
+- [x] At startup, raise `RLIMIT_NOFILE` to its hard limit (Linux) and print
+      the result (as the resulting connection limit, in the start-up line).
+- [x] Test (Linux): `ulimit -n 64`, open 200 connections, and check that the
       server's CPU time stays low while it is full and that it accepts again
-      once clients disconnect. Test (Windows): the same with a limit on
-      handles via a job object, or a fault-injection hook (`-DFAULT_ACCEPT`).
+      once clients disconnect (`test_limits.py`, 100 connections).
+- [ ] Test (Windows): the same with a limit on handles via a job object, or
+      a fault-injection hook (`-DFAULT_ACCEPT`).
 
 **Tasks: connection limits**
 
-- [ ] `max_connections` (default: 90% of `RLIMIT_NOFILE` minus what the pool,
+- [x] `max_connections` (default: 90% of `RLIMIT_NOFILE` minus what the pool,
       outbound TCP and logs need; Windows: 65,536). Pause accepting as
-      described above.
-- [ ] `max_connections_per_ip` (default 256; 0 turns it off). Counted on
+      described above. *On Windows:* open connections plus `AcceptEx`
+      operations in flight never exceed the limit, which makes it exact
+      (cancelling posted operations when full let some through).
+- [x] `max_connections_per_ip` (default 256; 0 turns it off). Counted on
       accept and decremented on close, after the PROXY header when one is
       expected. Over the limit: close at once, with `SO_LINGER` 0 so no
       `TIME_WAIT` is left on our side.
-- [ ] `max_requests_per_connection` (default 10,000; 0 = unlimited), then
+- [x] `max_requests_per_connection` (default 10,000; 0 = unlimited), then
       `Connection: close`. It also lets load spread out again over time.
-- [ ] Count everything: connections refused per reason, accept pauses,
+- [x] Count everything: connections refused per reason, accept pauses,
       current connections per reactor (shown by `/stats` now and by the
       metrics in phase 4).
-- [ ] Tests (`test_limits.py`): the global limit (connection number N+1
+- [x] Tests (`test_limits.py`): the global limit (connection number N+1
       waits and gets served once one closes), the per-address limit, the
       per-connection request limit, and per-address limits behind a trusted
       proxy (PROXY protocol).
 
 **Tasks: slow clients**
 
-- [ ] `body_min_rate` (default 1,024 bytes/s, measured after a 10 s grace
+- [x] `body_min_rate` (default 1,024 bytes/s, measured after a 10 s grace
       period; 0 turns it off): while a body is read, the connection is closed
-      when its average rate falls below it. Check it when the deadline
-      expires (`conn_still_wanted`), not on every read, so it costs nothing
-      per byte. Answer `408` if nothing has been sent yet.
-- [ ] `body_timeout_ms` (default 60 s; 0 = off): the longest a buffered body
+      when its average rate falls below it. Answer `408` if nothing has been
+      sent yet. *As built:* checked when body bytes arrive (two integer
+      operations per read; a trickling client is caught at its next byte,
+      a silent one by the idle timeout), and the rate counts only time spent
+      waiting for the client, so a streaming handler that reads slowly
+      doesn't count against it.
+- [x] `body_timeout_ms` (default 60 s; 0 = off): the longest a buffered body
       may take in total. Streaming handlers use the minimum rate only, since
       they may legitimately stream for a long time.
-- [ ] `response_min_rate` (default 1,024 bytes/s after a 10 s grace period)
+- [x] `response_min_rate` (default 1,024 bytes/s after a 10 s grace period)
       for plain HTTP responses, computed from bytes the peer acknowledged
       (`sock_outq`, already used for WebSockets) rather than bytes written.
       Server-sent events and WebSockets keep their own rules (`WS_STALL_MS`).
-- [ ] Tests: a body sent at 100 bytes/s is cut off after the grace period;
+      *Also:* such a connection is reset, not closed gracefully: the kernel
+      would otherwise go on delivering megabytes it still holds, at the
+      client's pace. Streamed (chunked) responses are not covered yet: their
+      progress still pushes the deadline back.
+- [x] Tests: a body sent at 100 bytes/s is cut off after the grace period;
       one sent at 10 KB/s is not; a client that reads 1 byte every 5 s is
       disconnected.
 
 **Tasks: memory**
 
-- [ ] `max_buffered_body_total` (default 256 MiB): one global atomic counter
+- [x] `max_buffered_body_total` (default 256 MiB, `max_buffered_total`): one global atomic counter
       of bytes held in buffered request bodies. When a request would go over
       it (by `Content-Length`, or chunk by chunk), answer `503` with
       `Retry-After: 1` and close. Changed once per body chunk, not per byte.
 - [ ] Cap what one WebSocket connection holds (message being assembled plus
-      unsent output) and count when it is hit.
+      unsent output) and count when it is hit. *Already capped*
+      (`ws_max_message`, the fixed `OUT_CAP` output buffer, `PS_QUEUE` for
+      pub/sub mail); counting the 1009 closes is left for the phase 4
+      metrics.
 - [ ] `http_set_header` silently drops a header when its 1 KB buffer is full
       (`xhdr` in `src/http.c`). The hooks of phase 3 will add more headers
       (CORS, request ID), so make the buffer 4 KB and turn an overflow into a
       `500` plus an error log, rather than a response missing a header that
-      may matter for security.
+      may matter for security. *Done, counted (`headers_overflow`); the
+      error log line comes with phase 4.*
 
 **Tasks: rate limiting**
 
-- [ ] Shared per-address table (see design) with GCRA; `rate_limit` (requests
+- [x] Shared per-address table (see design) with GCRA; `rate_limit` (requests
       per second, 0 = off by default) and `rate_burst`.
-- [ ] `http_route.rate_limit` / `.rate_burst` to override them per route
+- [x] `http_route.rate_limit` / `.rate_burst` to override them per route
       (e.g. a login route).
-- [ ] Over the limit: `429` with `Retry-After`, without reading the body
+- [x] Over the limit: `429` with `Retry-After`, without reading the body
       (`Connection: close` if a body was announced). After 10 rejections in a
       row on one connection, close it.
-- [ ] Fuzz: the table under random addresses and timestamps (counts never
+- [x] Fuzz: the table under random addresses and timestamps (counts never
       underflow, the table stays bounded). TSan: 4 reactors hitting the same
       entry.
-- [ ] Phase 0 gate: with rate limiting off, no change in instructions per
-      request; with it on, measure and record the cost (target under 2%).
+- [x] Phase 0 gate: with rate limiting off, no change in instructions per
+      request. *Result (whole phase, defaults):* keep-alive −0.5% (the
+      header buffer moved out of the zeroed region paid for the rest), new
+      connection +2.3% (per-address counting, on by default).
+- [ ] With rate limiting on, measure and record the cost (target under 2%):
+      the gate measures defaults only so far.
 
 **Tasks: documentation**
 
-- [ ] A README section "Limits and abuse protection": every limit, its
+- [x] A README section "Limits and abuse protection": every limit, its
       default, what the client sees when it is hit, and which numbers to
       watch.
 

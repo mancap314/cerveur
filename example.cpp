@@ -1,6 +1,12 @@
 // example.cpp - using the server from C++.
 // Copyright (c) 2026 Manuel Capel. SPDX-License-Identifier: MIT
 //
+// The server is written in C; this is the only C++ file in the project. It is
+// here only to show, and check, that server.h can be used from a C++
+// program: CI compiles it with g++ and clang++ on every push, so a change
+// that breaks C++ compatibility (e.g. in the coroutine macros, see the
+// __cplusplus part of server.h) fails the build. It is not part of the server.
+//
 // Build (Linux; on Windows add -lws2_32, e.g. from Git Bash with MinGW-w64):
 //   gcc -c -O2 -pthread -Illhttp/include -DSERVER_NO_MAIN server.c llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c
 //   g++ -std=c++17 -O2 -pthread -Illhttp/include example.cpp server.o api.o http.o llhttp.o -o example

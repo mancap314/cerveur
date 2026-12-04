@@ -1,13 +1,13 @@
 # Linux results
 
 Results of running every step of [LINUX.md](LINUX.md) on a Linux machine.
-Steps 1 to 8 ran on 2026-12-04 and step 9 (the benchmark) right after them.
-The benchmark ran on a laptop, not a dedicated machine, so its numbers are
-indicative only (see [step 9](#9-the-linux-benchmark)).
+Steps 1 to 8 ran on 2026-12-04. Step 9 (the benchmark) ran on 2026-12-05
+with the `performance` CPU governor. It ran on a laptop, not a dedicated
+machine (see [step 9](#9-the-linux-benchmark)).
 
 | | |
 |---|---|
-| Date | 2026-12-04 |
+| Date | 2026-12-04 (steps 1 to 8), 2026-12-05 (step 9) |
 | Commit | `19bf55c` (branch `production-readiness`) |
 | OS | Debian 12 (bookworm), kernel 6.1.0-40-amd64, x86_64, bare metal |
 | CPU | Intel Core i5-10300H (4 cores / 8 threads, max 2.5 GHz), 15 GiB RAM |
@@ -25,7 +25,7 @@ indicative only (see [step 9](#9-the-linux-benchmark)).
 | 6. TSan | ✅ 174 passed, 0 failed, no sanitizer reports (1 check skipped on purpose) |
 | 7. Behind nginx, Caddy, HAProxy | ✅ 45 passed, 0 failed |
 | 8. Performance gate | ✅ instructions 1 to 4% below the reference, syscalls equal |
-| 9. Linux benchmark | ✅ `errors=0` everywhere. Against 0.1.0: same throughput within noise, except echo at −2.5% |
+| 9. Linux benchmark | ✅ `errors=0` everywhere. Against 0.1.0: same throughput and CPU per request, within 1.5% |
 
 ## Deviations from LINUX.md
 
@@ -49,9 +49,9 @@ indicative only (see [step 9](#9-the-linux-benchmark)).
   three paths as one file name (`fatal error: llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c: No such file or directory`).
   The commands were run under `bash`. LINUX.md could say to use bash, or use
   `$=LLHTTP` in zsh.
-- **Step 9 kept the `powersave` CPU governor**, because changing it needs
-  `sudo`. oha came from the step 9 URL and was run from a temporary folder,
-  not from `./oha`. The 0.1.0 worktree also went to a temporary folder
+- **Step 9's governor was set to `performance` by the user**, with `sudo`,
+  before the second run. oha came from the step 9 URL and was run from a
+  temporary folder, not from `./oha`. The 0.1.0 worktree also went to a temporary folder
   instead of `/tmp/cerveur-0.1`.
 - **Debian 12 instead of Ubuntu 24.04**, so gcc 12 instead of 13. This
   matters only for the gate (step 8).
@@ -154,26 +154,30 @@ server was built with `gcc -O2` as in LINUX.md and pinned to CPUs 0 and 1,
 with oha on CPUs 2 and 3. Those are separate physical cores (their SMT
 siblings are CPUs 4 to 7). Each line is the median of 3 runs of 5 s.
 
-**Read these numbers with care.** The machine is a laptop with the
-`powersave` governor (no `sudo` to change it), and an editor and a browser
-were open. Comparing builds within one session is fair. Absolute numbers
-from this machine are not representative of a dedicated server.
+The results below come from the second run, on 2026-12-05, with the
+`performance` governor on all 8 CPUs (driver `intel_pstate`). The first run,
+on 2026-12-04, used `powersave`; it is summarized
+[at the end](#first-run-with-the-powersave-governor).
+
+The machine is a laptop, with an editor and a browser open, so take
+absolute numbers as indicative of this machine only. Comparisons between
+builds within one session are fair. The load average went up to about 4
+during the runs: that is the benchmark itself (2 server threads and 2 oha
+threads), not other programs.
 
 ### Baseline (`bench/baseline-linux.json`)
 
 ```
 server: ./server on CPUs [0, 1] (2 reactors), client on CPUs [2, 3], 3 x 5s runs, median shown
-  hello    rps=194,928  p50_ms=0.17  p99_ms=4.17  mbps=5.26  errors=0  cpu_user_us=1.78  cpu_kern_us=5.69  cpu_util=0.68
-  newconn  rps=31,476  p50_ms=0.49  p99_ms=17.66  mbps=0.85  errors=0  cpu_user_us=5.46  cpu_kern_us=24.52  cpu_util=0.47
-  stream   rps=14,943  p50_ms=1.18  p99_ms=2.79  mbps=282.26  errors=0  cpu_user_us=126.16  cpu_kern_us=8.29  cpu_util=0.98
-  echo     rps=40,920  p50_ms=0.23  p99_ms=3.39  mbps=2681.55  errors=0  cpu_user_us=8.55  cpu_kern_us=37.05  cpu_util=0.90
-  sse-gap  gap_p50_ms=10.25  gap_p99_ms=11.06  gap_max_ms=11.39  cpu_user_us=1000.00  cpu_kern_us=2500.00  cpu_util=0.03
+  hello    rps=202,755  p50_ms=0.17  p99_ms=0.31  mbps=5.47  errors=0  cpu_user_us=1.72  cpu_kern_us=5.55  cpu_util=0.68
+  newconn  rps=32,561  p50_ms=0.48  p99_ms=20.51  mbps=0.88  errors=0  cpu_user_us=5.46  cpu_kern_us=23.15  cpu_util=0.46
+  stream   rps=15,518  p50_ms=1.02  p99_ms=2.06  mbps=293.12  errors=0  cpu_user_us=123.05  cpu_kern_us=5.80  cpu_util=0.99
+  echo     rps=44,328  p50_ms=0.20  p99_ms=2.09  mbps=2904.84  errors=0  cpu_user_us=7.85  cpu_kern_us=34.70  cpu_util=0.93
+  sse-gap  gap_p50_ms=10.24  gap_p99_ms=10.63  gap_max_ms=10.94  cpu_user_us=500.00  cpu_kern_us=1000.00  cpu_util=0.01
 ```
 
-The load average went from 0.2 to 3.9 during this run. Its numbers are 3 to
-6% below the same build in the alternating run below, and hello's p99 of
-4.17 ms is noise: it measured 0.33 to 0.36 ms in the alternating run. The
-alternating run is the better measure of this build.
+These numbers agree with the same build in the alternating run below, within
+1%.
 
 ### Against 0.1.0 (alternating, 3 rounds)
 
@@ -182,36 +186,49 @@ Each cell is the median of the three rounds. The full output is in
 
 | Scenario | rps, this branch | rps, 0.1.0 (`ed69156`) | Change | CPU µs/req, this branch | CPU µs/req, 0.1.0 | Change |
 |---|---|---|---|---|---|---|
-| hello | 202,040 | 202,672 | −0.3% | 7.29 | 7.56 | −3.6% |
-| newconn | 32,686 | 32,547 | +0.4% | 28.82 | 28.31 | +1.8% |
-| stream | 15,482 | 15,493 | −0.1% | 129.22 | 128.79 | +0.3% |
-| echo | 43,498 | 44,608 | −2.5% | 42.54 | 42.72 | −0.4% |
+| hello | 203,051 | 201,611 | +0.7% | 7.29 | 7.34 | −0.7% |
+| newconn | 32,611 | 32,580 | +0.1% | 28.79 | 28.38 | +1.4% |
+| stream | 15,495 | 15,542 | −0.3% | 129.06 | 129.09 | 0.0% |
+| echo | 44,459 | 44,662 | −0.5% | 42.60 | 42.49 | +0.3% |
 
 (CPU µs/req = median `cpu_user_us` + median `cpu_kern_us`. All runs had
 `errors=0`.)
 
-Per round, in rps (this branch / 0.1.0):
+Throughput change per round (this branch against 0.1.0):
 
 | Scenario | Round 1 | Round 2 | Round 3 |
 |---|---|---|---|
-| hello | 202,040 / 203,091 | 200,076 / 199,986 | 202,988 / 202,672 |
-| newconn | 32,686 / 32,547 | 32,508 / 32,437 | 32,704 / 32,582 |
-| stream | 15,473 / 15,493 | 15,482 / 15,489 | 15,503 / 15,574 |
-| echo | 43,421 / 44,810 | 43,818 / 44,608 | 43,498 / 44,451 |
+| hello | +0.1% | +1.1% | +0.7% |
+| newconn | −0.1% | +0.5% | −0.3% |
+| stream | −0.2% | −0.5% | −0.5% |
+| echo | +0.4% | −1.0% | −0.4% |
 
 What this shows:
 
-- **hello, newconn, stream:** no measurable throughput change. The round-to-round
-  spread (about 1.5%) is larger than the gaps. hello uses 3.6% less CPU per
-  request, almost all of it user time (1.78 against 2.13 µs). This matches
-  the lower instruction count in the gate (step 8).
-- **echo is the one consistent gap.** This branch was slower in all three
-  rounds, by 1.8% to 3.1%, with the same CPU per request (42.5 against
-  42.7 µs). Its server CPU use was also a little lower (`cpu_util` 0.90 to
-  0.92 against 0.93 to 0.95). So the server isn't working harder per request;
-  it is a little less busy, and the cause is waiting rather than computing.
-  The gap is small, and the machine is noisy, so it should be checked on a
-  dedicated machine before anyone acts on it.
-- **Tail latency** (p99) is the same for both builds within noise. newconn's
-  p99 of 17 to 20 ms comes from connection setup on this machine, and both
-  builds show it.
+- **Throughput is the same as 0.1.0** in all four scenarios. Every
+  difference is within 1%, and for newconn and echo the rounds don't even
+  agree on the sign.
+- **CPU per request is also the same**, within 1.5%. hello's user time is
+  still lower on this branch (1.82 against 1.97 µs), in line with the lower
+  instruction count from the gate (step 8). Here, though, a little more
+  kernel time offsets it.
+- **Tail latency** (p99) shows no difference between the builds beyond
+  run-to-run noise. newconn's p99 of 17 to 20 ms comes from connection setup
+  on this machine, and both builds show it.
+
+### First run, with the powersave governor
+
+Same machine and builds, but with the `powersave` governor. Outputs:
+`bench-linux-powersave.txt` and `bench-alternating-powersave.txt`.
+
+| Scenario | rps, this branch | rps, 0.1.0 | Change | CPU µs/req change |
+|---|---|---|---|---|
+| hello | 202,040 | 202,672 | −0.3% | −3.6% |
+| newconn | 32,686 | 32,547 | +0.4% | +1.8% |
+| stream | 15,482 | 15,493 | −0.1% | +0.3% |
+| echo | 43,498 | 44,608 | −2.5% | −0.4% |
+
+In that run echo was 1.8% to 3.1% slower in every round, with the same CPU
+per request. With the `performance` governor this gap is gone (−0.5%, mixed
+signs between rounds). The likely cause is frequency scaling, not the code.
+The first baseline (`powersave`) was also 3 to 8% below this one.

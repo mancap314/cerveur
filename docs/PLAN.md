@@ -426,60 +426,81 @@ can collect.
 
 **Tasks: access log**
 
-- [ ] Per-reactor buffers and the log thread, with handoff and drop counting;
+- [x] Per-reactor buffers and the log thread, with handoff and drop counting;
       flushed at shutdown, after the reactors stop.
-- [ ] Access log written by an `after` hook (phase 3), using
-      `http_request_info`. Fields: `ts`, `reactor`, `conn`, `req_id`,
+- [x] Access log written by an `after` hook (phase 3), using
+      `http_request_info`. *As built:* written from `request_done()`, the
+      one place every request ends (metrics, access log, then the `after`
+      hooks), with the same information. Fields: `ts`, `reactor`, `conn`, `req_id`,
       `client`, `method`, `path` (no query string by default, since it often
       holds tokens; `--log-query` to include it), `status`, `bytes_in`,
       `bytes_out`, `dur_us`, `outcome`, `ua`, and `migrated` (whether the
       connection changed reactor during the request).
-- [ ] Options: `--access-log=PATH|stderr|off`, `--log-format=json|text`,
+- [x] Options: `--access-log=PATH|stderr|off`, `--log-format=json|text`,
       sampling of successful requests (`--access-log-sample=N`; errors are
       always logged).
-- [ ] Fuzz target `fuzz/fuzz_log.c`: escaping and truncation of arbitrary
+- [x] Fuzz target `fuzz/fuzz_log.c`: escaping and truncation of arbitrary
       bytes always give one valid JSON line.
 
 **Tasks: error log**
 
-- [ ] `http_log(x, level, fmt, ...)` for handlers, and internal logging that
+- [x] `http_log(x, level, fmt, ...)` for handlers, and internal logging that
       replaces the `fprintf(stderr)` calls (`src/main.c`, `src/platform.c`).
-- [ ] Log, with rate limiting: accept pauses, connections refused by limits,
-      memory allocation failures, timeouts by type (at `debug`), protocol
-      errors (at `debug`), worker pool queue growth.
-- [ ] `--log-level=LEVEL`.
+      *Runtime events go to the error log; messages at startup (bad
+      settings, a port in use) stay on stderr: the log isn't up yet.*
+- [x] Log, with rate limiting: accept pauses, connections refused by limits
+      (every limit event, at a level of its own).
+- [ ] Also log memory allocation failures, timeouts by type (at `debug`;
+      they are counted as outcomes already), protocol errors (at `debug`),
+      worker pool queue growth.
+- [x] `--log-level=LEVEL`.
 
 **Tasks: metrics**
 
-- [ ] Counters: requests by route and status class, bytes in and out,
+- [x] Counters: requests by route and status class, bytes in and out,
       connections accepted, closed and refused by reason, timeouts by type,
       rate-limit rejections, WebSocket sessions and messages, pub/sub
       published, delivered and dropped (`ps_lagged`), migrations, jobs
       queued, running and finished, outbound TCP connections and failures,
-      log lines dropped.
-- [ ] Gauges: open connections per reactor, requests in progress, buffered
-      body bytes, reactor load (already measured for rebalancing),
-      subscribers per topic count.
-- [ ] Histograms: request duration per route, time to first byte of the
-      request head, job queue wait.
-- [ ] Prometheus text output on the admin listener; `http_metrics_write(buf,
-      cap)` for applications that want to expose it themselves; keep the demo
-      `/stats` route on top of the same data.
-- [ ] `/healthz` and `/readyz`; `readyz` returns 503 from the moment shutdown
+      log lines dropped. *Not yet:* connections closed, jobs queued and
+      finished (submitted and running are there); outbound TCP was dropped
+      (ROADMAP §F2). Also counted: WebSocket messages over the size limit
+      (the 1009 closes left open in phase 2).
+- [x] Gauges: open connections per reactor, requests in progress, buffered
+      body bytes, reactor load (already measured for rebalancing).
+- [ ] Gauge: subscribers per topic count.
+- [x] Histograms: request duration per route.
+- [ ] Histograms: time to first byte of the request head, job queue wait.
+- [x] Prometheus text output on the admin listener; `http_metrics_write(buf,
+      cap)` for applications that want to expose it themselves. *The admin
+      listener is a small blocking thread of its own, not a reactor: scrapes
+      never touch the request path. The demo's `/stats` keeps its own
+      format (with the limit counters).*
+- [x] `/healthz` and `/readyz`; `readyz` returns 503 from the moment shutdown
       starts, and shutdown waits `--drain-ms` (default 0) before closing
       connections, so a load balancer has time to notice.
-- [ ] Tests (`test_observability.py`): one access-log line per request with
+- [x] Tests (`test_observability.py`): one access-log line per request with
       the right fields; escaping (request a path with quotes, newlines and
-      invalid UTF-8); metric values after a known sequence of requests;
+      invalid UTF-8; *llhttp refuses those in a path, so the test sends them
+      in the User-Agent, and fuzz_log covers every byte sequence*); metric values after a known sequence of requests;
       `readyz` during shutdown; log lines dropped (not blocking) when the log
       output is a pipe nobody reads.
-- [ ] Phase 0 gate: logging off = no change in instructions per request;
+- [x] Phase 0 gate: logging off = no change in instructions per request;
       measure and record the cost with the access log on (target: under 5%)
-      and with metrics only (target: under 2%).
+      and with metrics only (target: under 2%). *Measured (CI step "Cost of
+      optional features"):* metrics, always on: +3.9% per keep-alive request
+      (~145 instructions, mostly a clock read), accepted into the reference;
+      access log on: +33% (text) and +42% (JSON), ~1,300 to 1,600
+      instructions per line after a first optimization (cached timestamps,
+      no per-request address formatting, bulk escaping). Both miss their
+      targets.
+- [ ] Bring the access log closer to its 5% target (fewer small appends,
+      two digits at a time for numbers) and metrics under 2% (a cheaper clock
+      for durations).
 
 **Tasks: documentation**
 
-- [ ] README sections "Logging", "Metrics and health checks", with a sample
+- [x] README sections "Logging", "Metrics and health checks", with a sample
       Prometheus configuration and the alerts worth setting (refused
       connections, 5xx rate, dropped log lines, reactor load).
 

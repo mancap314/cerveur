@@ -45,6 +45,12 @@ your own C or C++ program.
   client address, slow uploads and slow readers, memory for buffered bodies,
   requests per connection, and an optional rate limit per address and per
   route. See [Limits and abuse protection](#limits-and-abuse-protection).
+- **Hooks (middleware) and route groups**: code before and after handlers,
+  per server, group or route; request IDs, CORS and security headers
+  built in; custom error pages; application state.
+- **Logs and metrics**: access and error logs that never block a request,
+  Prometheus metrics with per-route latency histograms, `/healthz` and
+  `/readyz` on a separate admin listener.
 - **Graceful shutdown** on SIGINT/SIGTERM (Ctrl+C / Ctrl+Break on Windows).
 
 ## How it works
@@ -141,6 +147,10 @@ Useful compile-time options:
 | `--ws-stall=MS` | How long a WebSocket peer may take none of our data (default 60000). |
 | `--sse-keepalive=MS` | Comment line on a quiet server-sent-event stream (default 20000). |
 | `--linger=MS` | Lingering close: how long to discard unread input before closing (default 2000). |
+| `--access-log=WHERE`, `--error-log=WHERE` | Logs: `stderr`, `stdout`, a file, or `off` (see [Logging](#logging)). |
+| `--log-format=json\|text`, `--log-level=LEVEL`, `--log-query`, `--access-log-sample=N` | Log format, error-log level, query strings, sampling. |
+| `--admin=ADDR:PORT`, `--drain-ms=MS` | Admin listener for `/metrics`, `/healthz`, `/readyz`; drain time on shutdown (see [Metrics](#metrics-and-health-checks)). |
+| `--max-connections`, `--rate-limit`, ... | Limits: see [Limits and abuse protection](#limits-and-abuse-protection). |
 | `--print-config` | Print the settings that would be used, and exit. |
 
 Every value is checked at startup: a bad one stops the server with a message
@@ -335,7 +345,87 @@ when it is full, a new address is let through and counted as
 
 The numbers worth an alert: `accept_paused_*` (at capacity, or out of
 descriptors), and a sudden rise of `refused_per_ip`, `slow_*` or
-`rate_limited` (someone is trying).
+`rate_limited` (someone is trying). They are also exported as
+`cerveur_limit_events_total{event="..."}` (see below), and each event is
+written to the error log, rate-limited.
+
+## Logging
+
+    ./server --access-log=/var/log/cerveur/access.log --error-log=stderr --log-format=json
+
+- **Access log** (`--access-log`, off by default): one line per request,
+  whatever happened to it: `ts`, `reactor`, `conn`, `req_id` (with
+  `HTTP_REQUEST_ID_HOOKS`), `client` (the real client behind a trusted
+  proxy), `method`, `path`, `status`, `bytes_in`, `bytes_out`, `dur_us`,
+  `outcome` (`ok`, `rejected`, `timeout`, `client_gone`, `too_slow`,
+  `limit`, `shutdown`), `ua`, `migrated`. Query strings are left out unless
+  `--log-query` (they often hold tokens). `--access-log-sample=N` keeps one
+  successful request in N; errors are always logged.
+- **Error log** (`--error-log`, stderr by default; `--log-level=error|warn|
+  info|debug`, default `info`): limit events, failures, and what handlers
+  write with `http_log(x, level, fmt, ...)`. The same message is written at
+  most 10 times a second per reactor; the next line after a burst says how
+  many were suppressed.
+- **Formats**: `--log-format=json` (default, one object per line) or `text`
+  (close to the common log format).
+- **Never blocking**: each reactor writes lines into its own buffer and
+  hands full buffers to one writer thread (at the latest after 100 ms). If
+  the output can't keep up, lines are dropped and counted
+  (`cerveur_log_dropped_total`) rather than slowing requests down.
+- **Safe with hostile input**: everything taken from a request is escaped
+  (quotes, backslashes, control characters, invalid UTF-8) and cut (path
+  1 KB, user agent 256 bytes), so a request can't forge log lines.
+- **Rotation**: on `SIGHUP` (Linux) the files are reopened, as logrotate
+  expects; `http_log_reopen()` does the same from code. A program can also
+  take the lines itself with `http_server_config.log_sink`.
+
+Cost, measured by the performance gate: the access log adds about 1,300
+(text) to 1,600 (JSON) instructions per request, a third of a minimal
+request's cost; it is off by default.
+
+## Metrics and health checks
+
+    ./server --admin=127.0.0.1:9090 --drain-ms=5000
+
+`--admin` starts a separate listener (keep it on a private address) with:
+
+- `/metrics`, in Prometheus text format: requests by route and status class
+  (`cerveur_requests_total`), per-route latency histograms
+  (`cerveur_request_duration_seconds`, 50 µs to 13 s), outcomes, limit
+  events, bytes, open connections per reactor, reactor load, requests in
+  progress, memory held by buffered bodies, WebSocket sessions and messages,
+  pub/sub messages published, delivered and dropped, blocking jobs, dropped
+  log lines;
+- `/healthz` (the process answers) and `/readyz` (it accepts traffic).
+
+On shutdown, `/readyz` answers 503 at once, and with `--drain-ms` the server
+keeps serving that long before closing connections, so a load balancer has
+time to take it out. `http_metrics_write(buf, cap)` gives the same text for
+exposing it some other way.
+
+A Prometheus scrape and some alerts worth having:
+
+```yaml
+scrape_configs:
+  - job_name: cerveur
+    static_configs: [{targets: ["10.0.0.5:9090"]}]
+
+groups:
+  - name: cerveur
+    rules:
+      - alert: ServerErrors          # more than 1% of requests answered 5xx
+        expr: sum(rate(cerveur_requests_total{code="5xx"}[5m])) / sum(rate(cerveur_requests_total[5m])) > 0.01
+      - alert: AtCapacity            # max_connections reached, or out of descriptors
+        expr: increase(cerveur_limit_events_total{event=~"accept_paused_.*"}[5m]) > 0
+      - alert: ReactorSaturated
+        expr: max(cerveur_reactor_load_ratio) > 0.9
+      - alert: LogLinesDropped       # the log output can't keep up
+        expr: increase(cerveur_log_dropped_total[10m]) > 0
+```
+
+Metrics are always counted (about 145 instructions per request, mostly a
+clock read): one writer per counter, no locks, added up when `/metrics` is
+read.
 
 ## Benchmarks
 
@@ -415,13 +505,16 @@ a `-DIO_STATS` build it also shows system calls per request.
 The test suites run against a running server (they need Python 3 and
 `pip install websockets`, and exit with status 1 if a check fails):
 
-    deploy/run_tests.sh ./server       # starts it, runs the four suites, stops it
+    deploy/run_tests.sh ./server       # starts it, runs all seven suites, stops it
 
     ./server 8080 &                    # or by hand:
     python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (29 checks)
     python3 test_ws.py 8080        # WebSocket protocol, timers, idle timeouts (35 checks)
     python3 test_ps.py 8080        # pub/sub: rooms, fan-out, ordering, slow subscribers (14 checks)
     python3 test_config.py ./server    # settings and run-time timeouts (starts its own servers)
+    python3 test_limits.py ./server    # limits against abuse (starts its own servers)
+    python3 test_hooks.py ./server     # hooks, route groups, built-in hooks (starts its own servers)
+    python3 test_observability.py ./server   # logs, metrics, health checks (starts its own servers)
 
 `deploy/run_tests.sh` also fails if the server dies, if a sanitizer reports
 anything, or (on Linux) if it doesn't shut down cleanly. On Windows, run it

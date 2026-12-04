@@ -35,6 +35,18 @@ change the API).
   built-in hooks for request IDs, CORS and security headers. See "Hooks,
   route groups and application state" in the README.
 - Route tables are checked at startup; mistakes stop the server (exit 2).
+- Logging: an access log (`--access-log`) and an error log (`--error-log`),
+  JSON or text, written through per-reactor buffers by a writer thread so
+  that they never block a request (lines are dropped and counted instead);
+  escaping of request data, sampling, rate-limited error messages,
+  `http_log()`, reopening on `SIGHUP`, `log_sink`.
+- Metrics in Prometheus format (requests by route and status, per-route
+  latency histograms, outcomes, limits, connections, WebSockets, pub/sub,
+  jobs, ...), on a separate admin listener (`--admin`) with `/healthz` and
+  `/readyz`; `--drain-ms`; `http_metrics_write()`.
+- `test_observability.py`, `fuzz/fuzz_log.c`; the performance gate prints
+  where instructions go when it fails, and reports the cost of optional
+  features.
 - `test_hooks.py`; the HTTP fuzz target routes through nested groups.
 
 ### Fixed
@@ -51,6 +63,11 @@ change the API).
   rates now cut them off.
 
 ### Changed
+- Response heads are written without the printf-like formatter, and request
+  contexts no longer zero arrays they only use up to a count: with every
+  feature above at its default, a keep-alive request costs 31% fewer
+  instructions than in 0.1.0 (3,836 against 5,547) and a new connection 18%
+  fewer (7,619 against 9,283).
 - The header timeout and the idle timeout are separate settings (both still
   default to 10 s).
 - Every setting is checked at startup and a bad value stops the server with

@@ -17,8 +17,9 @@ Debian 12: [LINUX_RESULTS.md](LINUX_RESULTS.md).
 | 6 | Tests under sanitizers | ~10 min |
 | 7 | Tests behind nginx, Caddy and HAProxy | ~5 min |
 | 8 | The performance gate (instruction counts) | ~3 min |
-| 9 | The Linux benchmark (the open task) | ~20 min |
+| 9 | The Linux benchmark | ~20 min |
 | 10 | Sending the results back | ~2 min |
+| 11 | The comparison with Axum (after step 9) | ~20 min |
 
 ---
 
@@ -269,3 +270,59 @@ git push origin production-readiness
 and paste the `.txt` files (or their `grep -E "passed|FAIL"` lines and the
 benchmark tables) into the conversation, so the README and `docs/PLAN.md`
 can be updated with the Linux numbers.
+
+## 11. The comparison with Axum
+
+The same benchmark against a minimal [Axum](https://github.com/tokio-rs/axum)
+0.8 server with the same endpoints (`bench/axum/`, Rust), as the README's
+Windows comparison did. Same conditions as step 9 (an idle machine, the
+`performance` governor if you set it, oha in `./oha`).
+
+Install Rust for your user (no `sudo` needed), and build the server:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
+cargo build --release --manifest-path bench/axum/Cargo.toml
+bench/axum/target/release/cerveur-axum-bench --bind=127.0.0.1 18999 2 &
+sleep 1; curl -s 127.0.0.1:18999/; kill %1
+```
+
+Expected: the build ends with `Finished release`, then
+`Hello from STC coroutines!`.
+
+Run the two servers alternately, three rounds:
+
+```sh
+gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
+for round in 1 2 3; do
+  for build in ./server bench/axum/target/release/cerveur-axum-bench; do
+    echo "== round $round: $build"
+    python3 bench.py --oha ./oha --server "$build" --only hello,newconn,stream,echo
+  done
+done 2>&1 | tee bench-axum.txt
+```
+
+About 12 minutes. Then the variant where Axum sends one chunk per line
+(a stream of items, the slow case in the README's Windows table):
+
+```sh
+for build in ./server bench/axum/target/release/cerveur-axum-bench; do
+  echo "== $build"
+  python3 - "$build" <<'EOF'
+import subprocess, sys, time, socket
+srv = subprocess.Popen([sys.argv[1], "--bind=127.0.0.1", "18998", "2"], stdout=subprocess.DEVNULL)
+time.sleep(1)
+path = "/stream?n=2000" if "axum" not in sys.argv[1] else "/stream-items?n=2000"
+out = subprocess.run(["./oha", "-z", "5s", "--no-tui", "-c", "16", f"http://127.0.0.1:18998{path}"],
+                     capture_output=True, text=True).stdout
+print("\n".join(l for l in out.splitlines() if "Requests/sec" in l or "Average" in l))
+srv.kill()
+EOF
+done 2>&1 | tee -a bench-axum.txt
+```
+
+Send `bench-axum.txt` back as in step 10.
+
+The server pinning (`--server-cpus`) applies to both servers the same way;
+Axum's worker threads are set to the same count as cerveur's reactors (2).

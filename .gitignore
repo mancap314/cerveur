@@ -21,6 +21,9 @@ crash-*
 corpus/
 server-test.log
 
+# The Axum comparison server's build (bench/axum)
+/bench/axum/target/
+
 # Python
 __pycache__/
 *.pyc

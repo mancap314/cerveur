@@ -117,6 +117,27 @@ jobs:
           python3 bench/gate.py --server ./server --profile --reference /tmp/no-reference.json --port 18310 || true
           python3 bench/gate.py --server /tmp/ref/server --profile --reference /tmp/no-reference.json --port 18320 || true
 
+  axum:
+    # The server bench.py compares cerveur with (bench/axum): it must build
+    # and answer the endpoints the benchmark measures. Not part of cerveur.
+    name: Axum comparison server
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: cargo build --release --manifest-path bench/axum/Cargo.toml
+      - name: Answers like cerveur's demo
+        run: |
+          bench/axum/target/release/cerveur-axum-bench --bind=127.0.0.1 18900 2 &
+          sleep 1
+          test "$(curl -s 127.0.0.1:18900/)" = "Hello from STC coroutines!"
+          test "$(curl -s '127.0.0.1:18900/stream?n=3')" = "$(printf 'line 1\nline 2\nline 3')"
+          test "$(curl -s '127.0.0.1:18900/stream-items?n=2')" = "$(printf 'line 1\nline 2')"
+          head -c 65536 /dev/urandom > body.bin
+          curl -s --data-binary @body.bin -H 'Content-Type: application/octet-stream' 127.0.0.1:18900/echo | cmp - body.bin
+          test "$(curl -s -N '127.0.0.1:18900/events?n=2&ms=10' | grep -c '^data: tick')" = 2
+          kill %1
+
   fuzz:
     name: Fuzzing (libFuzzer)
     runs-on: ubuntu-24.04

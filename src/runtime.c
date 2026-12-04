@@ -159,7 +159,8 @@ struct reactor {
 
     http_ctx* ctx_cache[CTX_CACHE];
     int nctx_cache;
-    time_t date_sec;
+    int64_t date_until;        /* r->now when the Date below goes stale */
+    int date_len;
     char date[40];             /* cached IMF-fixdate for the Date header */
 
     _Atomic int  load_pm;      /* CPU load over the last window, per mille of one core */

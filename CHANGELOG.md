@@ -28,6 +28,14 @@ change the API).
   `http_route.rate_limit`. Every refusal is counted (`limits` in `/stats`).
   See "Limits and abuse protection" in the README.
 - `test_limits.py` and `fuzz/fuzz_limits.c`.
+- Hooks (middleware): `before`, `on_response_head` and `after` hooks for the
+  server, a route group or a route; route groups (`http_route.group`,
+  nested up to 4 deep); `http_app()`, `http_route_data()`, per-request slots
+  (`http_local_*`); custom error pages (`http_server_config.error_page`);
+  built-in hooks for request IDs, CORS and security headers. See "Hooks,
+  route groups and application state" in the README.
+- Route tables are checked at startup; mistakes stop the server (exit 2).
+- `test_hooks.py`; the HTTP fuzz target routes through nested groups.
 
 ### Fixed
 - Linux: running out of file descriptors made a reactor spin at 100% CPU
@@ -49,6 +57,9 @@ change the API).
   a message (exit status 2). `--keepalive` below the header timeout used to
   be raised silently; it is now an error. Numbers must be whole numbers
   (`--keepalive=abc` used to mean 0).
+- `100 Continue` is sent after the route's checks (rate limits, `before`
+  hooks) rather than as soon as the route is found.
+- 204 and 304 responses no longer carry `Content-Length`.
 - `deploy/fetch_deps.sh` pins STC (by commit and SHA-256) and llhttp (by
   release tag) instead of taking the latest versions.
 

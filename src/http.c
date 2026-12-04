@@ -378,15 +378,37 @@ static const char* reason_phrase(int s) {
     }
 }
 
+/* The Date header's value, rebuilt when the wall-clock second changes. That
+   moment is computed once per second from the reactor's cached monotonic
+   time, so responses don't read the clock. */
 static const char* cached_date(struct reactor* r) {
-    time_t t = time(NULL);
-    if (t != r->date_sec) {
+    if (r->now >= r->date_until) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        time_t t = ts.tv_sec;
         struct tm tm;
         gmtime_r(&t, &tm);
-        strftime(r->date, sizeof r->date, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-        r->date_sec = t;
+        r->date_len = (int)strftime(r->date, sizeof r->date, "%a, %d %b %Y %H:%M:%S GMT", &tm);
+        r->date_until = r->now + 1000 - ts.tv_nsec / 1000000;
     }
     return r->date;
+}
+
+/* Appending to a response head without printf (the general formatter cost
+   ~2000 instructions per response, a third of a small request's). */
+typedef struct { char* p; size_t n, cap; } head_buf;
+static void hb_put(head_buf* b, const char* s, size_t len) {
+    if (len > b->cap - b->n) len = b->cap - b->n;
+    memcpy(b->p + b->n, s, len);
+    b->n += len;
+}
+#define hb_lit(b, lit) hb_put(b, lit, sizeof lit - 1)
+static void hb_str(head_buf* b, const char* s) { hb_put(b, s, strlen(s)); }
+static void hb_uint(head_buf* b, uint64_t v) {
+    char t[24];
+    int i = (int)sizeof t;
+    do t[--i] = (char)('0' + v % 10); while ((v /= 10));
+    hb_put(b, t + i, sizeof t - (size_t)i);
 }
 
 /* ---- Formatting ----
@@ -566,25 +588,36 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     c->rate_acked = c->tx_total;
     c->rate_at = c->r->now;
     out_compact(x);
-    char* p = x->out + x->out_len;
-    size_t cap = OUT_CAP - (size_t)x->out_len;
-    int n = fmt_to(p, cap, "HTTP/1.1 %d %s\r\nDate: %s\r\n", status, reason_phrase(status),
-                   cached_date(x->c->r));
-    if (ctype) n += fmt_to(p + n, cap - (size_t)n, "Content-Type: %s\r\n", ctype);
+    head_buf b = {x->out + x->out_len, 0, OUT_CAP - (size_t)x->out_len};
+    const char* date = cached_date(c->r);
+    hb_lit(&b, "HTTP/1.1 ");
+    hb_uint(&b, (uint64_t)(status < 100 || status > 999 ? 500 : status));
+    hb_lit(&b, " ");
+    hb_str(&b, reason_phrase(status));
+    hb_lit(&b, "\r\nDate: ");
+    hb_put(&b, date, (size_t)c->r->date_len);
+    hb_lit(&b, "\r\n");
+    if (ctype) {
+        hb_lit(&b, "Content-Type: ");
+        hb_str(&b, ctype);
+        hb_lit(&b, "\r\n");
+    }
     if (streamed && ctype && strncmp(ctype, "text/event-stream", 17) == 0) {
         x->sse = true;          /* eligible for keepalive comments */
-        n += fmt_to(p + n, cap - (size_t)n, "X-Accel-Buffering: no\r\n");   /* nginx: don't buffer */
+        hb_lit(&b, "X-Accel-Buffering: no\r\n");   /* nginx: don't buffer */
     }
-    if (!streamed && status != 204 && status != 304)    /* (those never have one) */
-        n += fmt_to(p + n, cap - (size_t)n, "Content-Length: %lld\r\n", (long long)content_length);
-    else if (x->chunked_out)
-        n += fmt_to(p + n, cap - (size_t)n, "Transfer-Encoding: chunked\r\n");
-    if (!keep)
-        n += fmt_to(p + n, cap - (size_t)n, "Connection: close\r\n");
-    else if (x->version_minor == 0)
-        n += fmt_to(p + n, cap - (size_t)n, "Connection: keep-alive\r\n");
-    n += fmt_to(p + n, cap - (size_t)n, "%.*s\r\n", x->xhdr_len, x->xhdr);
-    x->out_len += n;
+    if (!streamed && status != 204 && status != 304) {  /* (those never have one) */
+        hb_lit(&b, "Content-Length: ");
+        hb_uint(&b, (uint64_t)content_length);
+        hb_lit(&b, "\r\n");
+    } else if (x->chunked_out) {
+        hb_lit(&b, "Transfer-Encoding: chunked\r\n");
+    }
+    if (!keep) hb_lit(&b, "Connection: close\r\n");
+    else if (x->version_minor == 0) hb_lit(&b, "Connection: keep-alive\r\n");
+    hb_put(&b, x->xhdr, (size_t)x->xhdr_len);
+    hb_lit(&b, "\r\n");
+    x->out_len += (int)b.n;
     x->head_sent = true;
 }
 

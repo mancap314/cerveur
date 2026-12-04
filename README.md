@@ -210,6 +210,70 @@ and the awaits, since the coroutine macros jump over them. `server.h` supplies
 a C++-compatible `cco_async`; on Windows, include `<windows.h>` (if you need
 it) before `server.h`.
 
+### Hooks, route groups and application state
+
+Hooks run code around handlers, for the whole server
+(`http_server_config.hooks`), a group of routes, or one route:
+
+```c
+static http_hook_result require_token(http_ctx* x) {
+    if (!http_str_eq(http_header_get(x, "authorization"), "Bearer s3cret")) {
+        http_respond(x, 401, "text/plain", "unauthorized\n", 13);
+        return HTTP_DONE;                   /* the handler never runs */
+    }
+    http_local_set(x, user_key, "alice");   /* for the handler: http_local_get() */
+    return HTTP_NEXT;
+}
+static const http_hooks auth = {.before = require_token};
+static const http_hooks request_id = HTTP_REQUEST_ID_HOOKS;
+static const http_hooks* const api_hooks[] = {&request_id, &auth, NULL};
+
+static const http_route api[] = {
+    {"GET",  "/me",     .handle = me},          /* GET /api/me */
+    {"POST", "/upload", .handle = upload},
+    {0},
+};
+static const http_route routes[] = {
+    {"GET", "/", .handle = home},
+    {.pattern = "/api/", .group = api, .hooks = api_hooks},
+    {0},
+};
+```
+
+- **`before`** runs once the route is known and before the request body is
+  read; it can answer instead of the handler (`HTTP_DONE`). `Expect:
+  100-continue` is answered only after every `before` hook agreed, so a
+  refused upload is never sent.
+- **`on_response_head`** runs just before the response head is written, to
+  add headers.
+- **`after`** runs exactly once per request, after the response is sent or
+  when the request ended early, with its status, bytes in and out,
+  duration, and outcome (`ok`, `rejected`, `timeout`, `client_gone`,
+  `too_slow`, `limit`, `shutdown`): the place for access logs and metrics.
+- Order: server, outer groups, inner groups, route (`after` in reverse).
+  Hooks run on the reactor and must not block.
+- **Groups** match a prefix (ending in `/`, parameters allowed) and look the
+  rest of the path up in their own table, up to 4 levels deep.
+- **State**: `http_server_config.app` (`http_app(x)`), `http_route.data`
+  (`http_route_data(x)`, falling back to the enclosing groups'), per-request
+  slots (`http_local_key()` at startup, `http_local_set/get`), and
+  `http_hook_arg(x)` for a hook's own configuration.
+- **Error pages**: `http_server_config.error_page` replaces the built-in
+  text of 400, 404, 405, 408, 413, 429, 431, 500 and 503 responses (e.g. with
+  JSON); the status can't be changed.
+- **Built-in hooks**: `HTTP_REQUEST_ID_HOOKS` (`X-Request-Id`, kept only
+  from `--trust-proxy` peers, else generated; `http_request_id(x)`),
+  `HTTP_CORS_HOOKS(&options)` (exact origins, preflights answered, never
+  reflecting an arbitrary origin), `HTTP_SECURITY_HEADERS_HOOKS(&options)`
+  (`nosniff`, `Referrer-Policy`, `X-Frame-Options`, optional CSP, HSTS only
+  over https).
+- **Route tables are checked at startup**: a pattern without a leading `/`,
+  a route with no or several handlers, a duplicate, a misplaced `*`, a group
+  without a trailing `/`: every mistake is listed and the server doesn't
+  start (exit status 2).
+
+The demo's `/api/` routes use all of this (`src/demo.c`).
+
 ## Running behind a reverse proxy
 
 The proxy handles TLS, HTTP/2 (and HTTP/3 with Caddy) and compression; the

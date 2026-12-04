@@ -202,7 +202,10 @@ if not WIN:
         os.rename(srv.access, srv.access + ".1")
         srv.p.send_signal(signal.SIGHUP); time.sleep(0.3)
         srv.get("/users/2")
-        check("SIGHUP reopens the log files", any("/users/2" in l for l in lines(srv.access)))
+        found = False
+        for _ in range(25):                  # (slow under sanitizers: poll)
+            if any("/users/2" in l for l in lines(srv.access, wait=0.2)): found = True; break
+        check("SIGHUP reopens the log files", found)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

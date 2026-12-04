@@ -140,7 +140,8 @@ struct log_rl { const void* key; int64_t sec; int count, suppressed; };
 
 /* Per-route request stats (src/metrics.c). */
 #define HIST_N 20              /* duration buckets: 50 us x 2^k, k = 0..18, then +Inf */
-#define NOUTCOMES 7
+enum { OUT_OK, OUT_REJECTED, OUT_TIMEOUT, OUT_CLIENT_GONE, OUT_TOO_SLOW, OUT_LIMIT, OUT_SHUTDOWN,
+       NOUTCOMES, OUT_NORMAL = -1 };
 struct route_stats {
     _Atomic uint64_t code[6];  /* by status class: other, 1xx .. 5xx */
     _Atomic uint64_t hist[HIST_N];
@@ -200,7 +201,7 @@ struct reactor {
     _Atomic long lim[LIM_N];   /* limits counters; only this reactor writes them */
     /* metrics (src/metrics.c), written only by this reactor */
     struct route_stats* rstats;            /* [0 .. number of routes] */
-    _Atomic uint64_t finished, bytes_in, bytes_out, accepted, outcomes[NOUTCOMES];
+    _Atomic uint64_t bytes_in, bytes_out, accepted, outcomes[NOUTCOMES];
     _Atomic uint64_t ws_sessions, ws_in, ws_out, ws_too_big;
     /* logs (src/log.c) */
     struct logbuf log[2];

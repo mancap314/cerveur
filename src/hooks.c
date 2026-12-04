@@ -82,12 +82,12 @@ static void hooks_after(struct conn* c, http_ctx* x, const char* outcome, int64_
 }
 
 /* How a request that didn't finish normally ended (cco_finalize). */
-static const char* early_outcome(const struct conn* c) {
-    if (c->r->stopping) return "shutdown";
-    if (c->too_slow) return "too_slow";
-    if (c->timed_out) return "timeout";
-    if (c->reset) return "limit";
-    return "client_gone";
+static int early_outcome(const struct conn* c) {
+    if (c->r->stopping) return OUT_SHUTDOWN;
+    if (c->too_slow) return OUT_TOO_SLOW;
+    if (c->timed_out) return OUT_TIMEOUT;
+    if (c->reset) return OUT_LIMIT;
+    return OUT_CLIENT_GONE;
 }
 
 /* ---- Application state, route data, per-request slots ---- */

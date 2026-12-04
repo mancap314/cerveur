@@ -98,33 +98,29 @@ static int hist_bucket(int64_t us) {
     return b < HIST_N - 1 ? b : HIST_N - 1;
 }
 
-static const char* const outcome_names[] = {"ok", "rejected", "timeout", "client_gone", "too_slow", "limit", "shutdown"};
-
-static void metrics_request(struct conn* c, http_ctx* x, const char* outcome, int64_t dur_us) {
-    struct reactor* r = c->r;
-    MADD(r->finished, 1);
-    MADD(r->bytes_in, c->rx_total - x->rx_start);
-    MADD(r->bytes_out, c->tx_total - x->tx_start);
-    for (int i = 0; i < NOUTCOMES; ++i)
-        if (outcome == outcome_names[i] || strcmp(outcome, outcome_names[i]) == 0) { MADD(r->outcomes[i], 1); break; }
-    if (!r->rstats) return;
-    struct route_stats* s = &r->rstats[route_index(x->route)];
-    int cls = x->status / 100;
-    MADD(s->code[cls >= 1 && cls <= 5 ? cls : 0], 1);
-    MADD(s->hist[hist_bucket(dur_us)], 1);
-    MADD(s->sum_us, (uint64_t)(dur_us > 0 ? dur_us : 0));
-}
+static const char* const outcome_names[NOUTCOMES] = {"ok", "rejected", "timeout", "client_gone",
+                                                     "too_slow", "limit", "shutdown"};
 
 /* The request is over (it had a head): metrics, access log, `after` hooks.
-   Exactly once; outcome NULL means it completed normally. */
-static void request_done(struct conn* c, http_ctx* x, const char* outcome) {
+   Exactly once; outcome OUT_NORMAL means it completed normally. */
+static void request_done(struct conn* c, http_ctx* x, int outcome) {
     if (!x || !x->hooks_begun || x->after_done) return;
     x->after_done = true;
-    if (!outcome) outcome = x->status && x->status < 400 ? "ok" : "rejected";
+    int status = x->status;
+    if (outcome == OUT_NORMAL) outcome = status && status < 400 ? OUT_OK : OUT_REJECTED;
     int64_t dur_us = (now_ns() - x->start_ns) / 1000;
-    metrics_request(c, x, outcome, dur_us);
-    if (log_on(LOG_ACCESS)) log_access(c, x, outcome, dur_us);
-    hooks_after(c, x, outcome, dur_us);
+    if (dur_us < 0) dur_us = 0;
+    struct reactor* r = c->r;
+    MADD(r->outcomes[outcome], 1);
+    MADD(r->bytes_in, c->rx_total - x->rx_start);
+    MADD(r->bytes_out, c->tx_total - x->tx_start);
+    struct route_stats* s = &r->rstats[x->route ? route_index(x->route) : 0];
+    unsigned cls = (unsigned)status / 100;
+    MADD(s->code[cls <= 5 ? cls : 0], 1);
+    MADD(s->hist[hist_bucket(dur_us)], 1);
+    MADD(s->sum_us, (uint64_t)dur_us);
+    if (log_on(LOG_ACCESS)) log_access(c, x, outcome_names[outcome], dur_us);
+    if (x->nhooks) hooks_after(c, x, outcome_names[outcome], dur_us);
 }
 
 /* ---- Prometheus text ---- */
@@ -204,7 +200,8 @@ size_t http_metrics_write(char* buf, size_t cap) {
     mo_printf(&o, "# TYPE cerveur_limit_events_total counter\n");
     for (int k = 0; k < LIM_N; ++k)
         mo_printf(&o, "cerveur_limit_events_total{event=\"%s\"} %llu\n", lim_names[k], (unsigned long long)SUM_R(lim[k]));
-    uint64_t requests = SUM_R(requests), finished = SUM_R(finished);
+    uint64_t requests = SUM_R(requests), finished = 0;
+    for (int k = 0; k < NOUTCOMES; ++k) finished += SUM_R(outcomes[k]);
     mo_printf(&o, "# TYPE cerveur_received_bytes_total counter\ncerveur_received_bytes_total %llu\n"
                   "# TYPE cerveur_sent_bytes_total counter\ncerveur_sent_bytes_total %llu\n"
                   "# TYPE cerveur_connections_open gauge\ncerveur_connections_open %llu\n"

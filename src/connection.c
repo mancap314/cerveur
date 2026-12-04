@@ -291,7 +291,7 @@ static int conn_run(struct conn* c) {
                 if (c->timed_out) cco_return;
                 c->ready = 0;
             }
-            request_done(c, x, NULL);           /* metrics, access log, `after` hooks */
+            request_done(c, x, OUT_NORMAL);     /* metrics, access log, `after` hooks */
             set_interest(c, EPOLLIN);
 
             /* ---- 5. Drain an unread body so the connection stays usable. If

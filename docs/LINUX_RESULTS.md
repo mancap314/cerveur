@@ -1,7 +1,9 @@
 # Linux results
 
-Results of running [LINUX.md](LINUX.md), steps 1 to 8, on a Linux machine.
-Step 9 (the benchmark) has **not** been run yet; see [below](#9-the-linux-benchmark--not-run).
+Results of running every step of [LINUX.md](LINUX.md) on a Linux machine.
+Steps 1 to 8 ran on 2026-12-04 and step 9 (the benchmark) right after them.
+The benchmark ran on a laptop, not a dedicated machine, so its numbers are
+indicative only (see [step 9](#9-the-linux-benchmark)).
 
 | | |
 |---|---|
@@ -23,7 +25,7 @@ Step 9 (the benchmark) has **not** been run yet; see [below](#9-the-linux-benchm
 | 6. TSan | ✅ 174 passed, 0 failed, no sanitizer reports (1 check skipped on purpose) |
 | 7. Behind nginx, Caddy, HAProxy | ✅ 45 passed, 0 failed |
 | 8. Performance gate | ✅ instructions 1 to 4% below the reference, syscalls equal |
-| 9. Linux benchmark | ⏸ not run: the oha binary was not allowed to run (see below) |
+| 9. Linux benchmark | ✅ `errors=0` everywhere. Against 0.1.0: same throughput within noise, except echo at −2.5% |
 
 ## Deviations from LINUX.md
 
@@ -47,6 +49,10 @@ Step 9 (the benchmark) has **not** been run yet; see [below](#9-the-linux-benchm
   three paths as one file name (`fatal error: llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c: No such file or directory`).
   The commands were run under `bash`. LINUX.md could say to use bash, or use
   `$=LLHTTP` in zsh.
+- **Step 9 kept the `powersave` CPU governor**, because changing it needs
+  `sudo`. oha came from the step 9 URL and was run from a temporary folder,
+  not from `./oha`. The 0.1.0 worktree also went to a temporary folder
+  instead of `/tmp/cerveur-0.1`.
 - **Debian 12 instead of Ubuntu 24.04**, so gcc 12 instead of 13. This
   matters only for the gate (step 8).
 
@@ -140,26 +146,72 @@ The system call counts match the reference exactly. Instruction counts are
 13, and this run used gcc 12, so the gap comes from the compiler, as LINUX.md
 predicts. It is not a regression.
 
-## 9. The Linux benchmark: not run
+## 9. The Linux benchmark
 
-Nothing was measured. The `oha` release binary
-(`oha-linux-amd64`, latest release, SHA-256
-`85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2`) was
-downloaded. The agent's permission policy then blocked running it, because
-it is an unvetted binary from the internet. So `bench/baseline-linux.json`,
-`bench-linux.txt` and `bench-alternating.txt` don't exist yet.
+oha 1.17.0 (`oha-linux-amd64`, SHA-256
+`85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2`). The
+server was built with `gcc -O2` as in LINUX.md and pinned to CPUs 0 and 1,
+with oha on CPUs 2 and 3. Those are separate physical cores (their SMT
+siblings are CPUs 4 to 7). Each line is the median of 3 runs of 5 s.
 
-This machine is also not a good place for the benchmark numbers:
+**Read these numbers with care.** The machine is a laptop with the
+`powersave` governor (no `sudo` to change it), and an editor and a browser
+were open. Comparing builds within one session is fair. Absolute numbers
+from this machine are not representative of a dedicated server.
 
-- It is a laptop with the `powersave` CPU governor, and that can't be changed
-  without `sudo` (`cpupower frequency-set -g performance`).
-- Other programs were running (an editor and a browser), with a load average
-  of about 2.
-- It has 4 physical cores. Pinning the server to CPUs 0 and 1 and oha to CPUs
-  2 and 3 keeps them on separate physical cores (the SMT siblings are 0/4,
-  1/5, and so on), but only just.
+### Baseline (`bench/baseline-linux.json`)
 
-To finish step 9, run it on an idle machine where oha may run, preferably a
-dedicated one with the `performance` governor. Then commit
-`bench/baseline-linux.json` and add the tables to the README and
-`docs/PLAN.md`.
+```
+server: ./server on CPUs [0, 1] (2 reactors), client on CPUs [2, 3], 3 x 5s runs, median shown
+  hello    rps=194,928  p50_ms=0.17  p99_ms=4.17  mbps=5.26  errors=0  cpu_user_us=1.78  cpu_kern_us=5.69  cpu_util=0.68
+  newconn  rps=31,476  p50_ms=0.49  p99_ms=17.66  mbps=0.85  errors=0  cpu_user_us=5.46  cpu_kern_us=24.52  cpu_util=0.47
+  stream   rps=14,943  p50_ms=1.18  p99_ms=2.79  mbps=282.26  errors=0  cpu_user_us=126.16  cpu_kern_us=8.29  cpu_util=0.98
+  echo     rps=40,920  p50_ms=0.23  p99_ms=3.39  mbps=2681.55  errors=0  cpu_user_us=8.55  cpu_kern_us=37.05  cpu_util=0.90
+  sse-gap  gap_p50_ms=10.25  gap_p99_ms=11.06  gap_max_ms=11.39  cpu_user_us=1000.00  cpu_kern_us=2500.00  cpu_util=0.03
+```
+
+The load average went from 0.2 to 3.9 during this run. Its numbers are 3 to
+6% below the same build in the alternating run below, and hello's p99 of
+4.17 ms is noise: it measured 0.33 to 0.36 ms in the alternating run. The
+alternating run is the better measure of this build.
+
+### Against 0.1.0 (alternating, 3 rounds)
+
+Each cell is the median of the three rounds. The full output is in
+`bench-alternating.txt`.
+
+| Scenario | rps, this branch | rps, 0.1.0 (`ed69156`) | Change | CPU µs/req, this branch | CPU µs/req, 0.1.0 | Change |
+|---|---|---|---|---|---|---|
+| hello | 202,040 | 202,672 | −0.3% | 7.29 | 7.56 | −3.6% |
+| newconn | 32,686 | 32,547 | +0.4% | 28.82 | 28.31 | +1.8% |
+| stream | 15,482 | 15,493 | −0.1% | 129.22 | 128.79 | +0.3% |
+| echo | 43,498 | 44,608 | −2.5% | 42.54 | 42.72 | −0.4% |
+
+(CPU µs/req = median `cpu_user_us` + median `cpu_kern_us`. All runs had
+`errors=0`.)
+
+Per round, in rps (this branch / 0.1.0):
+
+| Scenario | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|
+| hello | 202,040 / 203,091 | 200,076 / 199,986 | 202,988 / 202,672 |
+| newconn | 32,686 / 32,547 | 32,508 / 32,437 | 32,704 / 32,582 |
+| stream | 15,473 / 15,493 | 15,482 / 15,489 | 15,503 / 15,574 |
+| echo | 43,421 / 44,810 | 43,818 / 44,608 | 43,498 / 44,451 |
+
+What this shows:
+
+- **hello, newconn, stream:** no measurable throughput change. The round-to-round
+  spread (about 1.5%) is larger than the gaps. hello uses 3.6% less CPU per
+  request, almost all of it user time (1.78 against 2.13 µs). This matches
+  the lower instruction count in the gate (step 8).
+- **echo is the one consistent gap.** This branch was slower in all three
+  rounds, by 1.8% to 3.1%, with the same CPU per request (42.5 against
+  42.7 µs). Its server CPU use was also a little lower (`cpu_util` 0.90 to
+  0.92 against 0.93 to 0.95). So the server isn't working harder per request;
+  it is a little less busy, and the cause is waiting rather than computing.
+  The gap is small, and the machine is noisy, so it should be checked on a
+  dedicated machine before anyone acts on it.
+- **Tail latency** (p99) is the same for both builds within noise. newconn's
+  p99 of 17 to 20 ms comes from connection setup on this machine, and both
+  builds show it.

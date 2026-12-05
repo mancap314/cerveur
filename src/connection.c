@@ -125,7 +125,7 @@ static int conn_run(struct conn* c) {
                    handler, before the body is read (no 100 Continue until
                    they all agree). ---- */
             hooks_begin(x);
-            if (!x->err && g_cfg.rate_limit) rate_limit_check(x, NULL);
+            if (!x->err && g_cfg.rate_limit) rate_limit_server(x);
             if (!x->err) dispatch(x);
             if (!x->err && x->route && x->route->rate_limit) rate_limit_check(x, x->route);
             hooks_route(x);

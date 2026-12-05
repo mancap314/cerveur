@@ -236,6 +236,16 @@ static void rate_init(void) {
     g_rate_TB = g_rate_T * (g_cfg.rate_burst < 1 ? 1 : g_cfg.rate_burst);
 }
 
+/* One request against an entry (stripe locked): 0 if allowed (and counted),
+   else the us until it would be. */
+static inline int64_t gcra_step(struct reactor* r, struct ipt_entry* e) {
+    int64_t now_us = r->now_ns / 1000;
+    int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + g_rate_T;
+    e->last_ms = r->now;
+    if (tat - now_us <= g_rate_TB) { e->tat_us = tat; return 0; }
+    return tat - now_us - g_rate_TB;
+}
+
 /* The server-wide rate limit for one request from `a`, with the connection's
    cache: for the same address as last time (nearly always), a comparison, a
    spin lock and a few operations. Returns 0, or the ms to wait. */
@@ -275,13 +285,30 @@ static int64_t rate_server_wide(struct reactor* r, struct rl_cache* rc, const ip
         }
         rc->gen = e->gen;
     }
-    int64_t now_us = r->now_ns / 1000, wait_us = 0;
-    int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + g_rate_T;
-    if (tat - now_us <= g_rate_TB) e->tat_us = tat;
-    else wait_us = tat - now_us - g_rate_TB;
-    e->last_ms = r->now;
+    int64_t wait_us = gcra_step(r, e);
     ipt_unlock(st);
     return wait_us ? (wait_us + 999) / 1000 : 0;
+}
+
+static void rate_limit_check(http_ctx* x, const http_route* route);
+
+/* The server-wide limit, inline in the connection loop: the usual case (the
+   connection's own client, its entry cached and still its own, under the
+   limit) without a call. Anything else goes through rate_limit_check(). */
+static inline void rate_limit_server(http_ctx* x) {
+    struct conn* c = x->c;
+    struct ipt_entry* e = c->rl.e;
+    if (__builtin_expect(e && c->rl.own && !c->client_trusted, 1)) {
+        struct ipt_stripe* st = c->rl.st;
+        ipt_lock(st);
+        if (e->gen == c->rl.gen && gcra_step(c->r, e) == 0) {
+            ipt_unlock(st);
+            c->rl_rejects = 0;
+            return;
+        }
+        ipt_unlock(st);                         /* (refused or replaced: the general path) */
+    }
+    rate_limit_check(x, NULL);
 }
 
 /* Rate limits, server-wide (route == NULL, before routing, so 404s count too)
@@ -292,7 +319,8 @@ static void rate_limit_check(http_ctx* x, const http_route* route) {
     int64_t wait = route
         ? ipt_rate(c->r, client_addr(x), rate_route_scope(route), route->rate_limit,
                    route->rate_burst ? route->rate_burst : g_cfg.rate_burst, NULL)
-        : rate_server_wide(c->r, &c->rl, client_addr(x), !c->client_trusted);
+        : rate_server_wide(c->r, &c->rl, c->client_trusted ? client_addr(x) : &c->client,
+                           !c->client_trusted);
     if (__builtin_expect(!wait, 1)) {
         if (c->rl_rejects) c->rl_rejects = 0;
         return;

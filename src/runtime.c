@@ -143,6 +143,9 @@ static _Atomic int64_t g_ps_topics, g_ps_subscriptions;                  /* gaug
 
 static _Atomic bool g_ready;                /* /readyz: serving, and not shutting down */
 
+/* "2026-12-04T16:57:02" for one second, so log lines in it don't format it again. */
+struct iso_cache { time_t sec; char s[20]; };
+
 /* Per-reactor log buffers (src/log.c) and message rate limiting. */
 struct logbuf {
     char* cur;                 /* lines being added */
@@ -159,6 +162,8 @@ struct log_rl { const void* key; int64_t sec; int count, suppressed; };
 #define HIST_N 20              /* duration buckets: 50 us x 2^k, k = 0..18, then +Inf */
 enum { OUT_OK, OUT_REJECTED, OUT_TIMEOUT, OUT_CLIENT_GONE, OUT_TOO_SLOW, OUT_LIMIT, OUT_SHUTDOWN,
        NOUTCOMES, OUT_NORMAL = -1 };
+static const char* const outcome_names[NOUTCOMES] = {"ok", "rejected", "timeout", "client_gone",
+                                                     "too_slow", "limit", "shutdown"};
 struct route_stats {
     _Atomic uint64_t code[6];  /* by status class: other, 1xx .. 5xx */
     _Atomic uint64_t hist[HIST_N];
@@ -238,8 +243,7 @@ struct reactor {
     struct log_rl log_rl[LOG_RL_SLOTS];
     unsigned log_sample;
     int64_t wall_base_ms, mono_base_ms;    /* wall clock at r->now == mono_base_ms */
-    time_t iso_sec;                        /* the second iso[] shows */
-    char iso[20];                          /* "2026-12-04T16:57:02" for log timestamps */
+    struct iso_cache iso;                  /* the second's date and time, for error-log lines */
     uint64_t conn_seq;                     /* numbers connections, for the logs */
     int conn_share;            /* Linux: this reactor's part of max_connections */
     bool accept_full;          /* accepting paused until below 90% of the limit */
@@ -340,6 +344,7 @@ struct http_ctx {
     bool after_done, in_head_hooks, in_error_page;
     int forced_status;         /* error page: the status it must keep */
     uint8_t locals_set;        /* which locals[] (below) hold a value */
+    int ua_hdr;                /* the User-Agent header: headers[ua_hdr - 1]; 0: none */
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
 

@@ -99,6 +99,12 @@ jobs:
             echo "=== $opts"
             python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
           done
+          echo "=== the access log, request path (reactor thread) and all threads, against the defaults"
+          for opts in "" "--access-log=/dev/null" "--access-log=/dev/null --log-format=text"; do
+            echo "--- ${opts:-defaults}"
+            python3 bench/gate.py --server ./server --server-args="$opts" --threads --scenarios keepalive \
+                --port 18370 | grep instructions || true
+          done
           echo "=== built-in hooks on every route (request ID, CORS, security headers)"
           python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --port 18330 || true
           # Profiles (keep-alive), to see where each feature's instructions go

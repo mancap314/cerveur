@@ -164,6 +164,7 @@ def stop(p):
 PROFILE = None                          # --profile: print where the instructions go
 SERVER_ARGS = []                        # --server-args: options for the server (e.g. a feature on)
 ANNOTATE = []                           # --annotate: source files to show per line (with --profile)
+THREADS = False                         # --threads: also count the busiest thread alone
 
 
 def instructions(server, port, fn, n):
@@ -171,6 +172,7 @@ def instructions(server, port, fn, n):
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "cg.out")
         p = start(["valgrind", "--tool=callgrind", f"--callgrind-out-file={out}",
+                   *(["--separate-threads=yes"] if THREADS else []),
                    server, "--bind=127.0.0.1", "--blocking-threads=0", *SERVER_ARGS, str(port), "1"], port, 60)
         try:
             fn(port, n)
@@ -193,12 +195,16 @@ def instructions(server, port, fn, n):
                     m = re.match(r"^\s*([\d,]+)\s(.*)$", line)
                     if m and int(m.group(1).replace(",", "")) / n >= 2:
                         print(f"  {int(m.group(1).replace(',', '')) / n:8.1f}  {m.group(2)[:110]}", flush=True)
-        total = 0
-        for f in files:                 # one file per thread with --separate-threads; one otherwise
+        per_thread = []                 # one file per thread with --separate-threads; one otherwise
+        for f in files:
+            t = 0
             for line in open(f):
                 if line.startswith(("summary:", "totals:")):
-                    total = max(total, int(line.split()[1]))
-        return total
+                    t = max(t, int(line.split()[1]))
+            per_thread.append(t)
+        if THREADS:                     # (all threads, the busiest: the reactor's, the request path)
+            return sum(per_thread), max(per_thread)
+        return max(per_thread)
 
 
 def stats(port):
@@ -253,12 +259,16 @@ def main():
                          "stream, echo); for information: nothing is checked")
     ap.add_argument("--annotate", action="append", default=[], metavar="FILE",
                     help="with --profile: per-line instructions in this source file (repeatable)")
+    ap.add_argument("--threads", action="store_true",
+                    help="also report the busiest thread's instructions (the reactor's: the request "
+                         "path), next to all threads' (for information: nothing is checked)")
     ap.add_argument("--profile", action="store_true",
                     help="also print, per scenario, the functions the instructions go to")
     args = ap.parse_args()
-    global PROFILE, SERVER_ARGS
+    global PROFILE, SERVER_ARGS, THREADS
     SERVER_ARGS = args.server_args.split()
     ANNOTATE.extend(args.annotate)
+    THREADS = args.threads
     SERVER_ENV.update(kv.split("=", 1) for kv in args.server_env)
 
     ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}
@@ -274,6 +284,9 @@ def main():
         PROFILE = (name, n2) if args.profile else None
         i1 = instructions(args.server, args.port, fn, n1)
         i2 = instructions(args.server, args.port, fn, n2)
+        if THREADS:
+            got[f"{name}.request_path_instructions"] = round((i2[1] - i1[1]) / (n2 - n1), 1)
+            i1, i2 = i1[0], i2[0]
         got[f"{name}.instructions"] = round((i2 - i1) / (n2 - n1), 1)
         if args.iostats_server:
             got[f"{name}.syscalls"] = round(syscalls(args.iostats_server, args.port, fn, n2), 3)

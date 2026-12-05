@@ -47,7 +47,17 @@ static bool log_on(int chan) { return g_log.f[chan] || (g_cfg.log_sink && g_log.
 
 /* ---- Writer thread ---- */
 
+static void log_emit(int chan, const char* p, size_t n);
+static void alog_write_records(const char* p, size_t n);
+
+/* Write handed-over bytes: error-log lines as they are, access-log records
+   formatted first (writer thread, or main once the writer has stopped). */
 static void log_write_out(int chan, const char* p, size_t n) {
+    if (chan == LOG_ACCESS) alog_write_records(p, n);
+    else log_emit(chan, p, n);
+}
+
+static void log_emit(int chan, const char* p, size_t n) {
     if (!n) return;
     if (g_cfg.log_sink) { g_cfg.log_sink(chan == LOG_ACCESS ? HTTP_LOG_ACCESS : HTTP_LOG_ERRORS, p, n); return; }
     FILE* f = g_log.f[chan];
@@ -323,33 +333,38 @@ cut:
 }
 
 /* Wall-clock time from the reactor's cached clock: "2026-12-04T16:57:02.123Z". */
-static void lo_ts(log_out* o, struct reactor* r) {
-    int64_t wall_ms;
-    if (r) {
-        cached_date(r);                         /* refreshes wall_base_ms once a second */
-        wall_ms = r->wall_base_ms + (r->now - r->mono_base_ms);
-    } else {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        wall_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-    }
+/* The wall clock in ms, from the reactor's cached clock. */
+static int64_t reactor_wall_ms(struct reactor* r) {
+    cached_date(r);                             /* refreshes wall_base_ms once a second */
+    return r->wall_base_ms + (r->now - r->mono_base_ms);
+}
+
+static void lo_ts_ms(log_out* o, int64_t wall_ms, struct iso_cache* ic) {
     time_t sec = (time_t)(wall_ms / 1000);
-    char tmp[32];
-    const char* date = tmp;
-    size_t k;
-    if (r && r->iso_sec == sec) {               /* the same second as the last line: cached */
-        date = r->iso;
-        k = 19;
-    } else {
+    if (!ic || ic->sec != sec) {                /* (else the same second as the last line) */
+        static struct iso_cache scratch;
+        struct iso_cache* c = ic ? ic : &scratch;
         struct tm tm;
         gmtime_r(&sec, &tm);
-        k = strftime(tmp, sizeof tmp, "%Y-%m-%dT%H:%M:%S", &tm);
-        if (r && k == 19) { memcpy(r->iso, tmp, 19); r->iso_sec = sec; }
+        strftime(c->s, sizeof c->s, "%Y-%m-%dT%H:%M:%S", &tm);
+        c->sec = sec;
+        ic = c;
     }
-    lo_put(o, date, k);
+    lo_put(o, ic->s, 19);
     int ms = (int)(wall_ms % 1000);
     char frac[5] = {'.', (char)('0' + ms / 100), (char)('0' + ms / 10 % 10), (char)('0' + ms % 10), 'Z'};
     lo_put(o, frac, sizeof frac);
+}
+
+/* "2026-12-04T16:57:02.123Z": a reactor's time, or the clock's off the reactors. */
+static void lo_ts(log_out* o, struct reactor* r) {
+    if (r) {
+        lo_ts_ms(o, reactor_wall_ms(r), &r->iso);
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    lo_ts_ms(o, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000, NULL);
 }
 
 /* ---- Error log ---- */
@@ -453,41 +468,102 @@ static void lim_note(struct reactor* r, int k) {
 
 /* ---- Access log ---- */
 
-static void log_access(struct conn* c, http_ctx* x, const char* outcome, int64_t dur_us) {
+/* An access-log entry as the reactor stores it: the numbers, then the raw
+   strings (cut to their limits). The writer thread turns it into a line
+   (alog_format), so escaping, timestamps and number formatting cost the
+   request path nothing. Records are 8-byte aligned in the buffer. */
+struct alog_rec {
+    uint32_t size;             /* the whole record, rounded up to 8 */
+    uint16_t status, reactor;
+    uint8_t outcome, migrated, method_len, client_len, reqid_len, _pad[3];
+    uint16_t path_len, ua_len;
+    uint64_t conn, bytes_in, bytes_out;
+    int64_t wall_ms, dur_us;
+    /* then method, path, ua, client, request ID */
+};
+
+static void log_access(struct conn* c, http_ctx* x, int outcome, int64_t dur_us) {
     struct reactor* r = c->r;
-    bool ok = x->status && x->status < 400 && strcmp(outcome, "ok") == 0;
-    if (ok && g_cfg.access_log_sample > 1 && r->log_sample++ % (unsigned)g_cfg.access_log_sample) return;
-    log_out o = {log_reserve(r, LOG_ACCESS), 0, LOG_LINE_MAX};
-    if (!o.p) return;
-    bool json = g_cfg.log_format == HTTP_LOG_JSON;
-    const char* client = http_client_ip(x);
-    http_str ua = http_header_get(x, "user-agent");
+    if (outcome == OUT_OK && g_cfg.access_log_sample > 1
+        && r->log_sample++ % (unsigned)g_cfg.access_log_sample) return;
+    struct alog_rec* rec = (struct alog_rec*)log_reserve(r, LOG_ACCESS);
+    if (!rec) return;
     http_str path = g_cfg.log_query ? x->target : x->path;
-    uint64_t in = c->rx_total - x->rx_start, out = c->tx_total - x->tx_start;
-    if (json) {
-        lo_lit(&o, "{\"ts\":\""); lo_ts(&o, r);
-        lo_lit(&o, "\",\"reactor\":"); lo_int(&o, r->id);
-        lo_lit(&o, ",\"conn\":"); lo_uint(&o, c->id);
-        if (x->request_id[0]) { lo_lit(&o, ",\"req_id\":\""); lo_str(&o, x->request_id); lo_lit(&o, "\""); }
-        lo_lit(&o, ",\"client\":\""); lo_str(&o, client);
-        lo_lit(&o, "\",\"method\":\""); lo_esc(&o, x->method.ptr ? x->method.ptr : "", x->method.len, 32, true);
-        lo_lit(&o, "\",\"path\":\""); lo_esc(&o, path.ptr ? path.ptr : "", path.len, 1024, true);
-        lo_lit(&o, "\",\"status\":"); lo_int(&o, x->status);
-        lo_lit(&o, ",\"bytes_in\":"); lo_uint(&o, in);
-        lo_lit(&o, ",\"bytes_out\":"); lo_uint(&o, out);
-        lo_lit(&o, ",\"dur_us\":"); lo_int(&o, dur_us);
-        lo_lit(&o, ",\"outcome\":\""); lo_str(&o, outcome);
-        lo_lit(&o, "\",\"ua\":\""); lo_esc(&o, ua.ptr ? ua.ptr : "", ua.len, 256, true);
-        lo_lit(&o, "\",\"migrated\":"); lo_str(&o, c->nmig != x->mig_start ? "true" : "false");
-        lo_lit(&o, "}\n");
-    } else {                                    /* close to the common log format */
-        lo_str(&o, client); lo_lit(&o, " - - ["); lo_ts(&o, r); lo_lit(&o, "] \"");
-        lo_esc(&o, x->method.ptr ? x->method.ptr : "", x->method.len, 32, false); lo_lit(&o, " ");
-        lo_esc(&o, path.ptr ? path.ptr : "", path.len, 1024, false); lo_lit(&o, "\" ");
-        lo_int(&o, x->status); lo_lit(&o, " "); lo_uint(&o, out); lo_lit(&o, " "); lo_int(&o, dur_us);
-        lo_lit(&o, "us \""); lo_esc(&o, ua.ptr ? ua.ptr : "", ua.len, 256, false); lo_lit(&o, "\" ");
-        lo_str(&o, x->request_id[0] ? x->request_id : "-"); lo_lit(&o, " "); lo_str(&o, outcome);
-        lo_lit(&o, "\n");
+    http_str ua = x->ua_hdr ? x->headers[x->ua_hdr - 1].value : (http_str){"", 0};
+    const char* client = c->client_trusted ? http_client_ip(x) : c->client_str;
+    size_t ml = x->method.len < 32 ? x->method.len : 32, pl = path.len < 1024 ? path.len : 1024;
+    size_t ul = ua.len < 256 ? ua.len : 256, cl = strlen(client), rl = strlen(x->request_id);
+    *rec = (struct alog_rec){
+        .status = (uint16_t)x->status, .reactor = (uint16_t)r->id, .outcome = (uint8_t)outcome,
+        .migrated = c->nmig != x->mig_start, .method_len = (uint8_t)ml, .client_len = (uint8_t)cl,
+        .reqid_len = (uint8_t)rl, .path_len = (uint16_t)pl, .ua_len = (uint16_t)ul, .conn = c->id,
+        .bytes_in = c->rx_total - x->rx_start, .bytes_out = c->tx_total - x->tx_start,
+        .wall_ms = reactor_wall_ms(r), .dur_us = dur_us,
+    };
+    char* p = (char*)(rec + 1);
+    if (ml) memcpy(p, x->method.ptr, ml);
+    p += ml;
+    if (pl) memcpy(p, path.ptr, pl);
+    p += pl;
+    if (ul) memcpy(p, ua.ptr, ul);
+    p += ul;
+    memcpy(p, client, cl);
+    p += cl;
+    memcpy(p, x->request_id, rl);
+    p += rl;
+    size_t size = ((size_t)(p - (char*)rec) + 7) & ~(size_t)7;
+    rec->size = (uint32_t)size;
+    log_commit(r, LOG_ACCESS, size);
+}
+
+static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache* ic);
+
+/* The writer thread: the records of a handed-over buffer, as lines. */
+static void alog_write_records(const char* p, size_t n) {
+    static char out[LOG_BUF + LOG_LINE_MAX];    /* (one writer at a time) */
+    static struct iso_cache ic;
+    log_out o = {out, 0, sizeof out};
+    for (size_t at = 0; at + sizeof(struct alog_rec) <= n; ) {
+        const struct alog_rec* rec = (const struct alog_rec*)(p + at);
+        if (rec->size < sizeof *rec || rec->size > n - at) break;   /* (can't happen) */
+        alog_format(&o, rec, &ic);
+        at += rec->size;
+        if (o.n > LOG_BUF) { log_emit(LOG_ACCESS, out, o.n); o.n = 0; }
     }
-    log_commit(r, LOG_ACCESS, o.n);
+    log_emit(LOG_ACCESS, out, o.n);
+}
+
+/* The writer thread: one record as a line. */
+static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache* ic) {
+    const char* method = (const char*)(rec + 1);
+    const char* path = method + rec->method_len;
+    const char* ua = path + rec->path_len;
+    const char* client = ua + rec->ua_len;
+    const char* reqid = client + rec->client_len;
+    const char* outcome = rec->outcome < NOUTCOMES ? outcome_names[rec->outcome] : "?";
+    if (g_cfg.log_format == HTTP_LOG_JSON) {
+        lo_lit(o, "{\"ts\":\""); lo_ts_ms(o, rec->wall_ms, ic);
+        lo_lit(o, "\",\"reactor\":"); lo_uint(o, rec->reactor);
+        lo_lit(o, ",\"conn\":"); lo_uint(o, rec->conn);
+        if (rec->reqid_len) { lo_lit(o, ",\"req_id\":\""); lo_put(o, reqid, rec->reqid_len); lo_lit(o, "\""); }
+        lo_lit(o, ",\"client\":\""); lo_put(o, client, rec->client_len);
+        lo_lit(o, "\",\"method\":\""); lo_esc(o, method, rec->method_len, 32, true);
+        lo_lit(o, "\",\"path\":\""); lo_esc(o, path, rec->path_len, 1024, true);
+        lo_lit(o, "\",\"status\":"); lo_uint(o, rec->status);
+        lo_lit(o, ",\"bytes_in\":"); lo_uint(o, rec->bytes_in);
+        lo_lit(o, ",\"bytes_out\":"); lo_uint(o, rec->bytes_out);
+        lo_lit(o, ",\"dur_us\":"); lo_int(o, rec->dur_us);
+        lo_lit(o, ",\"outcome\":\""); lo_str(o, outcome);
+        lo_lit(o, "\",\"ua\":\""); lo_esc(o, ua, rec->ua_len, 256, true);
+        lo_lit(o, "\",\"migrated\":"); lo_str(o, rec->migrated ? "true" : "false");
+        lo_lit(o, "}\n");
+    } else {                                    /* close to the common log format */
+        lo_put(o, client, rec->client_len); lo_lit(o, " - - ["); lo_ts_ms(o, rec->wall_ms, ic); lo_lit(o, "] \"");
+        lo_esc(o, method, rec->method_len, 32, false); lo_lit(o, " ");
+        lo_esc(o, path, rec->path_len, 1024, false); lo_lit(o, "\" ");
+        lo_uint(o, rec->status); lo_lit(o, " "); lo_uint(o, rec->bytes_out); lo_lit(o, " ");
+        lo_int(o, rec->dur_us); lo_lit(o, "us \""); lo_esc(o, ua, rec->ua_len, 256, false); lo_lit(o, "\" ");
+        if (rec->reqid_len) lo_put(o, reqid, rec->reqid_len); else lo_lit(o, "-");
+        lo_lit(o, " "); lo_str(o, outcome); lo_lit(o, "\n");
+    }
 }

@@ -92,8 +92,6 @@ static void metrics_free(void) {
 
 
 
-static const char* const outcome_names[NOUTCOMES] = {"ok", "rejected", "timeout", "client_gone",
-                                                     "too_slow", "limit", "shutdown"};
 
 /* The request is over (it had a head): metrics, access log, `after` hooks.
    Exactly once; outcome OUT_NORMAL means it completed normally. */
@@ -113,7 +111,7 @@ static void request_done(struct conn* c, http_ctx* x, int outcome) {
     MADD(s->code[cls <= 5 ? cls : 0], 1);
     MADD(s->hist[hist_bucket(dur_us)], 1);
     MADD(s->sum_us, (uint64_t)dur_us);
-    if (log_on(LOG_ACCESS)) log_access(c, x, outcome_names[outcome], dur_us);
+    if (log_on(LOG_ACCESS)) log_access(c, x, outcome, dur_us);
     if (outcome > OUT_REJECTED && HTTP_LOG_DEBUG <= g_cfg.log_level)
         log_event(r, HTTP_LOG_DEBUG, outcome_names[outcome], "request ended early (%s) after %lld ms: %.*s %.*s",
                   outcome_names[outcome], (long long)(dur_us / 1000), (int)x->method.len,

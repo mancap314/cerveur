@@ -46,6 +46,8 @@ static int on_header_value(llhttp_t* p, const char* at, size_t n) {
     if (x->hstate != 2) {
         h->value = (http_str){x->arena + x->arena_len, 0};
         x->hstate = 2;
+        if (h->name.len == 10 && strncasecmp(h->name.ptr, "user-agent", 10) == 0)
+            x->ua_hdr = x->nheaders;            /* (for the access log: no search later) */
     }
     if (arena_append(x, at, n) < 0) return -1;
     h->value.len += n;

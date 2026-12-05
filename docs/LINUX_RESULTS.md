@@ -2,17 +2,19 @@
 
 Results of running every step of [LINUX.md](LINUX.md) on a Linux machine.
 Steps 1 to 8 ran on 2026-12-04. Step 9 (the benchmark) ran on 2026-12-05
-with the `performance` CPU governor. It ran on a laptop, not a dedicated
-machine (see [step 9](#9-the-linux-benchmark)).
+with the `performance` CPU governor. Step 11 (the comparison with Axum) ran
+on 2026-12-05 too, with the `powersave` governor. Both ran on a laptop, not
+a dedicated machine (see [step 9](#9-the-linux-benchmark)).
 
 | | |
 |---|---|
-| Date | 2026-12-04 (steps 1 to 8), 2026-12-05 (step 9) |
-| Commit | `19bf55c` (branch `production-readiness`) |
+| Date | 2026-12-04 (steps 1 to 8), 2026-12-05 (steps 9 and 11) |
+| Commit | `19bf55c` (steps 1 to 9), `f385b70` (step 11), branch `production-readiness` |
 | OS | Debian 12 (bookworm), kernel 6.1.0-40-amd64, x86_64, bare metal |
 | CPU | Intel Core i5-10300H (4 cores / 8 threads, max 2.5 GHz), 15 GiB RAM |
 | Compilers | gcc 12.2.0, clang 14.0.6 |
 | Python | 3.11.2, `websockets` 17.4 (in `.venv`) |
+| Rust (step 11) | rustc 1.97.1; axum 0.8.9, tokio 1.54.1, hyper 1.13.0 (from `bench/axum/Cargo.lock`) |
 | Dependencies | STC 581b925fbe, llhttp release/v9.4.3 (from `deploy/fetch_deps.sh`) |
 
 ## Summary
@@ -26,6 +28,7 @@ machine (see [step 9](#9-the-linux-benchmark)).
 | 7. Behind nginx, Caddy, HAProxy | ✅ 45 passed, 0 failed |
 | 8. Performance gate | ✅ instructions 1 to 4% below the reference, syscalls equal |
 | 9. Linux benchmark | ✅ `errors=0` everywhere. Against 0.1.0: same throughput and CPU per request, within 1.5% |
+| 11. Against Axum | ✅ `errors=0` everywhere. cerveur is ahead on hello and newconn and behind on stream (−24%) and echo (−20%); new items in docs/PLAN.md |
 
 ## Deviations from LINUX.md
 
@@ -53,6 +56,12 @@ machine (see [step 9](#9-the-linux-benchmark)).
   before the second run. oha came from the step 9 URL and was run from a
   temporary folder, not from `./oha`. The 0.1.0 worktree also went to a temporary folder
   instead of `/tmp/cerveur-0.1`.
+- **Step 11 ran with the `powersave` governor.** The governor had gone back
+  to `powersave` by then, and setting it needs `sudo`. The three rounds agree
+  within 3%, so the comparison holds. Rust was already installed (no
+  `rustup` step), oha was downloaded again into `./oha` (same SHA-256 as in
+  step 9), and the build line was run under zsh with the three llhttp files
+  spelled out (see "Shell" above).
 - **Debian 12 instead of Ubuntu 24.04**, so gcc 12 instead of 13. This
   matters only for the gate (step 8).
 
@@ -232,3 +241,90 @@ In that run echo was 1.8% to 3.1% slower in every round, with the same CPU
 per request. With the `performance` governor this gap is gone (−0.5%, mixed
 signs between rounds). The likely cause is frequency scaling, not the code.
 The first baseline (`powersave`) was also 3 to 8% below this one.
+
+## 11. The comparison with Axum
+
+Run on 2026-12-05 at commit `f385b70`, with the `powersave` governor (see
+the deviations above). `cargo build --release` gave `Finished release`, and
+the server answered `Hello from STC coroutines!`. Both servers ran with 2
+threads (2 reactors for cerveur, 2 Tokio workers for Axum), on CPUs 0 and 1,
+with oha on CPUs 2 and 3. They took turns for three rounds, each round
+3 runs of 5 s. All runs had `errors=0`. The full output is in
+`bench-axum.txt`.
+
+### Throughput and CPU per request
+
+Each cell is the median of the three rounds. CPU µs/req is the median
+`cpu_user_us` plus the median `cpu_kern_us`.
+
+| Scenario | rps, cerveur | rps, Axum | Axum vs cerveur | CPU µs/req, cerveur | CPU µs/req, Axum | Axum vs cerveur |
+|---|---|---|---|---|---|---|
+| hello | 202,390 | 181,118 | −10.5% | 7.49 | 11.09 | +48% |
+| newconn | 32,546 | 32,848 | +0.9% | 28.76 | 45.25 | +57% |
+| stream | 15,394 | 20,137 | +30.8% | 129.84 | 99.20 | −24% |
+| echo | 44,095 | 55,117 | +25.0% | 43.05 | 35.88 | −17% |
+
+Axum's throughput against cerveur's, per round:
+
+| Scenario | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|
+| hello | −10.4% | −13.0% | −10.4% |
+| newconn | −0.9% | +1.2% | +0.8% |
+| stream | +30.8% | +30.8% | +30.6% |
+| echo | +24.6% | +23.6% | +27.4% |
+
+Latencies (range over the three rounds):
+
+| Scenario | p50 ms, cerveur | p50 ms, Axum | p99 ms, cerveur | p99 ms, Axum |
+|---|---|---|---|---|
+| hello | 0.17 | 0.33–0.35 | 0.31–0.40 | 0.60–0.62 |
+| newconn | 0.48 | 0.48 | 20.46–20.51 | 16.66–16.90 |
+| stream | 1.03–1.16 | 0.79 | 2.07–2.33 | 1.23–1.27 |
+| echo | 0.20–0.24 | 0.16–0.26 | 3.08–3.80 | 0.49–0.59 |
+
+Split of the CPU time (medians, µs per request, user / kernel):
+
+| Scenario | cerveur | Axum |
+|---|---|---|
+| hello | 1.97 / 5.52 | 4.95 / 6.14 |
+| newconn | 5.53 / 23.23 | 18.84 / 26.41 |
+| stream | 122.18 / 7.66 | 89.38 / 9.82 |
+| echo | 8.21 / 34.84 | 8.84 / 27.04 |
+
+cerveur's numbers agree with the step 9 baseline (taken with the
+`performance` governor) within 1%.
+
+### One chunk per line
+
+The second command of step 11: cerveur's `/stream?n=2000` against Axum's
+`/stream-items?n=2000`, where Axum sends one chunk per line. 16
+connections, 5 s, no CPU pinning.
+
+| Server | Requests/sec | Average latency |
+|---|---|---|
+| cerveur | 13,930 | 1.14 ms |
+| Axum | 1,220 | 13.11 ms |
+
+Here cerveur is about 11 times faster.
+
+### What this shows
+
+- **hello and newconn:** cerveur handles 10–13% more requests per second
+  on hello, with half the latency. On newconn both servers handle the same
+  number. On both, cerveur uses a third less CPU per request, mostly user
+  time (1.97 against 4.95 µs on hello, 5.53 against 18.84 µs on newconn).
+- **stream:** Axum handles 31% more requests per second. The gap is in
+  user time (122 against 89 µs per request), so it is in cerveur's own
+  code, not the kernel.
+- **echo:** Axum handles 25% more requests per second, with a p99 six
+  times lower (about 0.5 ms against 3–3.8 ms). cerveur spends more time in
+  the kernel (35 against 27 µs per request).
+- **newconn tail:** cerveur's p99 is 20.5 ms against Axum's 16.7 ms.
+
+### docs/PLAN.md updated
+
+In Phase 0 of [PLAN.md](PLAN.md), the item "The same for the Axum
+comparison server" is now checked, with the summary table. Three new open
+items follow it: close the stream gap (profile the user time with callgrind
+first), close the echo gap and fix its p99 (look at how the body is read and
+written back), and look at the newconn p99 on the accept path.

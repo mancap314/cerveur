@@ -41,10 +41,33 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       `bench/baseline-linux.json` and add a Linux table to the README. *Done
       on a Debian 12 laptop following docs/LINUX.md; results in
       docs/LINUX_RESULTS.md.*
-- [ ] The same for the Axum comparison server. *Its source is now in
+- [x] The same for the Axum comparison server. *Its source is now in
       `bench/axum/` (Axum 0.8, the same endpoints and command line), built
       and checked in CI; running it is step 11 of docs/LINUX.md, on the
-      Linux machine.*
+      Linux machine.* *Done on the Debian 12 laptop (`powersave` governor,
+      three alternating rounds, `errors=0` everywhere; median rps, CPU µs
+      per request user+kernel):*
+
+      | scenario | cerveur rps | Axum rps | cerveur CPU µs | Axum CPU µs |
+      |---|---|---|---|---|
+      | hello | 202,390 | 181,118 | 7.5 | 11.1 |
+      | newconn | 32,546 | 32,848 | 28.8 | 45.3 |
+      | stream | 15,394 | 20,137 | 129.8 | 99.2 |
+      | echo | 44,095 | 55,117 | 43.1 | 35.9 |
+
+      *With one chunk per line (`/stream-items?n=2000`, 16 connections,
+      5 s), Axum does 1,220 rps against cerveur's 13,930. Full results in
+      docs/LINUX_RESULTS.md, step 11.*
+- [ ] `stream`: close the 30% gap to Axum. cerveur spends ~122 µs of user
+      time per request against Axum's ~89, so the cost is in our own code
+      (chunk formatting and copying); profile it with callgrind first.
+- [ ] `echo`: close the 25% gap to Axum and fix its tail. cerveur's p99 is
+      3–3.8 ms against Axum's 0.5–0.6 ms, and it spends ~35 µs per request in
+      the kernel against ~27: look at how the body is read and written back
+      (read sizes, number of `write` calls, buffer growth).
+- [ ] `newconn`: same rps and 36% less CPU than Axum, but a p99 of 20.5 ms
+      against 16.7 ms. Check the accept path (backlog, how many connections
+      a reactor accepts per wakeup, `SO_REUSEPORT` spread).
 - [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
       (The laptop was busy: p99 latencies of 33 ms show the noise.)
 - [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive

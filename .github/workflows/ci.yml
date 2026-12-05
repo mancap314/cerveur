@@ -110,6 +110,10 @@ jobs:
           echo "=== stream and echo: instructions and system calls per request, and profiles"
           python3 bench/gate.py --server ./server --iostats-server ./server_io --scenarios stream,echo \
               --profile --port 18350 2>&1 | grep -v "^ *$" | head -120 || true
+          echo "=== rate limit, per line"
+          python3 bench/gate.py --server ./server --server-args="--rate-limit=1000000 --rate-burst=1000000" \
+              --profile --annotate src/limits.c --annotate src/connection.c --annotate src/proxy.c \
+              --scenarios keepalive --port 18360 2>&1 | sed -n '/instructions per request by line/,$p' | head -150 || true
           echo "=== profile: built-in hooks"
           python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --profile \
               --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true

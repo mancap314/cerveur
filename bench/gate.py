@@ -18,7 +18,7 @@ bench/reference.json. Scenarios without a reference are reported, not checked.
 The server runs with 1 reactor and --blocking-threads=0, so nothing else runs
 in the background.
 """
-import argparse, glob, json, os, socket, subprocess, sys, tempfile, time
+import argparse, glob, json, os, re, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REQ = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -163,6 +163,7 @@ def stop(p):
 
 PROFILE = None                          # --profile: print where the instructions go
 SERVER_ARGS = []                        # --server-args: options for the server (e.g. a feature on)
+ANNOTATE = []                           # --annotate: source files to show per line (with --profile)
 
 
 def instructions(server, port, fn, n):
@@ -184,6 +185,14 @@ def instructions(server, port, fn, n):
             lines = [l for l in r.stdout.splitlines() if l.strip()][:45]
             print(f"--- {PROFILE[0]}: {n} requests, {server}, self instructions by function", flush=True)
             print("\n".join(lines), flush=True)
+            for src in ANNOTATE:                # per line, per request: the lines that cost
+                r = subprocess.run(["callgrind_annotate", "--auto=no", files[0], src],
+                                   capture_output=True, text=True)
+                print(f"--- {PROFILE[0]}: {src}, instructions per request by line", flush=True)
+                for line in r.stdout.splitlines():
+                    m = re.match(r"^\s*([\d,]+)\s(.*)$", line)
+                    if m and int(m.group(1).replace(",", "")) / n >= 2:
+                        print(f"  {int(m.group(1).replace(',', '')) / n:8.1f}  {m.group(2)[:110]}", flush=True)
         total = 0
         for f in files:                 # one file per thread with --separate-threads; one otherwise
             for line in open(f):
@@ -242,11 +251,14 @@ def main():
     ap.add_argument("--scenarios", default="",
                     help="comma-separated scenarios to run instead of the gate's (keepalive, newconn, "
                          "stream, echo); for information: nothing is checked")
+    ap.add_argument("--annotate", action="append", default=[], metavar="FILE",
+                    help="with --profile: per-line instructions in this source file (repeatable)")
     ap.add_argument("--profile", action="store_true",
                     help="also print, per scenario, the functions the instructions go to")
     args = ap.parse_args()
     global PROFILE, SERVER_ARGS
     SERVER_ARGS = args.server_args.split()
+    ANNOTATE.extend(args.annotate)
     SERVER_ENV.update(kv.split("=", 1) for kv in args.server_env)
 
     ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}

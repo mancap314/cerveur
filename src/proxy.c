@@ -98,6 +98,7 @@ static bool header_name_is(const http_header* h, const char* name) {
 
 /* The real client's address (see http_client_ip), cached in the request. */
 static const ipaddr* client_addr(http_ctx* x) {
+    if (!x->c->client_trusted) return &x->c->client;   /* no proxy to look behind */
     if (x->client_known) return &x->client_addr;
     ipaddr who = x->c->client;
     if (ip_trusted(&who)) {
@@ -222,6 +223,7 @@ static int proxy_header_parse(struct conn* c) {
         c->in_off += (int)(ll + 2);
     }
     ip_to_str(&c->client, c->client_str, sizeof c->client_str);
+    c->client_trusted = ip_trusted(&c->client);
     if (c->in_off == c->in_len && !in_busy(c)) c->in_off = c->in_len = 0;
     return 1;
 }

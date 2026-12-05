@@ -96,6 +96,7 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     c->last_io = c->last_rx = c->last_tx = c->kq_moved_at = r->now;
     ip_from_sockaddr(sa, &c->peer);
     c->client = c->peer;
+    c->client_trusted = ip_trusted(&c->client);
     ip_to_str(&c->client, c->client_str, sizeof c->client_str);
     dlink_init(&c->link);
     llhttp_init(&c->parser, HTTP_REQUEST, &g_parser_settings);

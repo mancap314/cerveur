@@ -39,6 +39,7 @@ struct ipt_entry {
     int conns;                 /* open connections from this address */
     int64_t tat_us;            /* GCRA "theoretical arrival time" of the next request */
     int64_t last_ms;           /* last use, to pick which entry to replace */
+    uint32_t gen;              /* bumped each time the slot gets a new owner (rl_cache) */
 };
 struct ipt_stripe {
     atomic_flag lock;
@@ -134,7 +135,9 @@ static struct ipt_entry* ipt_slot(struct ipt_stripe* st, uint32_t h, const ipadd
             victim = e;                         /* holds nothing: may be replaced */
     }
     if (!victim) return NULL;
-    *victim = (struct ipt_entry){.key = *k, .scope = (uint16_t)scope, .used = true, .last_ms = now_ms};
+    uint32_t gen = victim->gen + 1;
+    *victim = (struct ipt_entry){.key = *k, .scope = (uint16_t)scope, .used = true, .last_ms = now_ms,
+                                 .gen = gen};
     return victim;
 }
 
@@ -236,23 +239,24 @@ static void rate_init(void) {
 /* The server-wide rate limit for one request from `a`, with the connection's
    cache: for the same address as last time (nearly always), a comparison, a
    spin lock and a few operations. Returns 0, or the ms to wait. */
-static int64_t rate_server_wide(struct reactor* r, struct rl_cache* rc, const ipaddr* a) {
+static int64_t rate_server_wide(struct reactor* r, struct rl_cache* rc, const ipaddr* a, bool own) {
     if (!g_ipt) return 0;
-    uint64_t aw[2], kw[2], ew[2];
-    ipt_words(a, aw);
-    ipt_words(&rc->raw, ew);
-    if (!rc->e || aw[0] != ew[0] || aw[1] != ew[1]) {   /* a new address: group it once */
-        rc->raw = *a;
-        ip_group(a, &rc->key);
-        rc->e = NULL;
+    if (!(own && rc->own && rc->e)) {           /* (the connection's own address: it never changes) */
+        uint64_t aw[2], ew[2];
+        ipt_words(a, aw);
+        ipt_words(&rc->raw, ew);
+        if (!rc->e || aw[0] != ew[0] || aw[1] != ew[1]) {   /* a new address: group it once */
+            rc->raw = *a;
+            ip_group(a, &rc->key);
+            rc->e = NULL;
+        }
+        rc->own = own;
     }
-    ipt_words(&rc->key, kw);
     struct ipt_entry* e = rc->e;
     struct ipt_stripe* st = rc->st;
     if (e) {
         ipt_lock(st);
-        ipt_words(&e->key, ew);
-        if (!(e->used && e->scope == 0 && ew[0] == kw[0] && ew[1] == kw[1])) {  /* replaced */
+        if (e->gen != rc->gen) {                /* given to another address meanwhile */
             ipt_unlock(st);
             e = NULL;
         }
@@ -269,6 +273,7 @@ static int64_t rate_server_wide(struct reactor* r, struct rl_cache* rc, const ip
             LIMSTAT(r, LIM_TABLE_FULL);
             return 0;
         }
+        rc->gen = e->gen;
     }
     int64_t now_us = r->now_ns / 1000, wait_us = 0;
     int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + g_rate_T;
@@ -287,7 +292,7 @@ static void rate_limit_check(http_ctx* x, const http_route* route) {
     int64_t wait = route
         ? ipt_rate(c->r, client_addr(x), rate_route_scope(route), route->rate_limit,
                    route->rate_burst ? route->rate_burst : g_cfg.rate_burst, NULL)
-        : rate_server_wide(c->r, &c->rl, client_addr(x));
+        : rate_server_wide(c->r, &c->rl, client_addr(x), !c->client_trusted);
     if (__builtin_expect(!wait, 1)) {
         if (c->rl_rejects) c->rl_rejects = 0;
         return;

@@ -54,6 +54,8 @@ struct rl_cache {
     ipaddr raw, key;
     struct ipt_stripe* st;
     struct ipt_entry* e;       /* NULL: look it up */
+    uint32_t gen;              /* e->gen when it was ours (a new owner bumps it) */
+    bool own;                  /* raw is the connection's own client address */
 };
 
 /* Settings (http_server_config). Defaults here, so code that runs without
@@ -405,6 +407,8 @@ cco_task_struct (conn) {
     ipaddr peer;               /* the TCP peer (often the proxy) */
     ipaddr client;             /* the client: the peer, or from a PROXY header */
     bool client_tls;           /* PROXY v2 says the client connection used TLS */
+    bool client_trusted;       /* the client (peer, or PROXY address) is in --trust-proxy:
+                                  its requests' X-Forwarded-For says who the client is */
     bool served;               /* completed a request: now idling as keep-alive */
     char client_str[INET6_ADDRSTRLEN];
     int64_t wake_at;           /* handler timer, valid while heap_idx >= 0 */

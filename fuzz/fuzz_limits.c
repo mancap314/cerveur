@@ -84,7 +84,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             }
             break;
         case 4:                                 /* a request, server-wide limit (10/s, burst 5) */
-            if (rate_server_wide(&fz_reactor, &rlc[ai], &a) == 0 && ai % 2 == 1) {
+            if (rate_server_wide(&fz_reactor, &rlc[ai], &a, data[3] & 2) == 0 && ai % 2 == 1) {
                 if (first_sw[ai] < 0) first_sw[ai] = fz_reactor.now;
                 long budget = 5 + (fz_reactor.now - first_sw[ai]) * 10 / 1000 + 1;
                 if (++allowed_sw[ai] > budget) abort();

@@ -9,7 +9,8 @@
  * 10) and feeds them to LLVMFuzzerTestOneInput(). Each input sits
  * right before an inaccessible page, so reading past its end crashes. On a
  * crash the input is saved as crash-<target>.bin; pass files as arguments to
- * replay them. `--write-seeds DIR` writes the seeds out as a libFuzzer corpus.
+ * replay them. `--write-seeds DIR` writes the seeds out as a libFuzzer corpus,
+ * `--write-dict FILE` the tokens as a libFuzzer dictionary (-dict=FILE).
  */
 #ifdef FUZZ_STANDALONE
 #include <signal.h>
@@ -117,6 +118,22 @@ int main(int argc, char** argv) {
             snprintf(path, sizeof path, "%s/seed-%zu", argv[2], i);
             fz_save(path, (const uint8_t*)fuzz_seeds[i].s, fuzz_seeds[i].n);
         }
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "--write-dict") == 0) {     /* fuzz_dict[] as a libFuzzer -dict= file */
+        FILE* f = fopen(argv[2], "w");
+        if (!f) { perror(argv[2]); return 2; }
+        size_t ndict = sizeof fuzz_dict / sizeof fuzz_dict[0];
+        for (size_t i = 0; i < ndict; ++i) {
+            fputc('"', f);
+            for (size_t j = 0; j < fuzz_dict[i].n; ++j) {
+                unsigned char ch = (unsigned char)fuzz_dict[i].s[j];
+                if (ch >= 0x20 && ch < 0x7F && ch != '"' && ch != '\\') fputc(ch, f);
+                else fprintf(f, "\\x%02X", ch);
+            }
+            fputs("\"\n", f);
+        }
+        fclose(f);
         return 0;
     }
     if (argc > 1) {                             /* replay files */

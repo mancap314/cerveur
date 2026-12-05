@@ -40,10 +40,21 @@ static void dlink_push_back(dlink* l, dlink* n) { dlink_insert_after(l->prev, n)
 struct conn;
 struct ps_sub;
 struct job;
+struct ipt_stripe;
+struct ipt_entry;
 
 /* An IPv4 or IPv6 address (IPv4 stored as IPv4-mapped IPv6). */
 typedef struct { uint8_t b[16]; } ipaddr;
 typedef struct { ipaddr net; int bits; } cidr;
+
+/* A connection's server-wide rate-limit entry, kept between its requests:
+   the address it was for (raw and grouped), and where its entry is. Checked
+   before use: the entry may have been given to another address meanwhile. */
+struct rl_cache {
+    ipaddr raw, key;
+    struct ipt_stripe* st;
+    struct ipt_entry* e;       /* NULL: look it up */
+};
 
 /* Settings (http_server_config). Defaults here, so code that runs without
    http_server_run (the fuzz targets) sees sane values; http_server_run
@@ -405,7 +416,7 @@ cco_task_struct (conn) {
     int ipt;                   /* slot counting it in the per-address table, or -1 */
     int nreq;                  /* requests served on this connection */
     int rl_rejects;            /* 429s in a row on this connection */
-    int rl_slot;               /* its server-wide rate-limit slot, last time (-1: none) */
+    struct rl_cache rl;        /* the server-wide rate limit's entry for this client (limits.c) */
     uint64_t rate_acked;       /* response_min_rate: bytes acknowledged at the window start */
     int64_t rate_at;           /* ... and when that window started */
     bool timed_out, eof, paused, progress, woken, rdhup, linger;

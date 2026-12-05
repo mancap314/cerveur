@@ -46,9 +46,17 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     fz_reactor.now = 1000000;
     int slot_cache[2][FZ_ADDRS];                /* as connections keep them (ipt_rate's cache) */
     for (int i = 0; i < FZ_ADDRS; ++i) slot_cache[0][i] = slot_cache[1][i] = -1;
+    static struct rl_cache rlc[FZ_ADDRS];       /* rate_server_wide's per-connection cache */
+    memset(rlc, 0, sizeof rlc);
+    g_cfg.rate_limit = 10;
+    g_cfg.rate_burst = 5;
+    rate_init();
+    long allowed_sw[FZ_ADDRS] = {0};
+    int64_t first_sw[FZ_ADDRS];
+    for (int i = 0; i < FZ_ADDRS; ++i) first_sw[i] = -1;
 
     for (; size >= 4; data += 4, size -= 4) {
-        int op = data[0] % 4, ai = data[1] % FZ_ADDRS;
+        int op = data[0] % 5, ai = data[1] % FZ_ADDRS;
         fz_reactor.now += data[2] * (data[3] & 1 ? 100 : 1);
         fz_reactor.now_ns = fz_reactor.now * 1000000;   /* (the rate limiter's clock) */
         ipaddr a;
@@ -73,6 +81,13 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 ipt_conn_release(held[k].idx);
                 if (g_ipt[held[k].idx / IPT_WAYS].e[held[k].idx % IPT_WAYS].conns < 0) abort();
                 held[k] = held[--nheld];
+            }
+            break;
+        case 4:                                 /* a request, server-wide limit (10/s, burst 5) */
+            if (rate_server_wide(&fz_reactor, &rlc[ai], &a) == 0 && ai % 2 == 1) {
+                if (first_sw[ai] < 0) first_sw[ai] = fz_reactor.now;
+                long budget = 5 + (fz_reactor.now - first_sw[ai]) * 10 / 1000 + 1;
+                if (++allowed_sw[ai] > budget) abort();
             }
             break;
         default: {                              /* a request, rate limited at 10/s, burst 5 */

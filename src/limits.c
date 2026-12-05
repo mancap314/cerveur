@@ -223,6 +223,62 @@ static int64_t ipt_rate(struct reactor* r, const ipaddr* a, int scope, int rate,
 /* Per-request checks                                                       */
 /* ======================================================================== */
 
+/* The server-wide limit's interval and burst window, in us (http_server_run):
+   no division per request. */
+static int64_t g_rate_T, g_rate_TB;
+
+static void rate_init(void) {
+    g_rate_T = g_cfg.rate_limit > 0 ? 1000000 / g_cfg.rate_limit : 0;
+    if (g_rate_T < 1) g_rate_T = 1;
+    g_rate_TB = g_rate_T * (g_cfg.rate_burst < 1 ? 1 : g_cfg.rate_burst);
+}
+
+/* The server-wide rate limit for one request from `a`, with the connection's
+   cache: for the same address as last time (nearly always), a comparison, a
+   spin lock and a few operations. Returns 0, or the ms to wait. */
+static int64_t rate_server_wide(struct reactor* r, struct rl_cache* rc, const ipaddr* a) {
+    if (!g_ipt) return 0;
+    uint64_t aw[2], kw[2], ew[2];
+    ipt_words(a, aw);
+    ipt_words(&rc->raw, ew);
+    if (!rc->e || aw[0] != ew[0] || aw[1] != ew[1]) {   /* a new address: group it once */
+        rc->raw = *a;
+        ip_group(a, &rc->key);
+        rc->e = NULL;
+    }
+    ipt_words(&rc->key, kw);
+    struct ipt_entry* e = rc->e;
+    struct ipt_stripe* st = rc->st;
+    if (e) {
+        ipt_lock(st);
+        ipt_words(&e->key, ew);
+        if (!(e->used && e->scope == 0 && ew[0] == kw[0] && ew[1] == kw[1])) {  /* replaced */
+            ipt_unlock(st);
+            e = NULL;
+        }
+    }
+    if (!e) {
+        uint32_t h = ipt_hash(&rc->key, 0);
+        st = &g_ipt[h % IPT_STRIPES];
+        ipt_lock(st);
+        e = ipt_slot(st, h, &rc->key, 0, r->now);
+        rc->e = e;
+        rc->st = st;
+        if (!e) {
+            ipt_unlock(st);
+            LIMSTAT(r, LIM_TABLE_FULL);
+            return 0;
+        }
+    }
+    int64_t now_us = r->now_ns / 1000, wait_us = 0;
+    int64_t tat = (e->tat_us > now_us ? e->tat_us : now_us) + g_rate_T;
+    if (tat - now_us <= g_rate_TB) e->tat_us = tat;
+    else wait_us = tat - now_us - g_rate_TB;
+    e->last_ms = r->now;
+    ipt_unlock(st);
+    return wait_us ? (wait_us + 999) / 1000 : 0;
+}
+
 /* Rate limits, server-wide (route == NULL, before routing, so 404s count too)
    or a route's own. Over the limit: 429 with Retry-After, without reading the
    body; after 10 in a row the connection is closed. */
@@ -231,9 +287,9 @@ static void rate_limit_check(http_ctx* x, const http_route* route) {
     int64_t wait = route
         ? ipt_rate(c->r, client_addr(x), rate_route_scope(route), route->rate_limit,
                    route->rate_burst ? route->rate_burst : g_cfg.rate_burst, NULL)
-        : ipt_rate(c->r, client_addr(x), 0, g_cfg.rate_limit, g_cfg.rate_burst, &c->rl_slot);
-    if (!wait) {
-        c->rl_rejects = 0;
+        : rate_server_wide(c->r, &c->rl, client_addr(x));
+    if (__builtin_expect(!wait, 1)) {
+        if (c->rl_rejects) c->rl_rejects = 0;
         return;
     }
     LIMSTAT(c->r, LIM_RATE);

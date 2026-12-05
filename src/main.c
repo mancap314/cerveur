@@ -372,6 +372,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     if (!g_cfg.max_connections) g_cfg.max_connections = 65536;
 #endif
     if (ipt_needed(routes) && !ipt_init()) { fprintf(stderr, "out of memory\n"); return 1; }
+    rate_init();
 
     stop_signals_init();        /* before starting threads, so they inherit the signal mask */
 

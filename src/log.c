@@ -153,6 +153,7 @@ static bool log_open_channel(int ch, const char* where) {
 }
 
 static bool log_start(void) {
+    g_log.pending = g_log.reopen = g_log.stopping = false;     /* (started again: http_test) */
     if (!log_open_channel(LOG_ACCESS, g_cfg.access_log) || !log_open_channel(LOG_ERROR, g_cfg.error_log))
         return false;
     if (g_cfg.log_sink) {                       /* the sink replaces files (both channels on) */

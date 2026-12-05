@@ -39,6 +39,10 @@ jobs:
           ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -c server.c -o lib.o
           ${{ matrix.cc }} -std=gnu11 -O2 -pthread -Illhttp/include -c $LLHTTP
           ${{ matrix.cxx }} -std=c++17 -O2 -Wall -pthread -Illhttp/include example.cpp lib.o api.o http.o llhttp.o -o example
+      - name: C tests (in-process test client, no sockets)
+        run: |
+          ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include tests/test_unit.c lib.o api.o http.o llhttp.o -o test_unit
+          ./test_unit
       - name: Tests
         run: deploy/run_tests.sh ./server
 
@@ -74,6 +78,10 @@ jobs:
           pip install websockets
       - name: Build
         run: clang -std=gnu11 -O1 -g ${{ matrix.flags }} -pthread -Illhttp/include -o server server.c $LLHTTP
+      - name: C tests (in-process test client)
+        run: |
+          clang -std=gnu11 -O1 -g ${{ matrix.flags }} -pthread -Illhttp/include -DSERVER_NO_MAIN               -o test_unit server.c tests/test_unit.c $LLHTTP
+          env ${{ matrix.options }} ./test_unit
       - name: Tests
         run: env ${{ matrix.options }} deploy/run_tests.sh ./server
 
@@ -465,6 +473,10 @@ jobs:
           gcc -std=gnu11 -O3 $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -c server.c -o lib.o
           gcc -std=gnu11 -O3 -pthread -Illhttp/include -c $LLHTTP
           g++ -std=c++17 -O2 -Wall -pthread -Illhttp/include example.cpp lib.o api.o http.o llhttp.o -o example.exe -lws2_32
+      - name: C tests (in-process test client, no sockets)
+        run: |
+          gcc -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include tests/test_unit.c lib.o api.o http.o llhttp.o -o test_unit.exe -lws2_32
+          ./test_unit.exe
       - name: Tests
         run: PYTHON=python deploy/run_tests.sh ./server.exe
       - name: Accepting fails (fault injection)

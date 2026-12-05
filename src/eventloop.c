@@ -127,7 +127,8 @@ static bool io_rebind(struct conn* c, struct reactor* to) {
    `in`; if it only watches for the peer hanging up, keep a probe posted.
    Returns true if that completed at once, so the coroutine should run again. */
 static bool io_arm(struct conn* c) {
-    if (c->rd.state != IO_IDLE || c->migrating || c->shrink_wanted || !(c->interest & (EPOLLIN | EPOLLRDHUP)))
+    if (c->rd.state != IO_IDLE || c->migrating || c->shrink_wanted || !(c->interest & (EPOLLIN | EPOLLRDHUP))
+        || c->mem)                      /* (an http_test connection: no socket) */
         return false;
     if (!(c->interest & EPOLLIN)) {     /* not reading: a handler may hold a pointer into `in` */
         if (c->probe_seen) return false;

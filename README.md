@@ -128,8 +128,10 @@ pkg-config file:
 
     meson setup mbuild --buildtype=release && meson install -C mbuild
 
-Options: `CERVEUR_SHARED`, `CERVEUR_STATIC`, `CERVEUR_DEMO` and
-`CERVEUR_HARDENING` (all on; Meson: `shared`, `static`, `demo`, `hardening`).
+Options: `CERVEUR_BUILD_SHARED`, `CERVEUR_BUILD_STATIC`, `CERVEUR_BUILD_DEMO`,
+`CERVEUR_TESTS` and `CERVEUR_HARDENING` (all on; Meson: `demo`, `tests`,
+`hardening`, and `default_library` for shared and static). `ctest` or
+`meson test` runs the C tests.
 A program then uses it through either:
 
     find_package(cerveur 0.3 REQUIRED)                  # CMake

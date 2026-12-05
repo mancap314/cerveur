@@ -63,6 +63,11 @@ if get_option('demo')
              include_directories: inc, link_with: llhttp, dependencies: deps, install: true)
 endif
 
+if get_option('tests')
+  test('unit', executable('cerveur-test-unit', 'tests/test_unit.c', c_args: warn,
+                          link_with: cerveur.get_static_lib(), dependencies: deps))
+endif
+
 install_headers('server.h', subdir: 'cerveur')
 install_headers('stc/coroutine.h', subdir: 'cerveur/stc')
 

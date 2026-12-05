@@ -484,6 +484,7 @@ cco_task_struct (conn) {
     bool buried;               /* dead: freed when its last operation completes */
     struct reactor* migrate_to;
 #endif
+    struct http_test_conn* mem;/* in-memory transport (http_test_*, src/testing.c): no socket */
     http_ctx* x;               /* current request, or NULL between requests */
     struct http_task* task;    /* current streaming/WebSocket handler, or NULL */
     http_stream_fn task_fn;    /* ... and its function */
@@ -499,6 +500,13 @@ cco_task_struct (conn) {
 #define conn_of(lnk) c_container_of(lnk, struct conn, link)
 
 enum { IO_IDLE, IO_PENDING, IO_DONE };
+
+/* The in-memory transport of http_test connections (src/testing.c). */
+static int  mem_fill(struct conn* c);
+static int  mem_flush(struct conn* c);
+static void mem_closed(struct conn* c);
+static void mem_shutdown(struct conn* c);
+static void mem_write(struct conn* c, const void* p, size_t n);
 
 /* Windows: the kernel owns part of `in` while a read is posted or its result
    hasn't been taken, and part of the output buffers while a write is. */

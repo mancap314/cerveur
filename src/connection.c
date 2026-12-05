@@ -350,7 +350,8 @@ static int conn_run(struct conn* c) {
                response. Stop sending, discard input for up to linger_ms
                (bounded by LINGER_MAX bytes), then close. */
             if (c->linger && !c->eof) {
-                shutdown(c->fd, SHUT_WR);
+                if (c->mem) mem_shutdown(c);
+                else shutdown(c->fd, SHUT_WR);
                 timer_arm(c, c->r->now + g_cfg.linger_ms);
                 set_interest(c, EPOLLIN);
                 c->lingered = 0;
@@ -380,15 +381,19 @@ static int conn_run(struct conn* c) {
             /* Shutdown or timeout: tell the peer we're going away (best effort;
                only when no frame is half-sent, or this would corrupt it). */
             static const uint8_t going_away[] = {0x88, 2, 1001 >> 8, 1001 & 0xFF};
-            if (sock_send(c->fd, going_away, sizeof going_away) < 0) { /* peer gone */ }
+            if (c->mem) mem_write(c, going_away, sizeof going_away);
+            else if (sock_send(c->fd, going_away, sizeof going_away) < 0) { /* peer gone */ }
         }
         heap_remove(c->r, c);
         dlink_remove(&c->link);
         MADD(c->r->closed, 1);
         ipt_conn_release(c->ipt);
         c->ipt = IPT_UNTRACKED;
-        if (c->reset) sock_set_reset(c->fd);
-        sock_close_polled(c->r->ep, c->fd);
+        if (c->mem) mem_closed(c);
+        else {
+            if (c->reset) sock_set_reset(c->fd);
+            sock_close_polled(c->r->ep, c->fd);
+        }
         if (!io_busy(c)) conn_free_buffers(c);  /* else once its operations complete */
         atomic_fetch_sub_explicit(&c->r->active, 1, memory_order_relaxed);
     }

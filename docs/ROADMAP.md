@@ -373,9 +373,9 @@ get a bug with this library.
 |---|---|---|
 | 0.2 | [PLAN.md](PLAN.md) | Limits, hooks, logging and metrics |
 | 0.3 | S1, S2, S3, S4, S5, O1, O2 (signed releases) | Security hardening, reproducible builds |
-| 0.4 | P1, P2, P3, P6, D4 | Linux performance, smaller footprint, test client |
-| 0.5 | F1, P5, D1, D3 | Static files, helpers, safer handlers |
-| 0.6 | F2, D2, F7, S6 | HTTP client, waiting hooks, zero-downtime operations |
+| 0.4 | D4, D1, D3, F1, F7, F2 | Usability: test client, helpers (JSON, cookies, query and forms), safer handlers, static files, zero-downtime reload, HTTP client |
+| 0.5 | P1, P2, P3, P5, P6 | Linux performance, smaller footprint |
+| 0.6 | D2, S6 | Waiting hooks, request IDs across services |
 | 0.7 | F4, F5, F8 | Optional TLS, compression, macOS/FreeBSD/MSVC |
 | 1.0 | O2 (API promise), O3, D5, the rest of S3 | Stable API, documentation |
 | Later | F3, P4, F6 | Reverse proxy, io_uring, HTTP/2: only if users need them |

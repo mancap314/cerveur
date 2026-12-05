@@ -28,6 +28,7 @@
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
  *   src/eventloop.c   listener, IOCP (Windows) / epoll (Linux) event loops
  *   src/sandbox.c     Linux hardening: --user/--group, no_new_privs, seccomp
+ *   src/testing.c     testing without sockets: http_test_* (in-memory connections)
  *   src/demo.c        the demo routes
  *   src/main.c        command line, http_server_main()
  *
@@ -282,5 +283,6 @@ struct http_task { HTTP_TASK; };
 #include "src/reactor.c"
 #include "src/eventloop.c"
 #include "src/sandbox.c"
+#include "src/testing.c"
 #include "src/demo.c"
 #include "src/main.c"

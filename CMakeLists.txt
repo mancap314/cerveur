@@ -17,6 +17,7 @@ project(cerveur VERSION 0.3.0 LANGUAGES C)
 option(CERVEUR_BUILD_SHARED "Build the shared library" ON)
 option(CERVEUR_BUILD_STATIC "Build the static library" ON)
 option(CERVEUR_BUILD_DEMO "Build the demo server (cerveur-demo)" ON)
+option(CERVEUR_TESTS "Build the C tests (ctest)" ON)
 option(CERVEUR_HARDENING "Hardened compiler and linker flags (release builds; see README)" ON)
 
 include(GNUInstallDirs)
@@ -108,6 +109,15 @@ if(CERVEUR_BUILD_DEMO)
   add_executable(cerveur-demo server.c ${LLHTTP_SOURCES})
   cerveur_target_setup(cerveur-demo)
   install(TARGETS cerveur-demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+# The C tests (in-process test client): ctest
+if(CERVEUR_TESTS)
+  enable_testing()
+  add_executable(cerveur-test-unit tests/test_unit.c)
+  target_link_libraries(cerveur-test-unit PRIVATE ${CERVEUR_DEFAULT_LIB})
+  target_compile_options(cerveur-test-unit PRIVATE ${CERVEUR_WARNINGS})
+  add_test(NAME unit COMMAND cerveur-test-unit)
 endif()
 
 # ---- install: libraries, headers, CMake package, pkg-config ----

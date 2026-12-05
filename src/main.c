@@ -355,7 +355,9 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
 /* Running the server                                                       */
 /* ======================================================================== */
 
-int http_server_run(const http_server_config* cfg, const http_route* routes) {
+/* What http_server_run() and http_test_start() share: check and install the
+   settings and the routes, and set up the parser. 0, or an exit status. */
+static int app_setup(const http_server_config* cfg, const http_route* routes) {
     if (!config_check(cfg)) return 2;
     g_cfg = *cfg;               /* from here on read-only, shared by every thread */
     g_after_hooks = hooks_have_after(g_cfg.hooks);
@@ -374,6 +376,35 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
        the addresses it connects from, not all of 127/8: anything in the
        trusted set may also vouch for X-Forwarded-For entries. */
     if (g_cfg.proxy_protocol && g_ntrusted == 0) parse_trusted("127.0.0.1,::1", true);
+    rate_init();
+    tsc_calibrate();
+
+    llhttp_settings_init(&g_parser_settings);
+    g_parser_settings.on_url = on_url;
+    g_parser_settings.on_header_field = on_header_field;
+    g_parser_settings.on_header_value = on_header_value;
+    g_parser_settings.on_headers_complete = on_headers_complete;
+    g_parser_settings.on_body = on_body;
+    g_parser_settings.on_message_complete = on_message_complete;
+    g_parser_settings.on_chunk_extension_name = on_chunk_ext;
+    g_parser_settings.on_chunk_extension_value = on_chunk_ext;
+    {   /* None of llhttp's lenient modes (each relaxes a framing rule that
+           request smuggling relies on) may ever be on. */
+        llhttp_t probe;
+        llhttp_init(&probe, HTTP_REQUEST, &g_parser_settings);
+        if (probe.lenient_flags != 0) {
+            fprintf(stderr, "llhttp starts with lenient flags 0x%x: refusing to run\n", (unsigned)probe.lenient_flags);
+            return 1;
+        }
+    }
+    g_routes = routes;
+    return 0;
+}
+
+int http_server_run(const http_server_config* cfg, const http_route* routes) {
+    if (g_reactors) { fprintf(stderr, "a server or a test is already running in this process\n"); return 1; }
+    int rc = app_setup(cfg, routes);
+    if (rc) return rc;
 
 #ifdef _WIN32
     WSADATA wsa;
@@ -406,30 +437,8 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     if (!g_cfg.max_connections) g_cfg.max_connections = 65536;
 #endif
     if (ipt_needed(routes) && !ipt_init()) { fprintf(stderr, "out of memory\n"); return 1; }
-    rate_init();
-    tsc_calibrate();
 
     stop_signals_init();        /* before starting threads, so they inherit the signal mask */
-
-    llhttp_settings_init(&g_parser_settings);
-    g_parser_settings.on_url = on_url;
-    g_parser_settings.on_header_field = on_header_field;
-    g_parser_settings.on_header_value = on_header_value;
-    g_parser_settings.on_headers_complete = on_headers_complete;
-    g_parser_settings.on_body = on_body;
-    g_parser_settings.on_message_complete = on_message_complete;
-    g_parser_settings.on_chunk_extension_name = on_chunk_ext;
-    g_parser_settings.on_chunk_extension_value = on_chunk_ext;
-    {   /* None of llhttp's lenient modes (each relaxes a framing rule that
-           request smuggling relies on) may ever be on. */
-        llhttp_t probe;
-        llhttp_init(&probe, HTTP_REQUEST, &g_parser_settings);
-        if (probe.lenient_flags != 0) {
-            fprintf(stderr, "llhttp starts with lenient flags 0x%x: refusing to run\n", (unsigned)probe.lenient_flags);
-            return 1;
-        }
-    }
-    g_routes = routes;
 
     g_nreactors = nthreads;
     g_reactors = calloc((size_t)nthreads, sizeof *g_reactors);

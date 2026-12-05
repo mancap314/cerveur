@@ -290,6 +290,7 @@ static int fill(struct conn* c) {
         c->in_off = 0;
     }
     if (c->in_len == c->in_cap) return 0;
+    if (__builtin_expect(c->mem != NULL, 0)) return mem_fill(c);
 #ifdef _WIN32
     rd_post(c, false);
     return c->rd.state == IO_DONE ? rd_take(c) : 0;
@@ -965,6 +966,7 @@ static int wr_take(struct conn* c) {
 static int flush(struct conn* c) {
     http_ctx* x = c->x;
     if (!x) return 1;
+    if (__builtin_expect(c->mem != NULL, 0)) return mem_flush(c);
     for (;;) {
         if (c->wr.state == IO_PENDING) return 0;
         if (c->wr.state == IO_DONE && wr_take(c) < 0) return -1;
@@ -1035,6 +1037,7 @@ static int send_from(struct conn* c, const char* buf, size_t len, size_t* off) {
 static int flush(struct conn* c) {
     http_ctx* x = c->x;
     if (!x) return 1;
+    if (__builtin_expect(c->mem != NULL, 0)) return mem_flush(c);
     close_chunk(x);
     size_t off = (size_t)x->out_off;
     int r = send_from(c, x->out, (size_t)x->out_len, &off);

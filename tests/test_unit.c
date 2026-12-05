@@ -1,0 +1,415 @@
+/*
+ * tests/test_unit.c - the server's own tests in C, through the in-process
+ * test client (http_test_*: no sockets, a fake clock).
+ * SPDX-License-Identifier: MIT
+ *
+ *   gcc -std=gnu11 -O1 -Wall -Wextra -pthread -Illhttp/include -DSERVER_NO_MAIN \
+ *       server.c tests/test_unit.c llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c \
+ *       -o test_unit [-lws2_32]
+ *   ./test_unit                  (exit status 1 if a check fails)
+ */
+#include "../server.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_checks, g_failed;
+#define CHECK(cond) do { ++g_checks; if (!(cond)) { ++g_failed; \
+    fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define CHECK_STR(s, lit) CHECK(http_str_eq((s), (lit)))
+
+static bool str_has(http_str s, const char* needle) {
+    size_t n = strlen(needle);
+    for (size_t i = 0; i + n <= s.len; ++i)
+        if (memcmp(s.ptr + i, needle, n) == 0) return true;
+    return false;
+}
+
+/* ---- The application under test ---- */
+
+static void h_hello(http_ctx* x) {
+    http_str name = http_param(x, "name");
+    http_respondf(x, 200, "text/plain", "hello %.*s", (int)name.len, name.ptr);
+}
+
+static void h_echo_body(http_ctx* x) {
+    http_str b = http_body(x);
+    http_set_header(x, "X-Length", "set");
+    http_respond(x, 200, "application/octet-stream", b.ptr, b.len);
+}
+
+static void h_whoami(http_ctx* x) {
+    http_respondf(x, 200, "text/plain", "%s %s", http_client_ip(x), http_scheme(x));
+}
+
+struct lines_task { HTTP_TASK; long i; };
+static int s_lines(void* p) {
+    struct lines_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_start(x, 200, "text/plain");
+        for (t->i = 1; t->i <= 3; ++t->i)
+            cco_await(http_sendf(x, "line %ld\n", t->i));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+
+/* answers after a second on the handler's timer */
+struct later_task { HTTP_TASK; http_timer tm; };
+static int s_later(void* p) {
+    struct later_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_sleep(x, &t->tm, 1000);
+        http_respond(x, 200, "text/plain", "later", 5);
+    }
+    return cco_DONE;
+}
+
+/* server-sent events, one every 500 ms */
+struct ticks_task { HTTP_TASK; http_timer tm; long i; };
+static int s_ticks(void* p) {
+    struct ticks_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_start(x, 200, "text/event-stream");
+        for (t->i = 1; t->i <= 3; ++t->i) {
+            cco_await(http_sendf(x, "data: %ld\n\n", t->i));
+            if (t->i < 3) http_sleep(x, &t->tm, 500);
+        }
+        http_end(x);
+    }
+    return cco_DONE;
+}
+
+/* streaming upload: counts the body's bytes */
+struct count_task { HTTP_TASK; size_t n; };
+static int s_count(void* p) {
+    struct count_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        for (;;) {
+            cco_await(http_body_ready(x));
+            if (http_body_done(x)) break;
+            t->n += http_body_take(x).len;
+        }
+        http_respondf(x, 200, "text/plain", "%zu", t->n);
+    }
+    return cco_DONE;
+}
+
+/* a blocking job (runs inline under http_test) */
+struct job_task { HTTP_TASK; http_job job; int v; };
+static void job_fn(void* arg) { ((struct job_task*)arg)->v = 42; }
+static int s_job(void* p) {
+    struct job_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_blocking(x, &t->job, job_fn, t);
+        http_respondf(x, 200, "text/plain", "%d", t->v);
+    }
+    return cco_DONE;
+}
+
+struct wsecho_task { HTTP_TASK; ws_message m; };
+static int ws_echo(void* p) {
+    struct wsecho_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        for (;;) {
+            cco_await(ws_recv_ready(x));
+            if (ws_closed(x)) break;
+            t->m = ws_recv(x);
+            cco_await(ws_send(x, t->m.opcode, t->m.data, t->m.len));
+        }
+    }
+    return cco_DONE;
+}
+
+/* pub/sub: a feed of a topic, and publishing to it */
+struct feed_task { HTTP_TASK; ps_message m; };
+static int s_feed(void* p) {
+    struct feed_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        if (!ps_subscribe(x, "news")) { http_respond(x, 503, "text/plain", "", 0); cco_return; }
+        http_start(x, 200, "text/event-stream");
+        cco_await(http_sendf(x, ": ok\n\n"));
+        for (;;) {
+            cco_await(ps_ready(x));
+            t->m = ps_recv(x);
+            cco_await(http_sendf(x, "data: %.*s\n\n", (int)t->m.len, t->m.data));
+        }
+    }
+    return cco_DONE;
+}
+static void h_publish(http_ctx* x) {
+    http_str b = http_body(x);
+    int n = ps_publish("news", 1, b.ptr, b.len);
+    http_respondf(x, 200, "text/plain", "%d", n);
+}
+
+static http_hook_result guard_before(http_ctx* x) {
+    if (!http_header_get(x, "x-key").ptr) {
+        http_respond(x, 403, "text/plain", "no key\n", 7);
+        return HTTP_DONE;
+    }
+    return HTTP_NEXT;
+}
+static const http_hooks guard = {guard_before, NULL, NULL, NULL};
+static const http_hooks* const guard_list[] = {&guard, NULL};
+
+static void h_secret(http_ctx* x) { http_respond(x, 200, "text/plain", "secret", 6); }
+static const http_route admin_routes[] = {
+    {"GET", "/secret", .handle = h_secret},
+    {0},
+};
+
+static void h_bad_header(http_ctx* x) {
+    http_set_header(x, "X-Evil", "a\r\nSet-Cookie: x=1");
+    http_respond(x, 200, "text/plain", "no", 2);
+}
+
+static const http_route routes[] = {
+    {"GET",  "/hello/:name", .handle = h_hello},
+    {"POST", "/echo",        .handle = h_echo_body, .body_limit = 1024},
+    {"GET",  "/whoami",      .handle = h_whoami},
+    {"GET",  "/lines",       .stream = s_lines,  .task_size = sizeof(struct lines_task)},
+    {"GET",  "/later",       .stream = s_later,  .task_size = sizeof(struct later_task)},
+    {"GET",  "/ticks",       .stream = s_ticks,  .task_size = sizeof(struct ticks_task)},
+    {"POST", "/count",       .stream = s_count,  .task_size = sizeof(struct count_task)},
+    {"GET",  "/job",         .stream = s_job,    .task_size = sizeof(struct job_task)},
+    {"GET",  "/ws",          .websocket = ws_echo, .task_size = sizeof(struct wsecho_task)},
+    {"GET",  "/feed",        .stream = s_feed,   .task_size = sizeof(struct feed_task)},
+    {"POST", "/publish",     .handle = h_publish},
+    {"GET",  "/bad-header",  .handle = h_bad_header},
+    {.pattern = "/admin/", .group = admin_routes, .hooks = guard_list},
+    {0},
+};
+
+static http_test* start(void) {
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.trust_proxy = "10.0.0.0/8";
+    http_test* t = http_test_start(&cfg, routes);
+    if (!t) { fprintf(stderr, "http_test_start failed\n"); exit(2); }
+    return t;
+}
+
+/* ---- Tests ---- */
+
+static void test_basics(void) {
+    http_test* t = start();
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/hello/world", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "hello world");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/plain");
+    CHECK_STR(http_test_header(&res, "CONTENT-LENGTH"), "11");
+    CHECK(http_test_header(&res, "x-missing").ptr == NULL);
+
+    CHECK(http_test_request(t, "GET", "/nope", NULL, NULL, 0, &res) == 404);
+    CHECK(http_test_request(t, "DELETE", "/hello/x", NULL, NULL, 0, &res) == 405);
+    CHECK(http_test_header(&res, "allow").ptr != NULL);
+
+    CHECK(http_test_request(t, "POST", "/echo", "Content-Type: text/plain\r\n", "abc", 3, &res) == 200);
+    CHECK_STR(res.body, "abc");
+    CHECK_STR(http_test_header(&res, "x-length"), "set");
+
+    /* chunked request body */
+    CHECK(http_test_request(t, "POST", "/echo", "Transfer-Encoding: chunked\r\n",
+                            "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 20, &res) == 200);
+    CHECK_STR(res.body, "abcde");
+
+    char big[2000];
+    memset(big, 'a', sizeof big);
+    CHECK(http_test_request(t, "POST", "/echo", NULL, big, sizeof big, &res) == 413);
+
+    CHECK(http_test_request(t, "HEAD", "/hello/x", NULL, NULL, 0, &res) == 200);
+    CHECK(res.body.len == 0);
+    CHECK_STR(http_test_header(&res, "content-length"), "7");
+    CHECK(http_test_request(t, "GET", "/hello/again", NULL, NULL, 0, &res) == 200);   /* still in step */
+    CHECK_STR(res.body, "hello again");
+
+    /* Expect: 100-continue: the interim response is skipped */
+    CHECK(http_test_request(t, "POST", "/echo", "Expect: 100-continue\r\n", "xyz", 3, &res) == 200);
+    CHECK_STR(res.body, "xyz");
+    http_test_stop(t);
+}
+
+static void test_streaming(void) {
+    http_test* t = start();
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/lines", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "line 1\nline 2\nline 3\n");
+    CHECK_STR(http_test_header(&res, "transfer-encoding"), "chunked");
+
+    char body[5000];
+    memset(body, 'z', sizeof body);
+    CHECK(http_test_request(t, "POST", "/count", NULL, body, sizeof body, &res) == 200);
+    CHECK_STR(res.body, "5000");
+
+    CHECK(http_test_request(t, "GET", "/job", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "42");
+    http_test_stop(t);
+}
+
+static void test_clock(void) {
+    http_test* t = start();
+    http_test_response res;
+    /* a handler sleeping on its timer answers only when the clock moves */
+    http_test_conn* c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/later", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 999);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 1);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 200);
+    CHECK_STR(res.body, "later");
+
+    /* server-sent events: what arrived so far, then the rest */
+    http_test_send_request(c, "GET", "/ticks", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    CHECK(res.status == 200);
+    CHECK_STR(res.body, "data: 1\n\n");
+    http_test_advance(t, 500);
+    CHECK(http_test_next(c, &res) == 0);
+    CHECK_STR(res.body, "data: 1\n\ndata: 2\n\n");
+    http_test_advance(t, 500);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK_STR(res.body, "data: 1\n\ndata: 2\n\ndata: 3\n\n");
+
+    /* timeouts: a request head that doesn't finish, an idle keep-alive */
+    http_server_config cfg;
+    http_config_init(&cfg);
+    http_test_conn* slow = http_test_connect(t, NULL);
+    http_test_send(slow, "GET / HTTP/1.1\r\n", 16);
+    http_test_advance(t, cfg.header_timeout_ms - 1);
+    CHECK(!http_test_closed(slow));
+    http_test_advance(t, 1);
+    CHECK(http_test_closed(slow));
+    CHECK(!http_test_closed(c));                      /* still within keep-alive */
+    http_test_advance(t, cfg.keepalive_ms);
+    CHECK(http_test_closed(c));
+    http_test_stop(t);
+}
+
+static void test_connections(void) {
+    http_test* t = start();
+    http_test_response res;
+    /* pipelining: two requests at once, two responses in order */
+    http_test_conn* c = http_test_connect(t, "203.0.113.9");
+    http_test_send_request(c, "GET", "/hello/a", NULL, NULL, 0);
+    http_test_send_request(c, "GET", "/whoami", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK_STR(res.body, "hello a");
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK_STR(res.body, "203.0.113.9 http");
+    CHECK(http_test_next(c, &res) == 0);
+
+    /* a trusted proxy: X-Forwarded-For and -Proto count */
+    http_test_conn* p = http_test_connect(t, "10.1.2.3");
+    http_test_send_request(p, "GET", "/whoami", "X-Forwarded-For: 198.51.100.4\r\nX-Forwarded-Proto: https\r\n", NULL, 0);
+    CHECK(http_test_next(p, &res) == 1);
+    CHECK_STR(res.body, "198.51.100.4 https");
+
+    /* malformed request: 400, and the connection closes */
+    http_test_conn* bad = http_test_connect(t, NULL);
+    http_test_send(bad, "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", 76);
+    CHECK(http_test_next(bad, &res) == 1);
+    CHECK(res.status == 400);
+    CHECK(http_test_closed(bad));
+    CHECK(http_test_next(bad, &res) == -1);
+
+    /* the client closes mid-request */
+    http_test_conn* gone = http_test_connect(t, NULL);
+    http_test_send(gone, "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc", 57);
+    http_test_close(gone);
+    CHECK(http_test_closed(gone));
+
+    /* hooks: a group's before hook answers instead of the handler */
+    CHECK(http_test_request(t, "GET", "/admin/secret", NULL, NULL, 0, &res) == 403);
+    CHECK(http_test_request(t, "GET", "/admin/secret", "X-Key: 1\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "secret");
+
+    /* a header with CR LF from a handler: 500, not a split response */
+    CHECK(http_test_request(t, "GET", "/bad-header", NULL, NULL, 0, &res) == 500);
+    CHECK(http_test_header(&res, "set-cookie").ptr == NULL);
+    http_test_stop(t);
+}
+
+static void test_websocket(void) {
+    http_test* t = start();
+    http_test_response res;
+    http_test_conn* c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/ws", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 101);
+    CHECK_STR(http_test_header(&res, "sec-websocket-accept"), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    ws_message m;
+    CHECK(http_test_ws_recv(c, &m) == 0);
+    http_test_ws_send(c, 1, "hi there", 8);
+    CHECK(http_test_ws_recv(c, &m) == 1);
+    CHECK(m.opcode == 1 && m.len == 8 && memcmp(m.data, "hi there", 8) == 0);
+    char big[70000];
+    memset(big, 'b', sizeof big);
+    http_test_ws_send(c, 2, big, sizeof big);
+    CHECK(http_test_ws_recv(c, &m) == 1);
+    CHECK(m.opcode == 2 && m.len == sizeof big);
+    http_test_ws_send(c, 8, "\x03\xe8", 2);           /* close, 1000 */
+    CHECK(http_test_ws_recv(c, &m) == 1);
+    CHECK(m.opcode == 8);
+    CHECK(http_test_closed(c));
+    http_test_stop(t);
+}
+
+static void test_pubsub(void) {
+    http_test* t = start();
+    http_test_response res;
+    http_test_conn* a = http_test_connect(t, NULL);
+    http_test_conn* b = http_test_connect(t, NULL);
+    http_test_send_request(a, "GET", "/feed", NULL, NULL, 0);
+    http_test_send_request(b, "GET", "/feed", NULL, NULL, 0);
+    CHECK(http_test_next(a, &res) == 0);
+    CHECK_STR(res.body, ": ok\n\n");
+    CHECK(http_test_request(t, "POST", "/publish", NULL, "flash", 5, &res) == 200);
+    CHECK_STR(res.body, "2");
+    CHECK(http_test_next(a, &res) == 0);
+    CHECK_STR(res.body, ": ok\n\ndata: flash\n\n");
+    CHECK(http_test_next(b, &res) == 0);
+    CHECK(str_has(res.body, "data: flash"));
+    http_test_close(a);
+    CHECK(http_test_request(t, "POST", "/publish", NULL, "again", 5, &res) == 200);
+    CHECK_STR(res.body, "1");
+    http_test_stop(t);
+}
+
+static void test_metrics(void) {
+    http_test* t = start();
+    http_test_response res;
+    for (int i = 0; i < 3; ++i) http_test_request(t, "GET", "/hello/m", NULL, NULL, 0, &res);
+    static char buf[1 << 16];
+    size_t n = http_metrics_write(buf, sizeof buf);
+    http_str m = {buf, n};
+    CHECK(n > 0);
+    CHECK(str_has(m, "route=\"GET /hello/:name\""));
+    http_test_stop(t);
+}
+
+int main(void) {
+    struct { const char* name; void (*fn)(void); } tests[] = {
+        {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
+        {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
+        {"metrics", test_metrics},
+    };
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
+        int before = g_failed;
+        tests[i].fn();
+        printf("%s %s\n", g_failed == before ? "ok  " : "FAIL", tests[i].name);
+    }
+    printf("%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}

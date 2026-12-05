@@ -1001,6 +1001,17 @@ static void test_static(void) {
 static tsock g_up_lfd;
 static int g_up_port;
 static char g_up_last[4096];          /* the last request head (and body) the server got */
+static pthread_mutex_t g_up_mu = PTHREAD_MUTEX_INITIALIZER;   /* (sockets order it, but TSan can't see that) */
+static char g_up_big[200000];
+
+/* The last request, copied for the test thread. */
+static const char* up_last(void) {
+    static char copy[sizeof g_up_last];
+    pthread_mutex_lock(&g_up_mu);
+    memcpy(copy, g_up_last, sizeof copy);
+    pthread_mutex_unlock(&g_up_mu);
+    return copy;
+}
 
 static bool up_send(tsock s, const char* d, size_t n) {
     while (n) {
@@ -1036,7 +1047,11 @@ static void* up_conn(void* arg) {
             have += (size_t)n;
             buf[have] = 0;
         }
-        snprintf(g_up_last, sizeof g_up_last, "%.*s", (int)(hl + bl), buf);
+        char last[sizeof g_up_last];
+        snprintf(last, sizeof last, "%.*s", (int)(hl + bl), buf);
+        pthread_mutex_lock(&g_up_mu);
+        memcpy(g_up_last, last, sizeof last);
+        pthread_mutex_unlock(&g_up_mu);
         ++nreq;
         char path[256] = "";
         sscanf(buf, "%*s %255s", path);
@@ -1053,7 +1068,7 @@ static void* up_conn(void* arg) {
             if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")) goto out;
         } else if (!strcmp(path, "/echo")) {
             snprintf(out, sizeof out, "HTTP/1.1 201 Created\r\nContent-Length: %lu\r\n\r\n", (unsigned long)bl);
-            if (!up_send(s, out, strlen(out)) || !up_send(s, g_up_last + hl, bl)) goto out;
+            if (!up_send(s, out, strlen(out)) || !up_send(s, last + hl, bl)) goto out;
         } else if (!strcmp(path, "/chunked")) {
             if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")) goto out;
             if (!UP_LIT(s, "4\r\ndefg\r\n0\r\nX-Trailer: t\r\n\r\n")) goto out;
@@ -1068,9 +1083,7 @@ static void* up_conn(void* arg) {
             goto out;
         } else if (!strcmp(path, "/big")) {
             if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n")) goto out;
-            static char big[200000];
-            for (size_t i = 0; i < sizeof big; ++i) big[i] = (char)('a' + i % 26);
-            if (!up_send(s, big, sizeof big)) goto out;
+            if (!up_send(s, g_up_big, sizeof g_up_big)) goto out;
         } else if (!strcmp(path, "/bad")) {
             UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!");
             goto out;
@@ -1118,6 +1131,7 @@ static bool up_start(void) {
     WSADATA w;
     WSAStartup(MAKEWORD(2, 2), &w);
 #endif
+    for (size_t i = 0; i < sizeof g_up_big; ++i) g_up_big[i] = (char)('a' + i % 26);
     g_up_lfd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
@@ -1159,7 +1173,8 @@ static void test_client(void) {
     CHECK(!strcmp(g_clr.xtest, "req1"));
     char host[64];
     snprintf(host, sizeof host, "Host: 127.0.0.1:%d\r\n", g_up_port);
-    CHECK(strstr(g_up_last, "GET /hello HTTP/1.1\r\n") == g_up_last && strstr(g_up_last, host));
+    const char* last = up_last();
+    CHECK(strstr(last, "GET /hello HTTP/1.1\r\n") == last && strstr(last, host));
     /* the same connection again, from the pool */
     CHECK(client_run(t, (http_client_options){0}, "/hello?a=1") == 200);
     CHECK(!strcmp(g_clr.xtest, "req2"));
@@ -1171,10 +1186,11 @@ static void test_client(void) {
     CHECK(client_run(t, (http_client_options){.method = "POST", .headers = "Content-Type: text/plain\r\nX-A: 1\r\n",
                                               .body = "posted", .body_len = 6}, "/echo") == 201);
     CHECK(BODY_IS("posted"));
-    CHECK(strstr(g_up_last, "POST /echo HTTP/1.1\r\n") && strstr(g_up_last, "X-A: 1\r\n")
-          && strstr(g_up_last, "Content-Length: 6\r\n"));
+    last = up_last();
+    CHECK(strstr(last, "POST /echo HTTP/1.1\r\n") && strstr(last, "X-A: 1\r\n")
+          && strstr(last, "Content-Length: 6\r\n"));
     CHECK(client_run(t, (http_client_options){.method = "POST"}, "/echo") == 201);   /* empty body */
-    CHECK(strstr(g_up_last, "Content-Length: 0\r\n") != NULL);
+    CHECK(strstr(up_last(), "Content-Length: 0\r\n") != NULL);
     CHECK(client_run(t, (http_client_options){0}, "/chunked") == 200);
     CHECK(BODY_IS("abcdefg"));
     CHECK(client_run(t, (http_client_options){0}, "/early") == 200);

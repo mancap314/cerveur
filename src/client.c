@@ -11,6 +11,7 @@
  * Part of server.c, which includes the files in src/ in order; not compiled
  * on its own. SPDX-License-Identifier: MIT
  */
+#include <ctype.h>
 #ifndef _WIN32
 #include <netdb.h>
 #include <poll.h>
@@ -29,7 +30,7 @@ struct http_client {
     _Atomic int inflight;              /* 0 no job, 1 a job runs, 2 freed while it ran (the job frees) */
     /* the request */
     char host[256], key[272];          /* host name or address; "host:port" for the pool */
-    char port_s[8];
+    char port_s[12];
     char* req;                         /* request line, headers and body, ready to send */
     size_t req_len;
     bool idempotent, is_head, stream;

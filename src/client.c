@@ -92,7 +92,8 @@ static int cl_on_headers_complete(llhttp_t* p) {
     }
     if (c->status < 200) {         /* 103 Early Hints...: the real one follows */
         c->informational = true;
-        return 0;
+        return 1;               /* a 1xx has no body, whatever its headers say (llhttp
+                                   would read one for 102, 103, ...: found by fuzz_client) */
     }
     c->head_done = true;                                /* (later bytes aren't kept: headers point
                                                            into c->head, the body is copied) */
@@ -160,6 +161,7 @@ static int cl_execute(struct http_client* c, const char* d, size_t n) {
             c->nhdr = 0;
             c->in_value = false;
             c->status = 0;
+            c->body_len = 0;
             if (n == 0) return 0;
             continue;
         }

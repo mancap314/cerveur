@@ -136,7 +136,7 @@ The C tests try 38 traversal and naming tricks (`tests/test_unit.c`,
 A server a handler calls with `http_client_request()` is less trusted than
 the application: it may be compromised, or simply broken. Its responses are
 parsed by llhttp in strict mode (the same as requests; duplicate
-`Content-Length`, bad chunk sizes and a status below 100 are refused), into
+`Content-Length`, bad chunk sizes and a status below 100 are refused; a `1xx` never has a body), into
 a head of at most 16 KB and 64 headers and a body of at most `max_body`
 (8 MiB by default; pieces of up to 64 KB when streamed). Every step has a
 deadline (connect, and the whole exchange), so a server that stops answering

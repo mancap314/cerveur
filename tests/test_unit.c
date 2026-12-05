@@ -1075,6 +1075,9 @@ static void* up_conn(void* arg) {
         } else if (!strcmp(path, "/early")) {
             if (!UP_LIT(s, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n"
                            "HTTP/1.1 200 OK\r\nX-Test: final\r\nContent-Length: 2\r\n\r\nok")) goto out;
+        } else if (!strcmp(path, "/early-length")) {     /* a 1xx has no body, even with a length */
+            if (!UP_LIT(s, "HTTP/1.1 102 Processing\r\nContent-Length: 4\r\n\r\n"
+                           "HTTP/1.1 200 OK\r\nX-Test: final\r\nContent-Length: 2\r\n\r\nok")) goto out;
         } else if (!strcmp(path, "/close")) {
             UP_LIT(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil the end");
             goto out;
@@ -1194,6 +1197,8 @@ static void test_client(void) {
     CHECK(client_run(t, (http_client_options){0}, "/chunked") == 200);
     CHECK(BODY_IS("abcdefg"));
     CHECK(client_run(t, (http_client_options){0}, "/early") == 200);
+    CHECK(BODY_IS("ok") && !strcmp(g_clr.xtest, "final"));
+    CHECK(client_run(t, (http_client_options){0}, "/early-length") == 200);
     CHECK(BODY_IS("ok") && !strcmp(g_clr.xtest, "final"));
     CHECK(client_run(t, (http_client_options){0}, "/close") == 200);
     CHECK(BODY_IS("until the end"));

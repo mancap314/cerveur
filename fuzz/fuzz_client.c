@@ -113,6 +113,9 @@ static const fz_seed fuzz_seeds[] FZ_UNUSED = {
     FZ_SEED("\x08http://h/\0\0HTTP/1.1 000 OK\r\nContent-Length: 5\r\n\r\nhello"),
     FZ_SEED("\x10http://h/\0\0HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nked\r\n\r\n3\r\n"),
     FZ_SEED("\x02http://[]:99/x\0\0HTTP/1.1 200 OK\r\n\r\n"),
+    /* (found by CI: llhttp reads a body for a 1xx other than 100 and 101) */
+    FZ_SEED("\x11http://h/\0\0HTTP/1.1 119 X\r\nContent-Length: 06\r\n\r\n0\r.h\0\0"
+            "HTTP/1.1 200 OK\r\nContent-Length: 06\r\n\r\n"),
 };
 static const fz_seed fuzz_dict[] FZ_UNUSED = {
     FZ_SEED("HTTP/1.1 "), FZ_SEED("HTTP/1.0 "), FZ_SEED("\r\n"), FZ_SEED("\r\n\r\n"), FZ_SEED("Content-Length: "),

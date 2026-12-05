@@ -482,7 +482,8 @@ static int fetch(void* p) {
 - **The response:** `http_client_status()` (`0` if the request failed:
   `http_client_error()` says why: refused, timed out, invalid response,
   too large, ...), `http_client_header()`, `http_client_body()`. A `1xx`
-  response before the real one is skipped; trailers are ignored.
+  response before the real one is skipped (it never has a body, whatever
+  its headers say); trailers are ignored.
 - **Streaming the body:** with `.stream = true`, `http_client_done()` waits for
   the head only; then `cco_await(http_client_body_ready(x, c))` and
   `http_client_body_take(c)` give the body in pieces of up to 64 KB, until

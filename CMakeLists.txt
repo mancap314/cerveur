@@ -139,5 +139,9 @@ if(WIN32)
 else()
   set(CERVEUR_PC_LIBS_PRIVATE "-pthread")
 endif()
+# The .pc file finds the prefix from its own place (${pcfiledir}), so it stays
+# right with `cmake --install --prefix` and when the tree is moved
+file(RELATIVE_PATH CERVEUR_PC_PREFIX "/root/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/root")
+string(REGEX REPLACE "/$" "" CERVEUR_PC_PREFIX "${CERVEUR_PC_PREFIX}")
 configure_file(deploy/cerveur.pc.in ${CMAKE_CURRENT_BINARY_DIR}/cerveur.pc @ONLY)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cerveur.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)

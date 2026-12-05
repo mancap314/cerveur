@@ -340,7 +340,7 @@ static void h_stats(http_ctx* x) {
 static void h_big(http_ctx* x) {
     char buf[32];
     long kb = http_query(x, "kb", buf, sizeof buf) ? strtol(buf, NULL, 10) : 1024;
-    if (kb < 1 || kb > 256 * 1024) kb = 1024;
+    if (kb < 1 || kb > 256L * 1024) kb = 1024;
     char* body = malloc((size_t)kb * 1024);
     if (!body) { http_respond(x, 503, "text/plain", "no memory\n", 10); return; }
     memset(body, 'x', (size_t)kb * 1024);
@@ -382,7 +382,7 @@ static void h_sandbox_probe(http_ctx* x) {
 
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
-    int64_t end = now_ns() + WORK_US * 1000;
+    int64_t end = now_ns() + (int64_t)WORK_US * 1000;
     unsigned long v = 0;
     while (now_ns() < end) v = v * 6364136223846793005UL + 1442695040888963407UL;
     http_respondf(x, 200, "text/plain", "worked %dus on reactor%d (%lx)\n", WORK_US, x->c->r->id, v & 0xff);
@@ -520,7 +520,7 @@ static const http_route app_routes[] = {
     {"GET",  "/ws-test",      .handle = h_ws_test},
     {"GET",  "/ws/chat/:room",       .websocket = ws_chat, .task_size = sizeof(struct chat_task)},
     {"GET",  "/rooms/:room/events",  .stream = s_room_feed, .task_size = sizeof(struct feed_task)},
-    {"POST", "/rooms/:room",         .handle = h_room_post, .body_limit = 64 * 1024},
+    {"POST", "/rooms/:room",         .handle = h_room_post, .body_limit = (size_t)64 * 1024},
     {"GET",  "/chat",                .handle = h_chat_page},
     {"GET",  "/whoami",       .handle = h_whoami},
     {"GET",  "/stats",        .handle = h_stats},

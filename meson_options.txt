@@ -1,0 +1,3 @@
+option('hardening', type: 'boolean', value: true,
+       description: 'Hardened compiler and linker flags (stack protector, FORTIFY_SOURCE, RELRO, ...)')
+option('demo', type: 'boolean', value: true, description: 'Build and install the demo server (cerveur-demo)')

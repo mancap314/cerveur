@@ -202,9 +202,8 @@ static int conn_run(struct conn* c) {
                             if (feed(c) < 0) break;     /* malformed body: x->err set */
                             /* progress only if input was consumed or something
                                changed; a no-op parse must fall through to recv */
-                            if (c->in_len - c->in_off != before || x->chunk.len || x->msg_done)
-                                c->progress = true;
-                            else if (!c->eof && fill_body(c) != 0)
+                            if (c->in_len - c->in_off != before || x->chunk.len || x->msg_done
+                                || (!c->eof && fill_body(c) != 0))
                                 c->progress = true;
                         } else if (c->eof) {
                             cco_return;                 /* body truncated by the client */

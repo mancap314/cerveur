@@ -26,7 +26,7 @@ static void sha1(const uint8_t* data, size_t len, uint8_t out[20]) {
             else block[i] = 0;
         }
         uint32_t w[80];
-        for (int i = 0; i < 16; ++i)
+        for (size_t i = 0; i < 16; ++i)
             w[i] = (uint32_t)block[4*i] << 24 | (uint32_t)block[4*i+1] << 16 | (uint32_t)block[4*i+2] << 8 | block[4*i+3];
         for (int i = 16; i < 80; ++i) w[i] = rol32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
         uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4];
@@ -41,7 +41,7 @@ static void sha1(const uint8_t* data, size_t len, uint8_t out[20]) {
         }
         h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e;
     }
-    for (int i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < 5; ++i) {
         out[4*i] = (uint8_t)(h[i] >> 24); out[4*i+1] = (uint8_t)(h[i] >> 16);
         out[4*i+2] = (uint8_t)(h[i] >> 8); out[4*i+3] = (uint8_t)h[i];
     }

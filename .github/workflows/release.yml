@@ -1,0 +1,133 @@
+name: Release
+
+# On a version tag (v0.3.0, ...): build the library and the demo for Linux
+# (x86-64, ARM64) and Windows (x86-64) with the hardened flags, test them,
+# and publish them on the tag's GitHub release with SHA256SUMS, an SBOM and
+# Sigstore signatures (keyless, from this workflow's identity):
+#   - SHA256SUMS.sigstore.json: cosign bundle for SHA256SUMS
+#   - build provenance for every archive, in GitHub's attestation store
+# Verifying a download: see "Verifying a release" in the README.
+# Run by hand (workflow_dispatch), it does everything except publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: windows-x86_64
+            runner: windows-latest
+    defaults:
+      run:
+        shell: ${{ startsWith(matrix.target, 'windows') && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        if: startsWith(matrix.target, 'windows')
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja git curl zip
+      - name: Version
+        id: v
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-dev.${GITHUB_SHA::8}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          grep -q "project(cerveur VERSION ${v%%-*} " CMakeLists.txt || [ "${{ github.ref_type }}" != tag ] \
+              || { echo "the tag doesn't match the version in CMakeLists.txt"; exit 1; }
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          python -m pip install websockets
+          if [ "${{ runner.os }}" = Linux ]; then sudo apt-get install -y -q ninja-build; fi
+      - name: Build (Release, hardened)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCERVEUR_HARDENING=ON
+          cmake --build build
+          cmake --install build --prefix "$PWD/stage"
+      - name: Test the demo that ships
+        run: |
+          ./stage/bin/cerveur-demo --bind=:: 18080 2 > demo.log 2>&1 &
+          sleep 1
+          python test_http.py 18080
+          python test_smuggling.py 18080
+          kill %1 || true
+      - name: Package
+        run: |
+          name="cerveur-${{ steps.v.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp -r stage/* "dist/$name/"
+          cp README.md CHANGELOG.md SECURITY.md LICENSE "dist/$name/"
+          mkdir -p "dist/$name/share/cerveur" && cp deploy/cerveur.service "dist/$name/share/cerveur/"
+          cd dist
+          if [ "${{ runner.os }}" = Windows ]; then zip -qr "$name.zip" "$name"; else tar -czf "$name.tar.gz" "$name"; fi
+          rm -rf "$name"
+          ls -l
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Checksums, SBOM, signatures, release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write          # the release and its files
+      id-token: write          # Sigstore: sign with this workflow's identity
+      attestations: write      # build provenance
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Source archive, SBOM and checksums
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-dev.${GITHUB_SHA::8}"; fi
+          git archive --format=tar.gz --prefix="cerveur-$v/" -o "dist/cerveur-$v-source.tar.gz" HEAD
+          python3 deploy/sbom.py "$v" > "dist/cerveur-$v.spdx.json"
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign SHA256SUMS (Sigstore, keyless)
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Check the signature
+        run: |
+          cosign verify-blob --bundle dist/SHA256SUMS.sigstore.json \
+              --certificate-identity-regexp "^https://github.com/${{ github.repository }}/.github/workflows/release.yml@" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com dist/SHA256SUMS
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.spdx.json
+      - name: Publish on the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 \
+              || gh release create "$GITHUB_REF_NAME" --title "cerveur ${GITHUB_REF_NAME#v}" --notes "See CHANGELOG.md." --verify-tag
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type != 'tag'
+        with:
+          name: release-dry-run
+          path: dist/*

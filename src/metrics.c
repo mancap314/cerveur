@@ -361,7 +361,7 @@ static void admin_serve(sock_t s) {
     }
     if (!strstr(req, "\r\n\r\n")) { admin_send(s, 431, "Request Header Fields Too Large", "text/plain", "", 0); return; }
     if (strncmp(req, "GET /metrics ", 13) == 0 || strncmp(req, "GET /metrics?", 13) == 0) {
-        size_t cap = 64 * 1024;
+        size_t cap = (size_t)64 * 1024;
         for (;;) {
             char* buf = malloc(cap);
             if (!buf) break;

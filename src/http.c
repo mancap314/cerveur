@@ -46,15 +46,23 @@ static int on_header_value(llhttp_t* p, const char* at, size_t n) {
     if (x->hstate != 2) {
         h->value = (http_str){x->arena + x->arena_len, 0};
         x->hstate = 2;
-        if (h->name.len == 10 && strncasecmp(h->name.ptr, "user-agent", 10) == 0)
-            x->ua_hdr = x->nheaders;            /* (for the access log: no search later) */
-        else if (h->name.len == 4 && x->nhost < 255) {
-            uint32_t w, host;                   /* "host" in any case, as one word (the name's
-                                                   bytes are token characters: OR 0x20 only
-                                                   lowercases letters) */
+        /* Headers the server itself reads, noted as they arrive (no search later) */
+        switch (h->name.len) {
+        case 4: {                               /* Host: counted (exactly one in HTTP/1.1) */
+            uint32_t w, host;                   /* compared as one word in any case: the name's
+                                                   bytes are token characters, so OR 0x20 only
+                                                   lowercases letters */
             memcpy(&w, h->name.ptr, 4);
             memcpy(&host, "host", 4);
-            if ((w | 0x20202020u) == host) ++x->nhost;
+            if ((w | 0x20202020u) == host && x->nhost < 255) ++x->nhost;
+            break;
+        }
+        case 6:                                 /* Expect (100-continue) */
+            if (!x->expect_hdr && strncasecmp(h->name.ptr, "expect", 6) == 0) x->expect_hdr = x->nheaders;
+            break;
+        case 10:                                /* User-Agent (the access log) */
+            if (strncasecmp(h->name.ptr, "user-agent", 10) == 0) x->ua_hdr = x->nheaders;
+            break;
         }
     }
     if (arena_append(x, at, n) < 0) return -1;
@@ -70,7 +78,8 @@ static int on_headers_complete(llhttp_t* p) {
     x->version_minor = llhttp_get_http_minor(p);
     /* RFC 9112 3.2: an HTTP/1.1 request has exactly one Host, and none has
        two (a proxy and the server could each pick a different one). */
-    if (x->nhost > 1 || (x->nhost == 0 && (x->version_major > 1 || x->version_minor >= 1))) {
+    if (__builtin_expect(x->nhost != 1, 0) &&
+        (x->nhost > 1 || x->version_major > 1 || x->version_minor >= 1)) {
         x->err = 400;
         return -1;
     }
@@ -82,8 +91,10 @@ static int on_headers_complete(llhttp_t* p) {
     x->chunked = (p->flags & F_CHUNKED) != 0;
     x->keep_alive = llhttp_should_keep_alive(p);
     x->is_head = http_str_eq(x->method, "HEAD");
-    http_str ex = http_header_get(x, "expect");
-    x->expect_continue = ex.len == 12 && strncasecmp(ex.ptr, "100-continue", 12) == 0;
+    if (x->expect_hdr) {
+        http_str ex = x->headers[x->expect_hdr - 1].value;
+        x->expect_continue = ex.len == 12 && strncasecmp(ex.ptr, "100-continue", 12) == 0;
+    }
     x->head_done = true;
     return HPE_PAUSED;          /* stop here: route before touching the body */
 }
@@ -439,21 +450,32 @@ static void hb_str(head_buf* b, const char* s) { hb_put(b, s, strlen(s)); }
 /* A header value from a handler (the content type). False if it holds a
    control character other than tab: a CR or LF would end the header or the
    head. Checked 8 bytes at a time (a byte below 0x20 sets its top bit in
-   (w - 0x20..) & ~w, and DEL in the same test on w ^ 0x7F..); only a word
-   that may hold one is checked byte by byte (tab is allowed). */
+   (w - 0x20..) & ~w, and DEL in the same test on w ^ 0x7F..), the last word
+   overlapping the one before; only if one may hold such a byte, byte by byte
+   (tab is allowed). */
+static inline bool word_has_ctl(uint64_t w) {
+    uint64_t del = w ^ 0x7F7F7F7F7F7F7F7Full;                    /* (DEL bytes become 0) */
+    return ((((w - 0x2020202020202020ull) & ~w) | ((del - 0x0101010101010101ull) & ~del))
+            & 0x8080808080808080ull) != 0;
+}
 static bool hb_value(head_buf* b, const char* s) {
-    size_t n = strlen(s), i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        memcpy(&w, s + i, 8);
-        uint64_t del = w ^ 0x7F7F7F7F7F7F7F7Full;                /* (DEL bytes become 0) */
-        if (__builtin_expect((((w - 0x2020202020202020ull) & ~w) | ((del - 0x0101010101010101ull) & ~del))
-                             & 0x8080808080808080ull, 0)) break;
+    size_t n = strlen(s);
+    bool maybe = false;
+    uint64_t w;
+    if (n >= 8) {
+        for (size_t i = 0; i + 8 < n; i += 8) { memcpy(&w, s + i, 8); maybe |= word_has_ctl(w); }
+        memcpy(&w, s + n - 8, 8);
+        maybe |= word_has_ctl(w);
+    } else {
+        w = 0x4141414141414141ull;              /* ('A' where there are no bytes) */
+        memcpy(&w, s, n);
+        maybe = word_has_ctl(w);
     }
-    for (; i < n; ++i) {
-        unsigned char ch = (unsigned char)s[i];
-        if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return false;
-    }
+    if (__builtin_expect(maybe, 0))
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char ch = (unsigned char)s[i];
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return false;
+        }
     hb_put(b, s, n);
     return true;
 }
@@ -510,7 +532,7 @@ static char* dec32_back(char* end, uint32_t w) {
         *--d = pairs[p + 1];
         *--d = pairs[p];
     }
-    if (w >= 10) { *--d = pairs[w * 2 + 1]; *--d = pairs[w * 2]; }
+    if (w >= 10) { *--d = pairs[(size_t)w * 2 + 1]; *--d = pairs[(size_t)w * 2]; }
     else *--d = (char)('0' + w);
     return d;
 }

@@ -7,6 +7,7 @@ Checks: >
   cert-*,
   clang-analyzer-*,
   -bugprone-easily-swappable-parameters,
+  -bugprone-suspicious-include,
   -bugprone-narrowing-conversions,
   -bugprone-reserved-identifier,
   -bugprone-assignment-in-if-condition,
@@ -19,4 +20,7 @@ Checks: >
   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   -clang-analyzer-optin.performance.Padding
 HeaderFilterRegex: '(src/|server\.h)'
+CheckOptions:
+  # `p = malloc(n * sizeof *p)` for an array of pointers is the idiom, not a mistake
+  bugprone-sizeof-expression.WarnOnSizeOfPointerToAggregate: false
 FormatStyle: none

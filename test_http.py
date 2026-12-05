@@ -132,12 +132,16 @@ check("HTTP/1.0 keep-alive honored, then closed", h.get("connection") == "keep-a
 c = Conn(); c.send(b"GARBAGE\r\n\r\n"); st, h, b = c.response(); check("malformed request -> 400 + close", st == 400 and c.closed())
 c = Conn(); c.send(b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 9000 + b"\r\n\r\n"); st, h, b = c.response()
 check("oversized headers -> 431", st == 431)
+_, (st, h, b) = req("GET", "/set-header?ctype=text/plain;%20charset=utf-8")
+check("a handler's content type from the query is sent", st == 200 and h.get("content-type") == "text/plain; charset=utf-8", h)
 _, (st, h, b) = req("GET", "/set-header?value=plain%09value")
 check("a handler's header from the query (with a tab) is sent", st == 200 and h.get("x-echo") == "plain\tvalue", h)
 for q, what in [("value=a%0d%0aX-Injected:%201", "CR LF in a value"), ("value=a%0aX-Injected:%201", "LF in a value"),
                 ("value=a%0d", "CR in a value"), ("value=a%7fb", "DEL in a value"),
                 ("name=X-A%0d%0aX-Injected&value=1", "CR LF in a name"), ("name=X%20A&value=1", "a space in a name"),
-                ("name=&value=1", "an empty name"), ("ctype=text/plain%0d%0aX-Injected:%201", "CR LF in the content type")]:
+                ("name=&value=1", "an empty name"), ("ctype=text/plain%0d%0aX-Injected:%201", "CR LF in the content type"),
+                ("ctype=a%0d", "CR in a short content type"), ("ctype=text/plain;%20charset=utf-8%0a", "LF at the end of a long content type"),
+                ("ctype=text/html%7f", "DEL in a content type")]:
     c, (st, h, b) = req("GET", "/set-header?" + q)
     check(f"response splitting: {what} -> 500, no injected header", st == 500 and "x-injected" not in h and c.closed(), (st, h))
 c = Conn(); c.send(b"POST /count HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZZZ\r\n")

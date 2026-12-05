@@ -186,6 +186,78 @@ jobs:
           name: scan-build-report
           path: scan-report
 
+  build-systems:
+    # CMake and Meson: build, install, then a program built against the
+    # installed library (find_package, pkg-config; shared and static) answers.
+    name: Build systems (${{ matrix.os }})
+    runs-on: ${{ matrix.os == 'windows' && 'windows-latest' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        if: matrix.os == 'windows'
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          install: >-
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf git curl
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          python -m pip install websockets meson
+          if [ "${{ matrix.os }}" = linux ]; then sudo apt-get install -y -q ninja-build pkg-config; fi
+      - name: CMake build and install
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          cmake --install build --prefix "$PWD/prefix"
+          find prefix -type f | sort
+      - name: The CMake demo passes the HTTP tests
+        run: |
+          ./build/cerveur-demo --bind=:: 18970 2 > demo.log 2>&1 &
+          sleep 1
+          python test_http.py 18970
+          kill %1 || true
+      - name: A program using the installed library (find_package; pkg-config, shared and static)
+        run: |
+          export PATH="$PWD/prefix/bin:$PATH" LD_LIBRARY_PATH="$PWD/prefix/lib"
+          export PKG_CONFIG_PATH="$PWD/prefix/lib/pkgconfig"
+          cmake -S deploy/consumer -B consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/prefix"
+          cmake --build consumer
+          gcc -O2 deploy/consumer/app.c $(pkg-config --cflags --libs cerveur) -o app_pc
+          gcc -O2 deploy/consumer/app.c $(pkg-config --cflags cerveur) -L"$PWD/prefix/lib"               -l:libcerveur.a $(pkg-config --libs-only-other --static cerveur)               $([ "${{ matrix.os }}" = windows ] && echo -lws2_32) -o app_static
+          port=18980
+          for app in consumer/app app_pc app_static; do
+            ./$app --bind=127.0.0.1 $port 1 > app.log 2>&1 &
+            pid=$!
+            for _ in $(seq 50); do curl -sf 127.0.0.1:$port/hello/x > /dev/null && break; sleep 0.1; done
+            test "$(curl -s 127.0.0.1:$port/hello/world)" = "Hello, world!" || { cat app.log; exit 1; }
+            echo "$app: ok"
+            kill $pid; port=$((port + 1))
+          done
+      - name: Meson build and install, and the same program through pkg-config
+        if: matrix.os == 'linux'
+        run: |
+          meson setup mbuild --prefix "$PWD/mprefix" --libdir lib
+          meson compile -C mbuild
+          meson install -C mbuild
+          export PKG_CONFIG_PATH="$PWD/mprefix/lib/pkgconfig" LD_LIBRARY_PATH="$PWD/mprefix/lib"
+          gcc -O2 deploy/consumer/app.c $(pkg-config --cflags --libs cerveur) -o app_meson
+          ./app_meson --bind=127.0.0.1 18990 1 &
+          for _ in $(seq 50); do curl -sf 127.0.0.1:18990/hello/x > /dev/null && break; sleep 0.1; done
+          test "$(curl -s 127.0.0.1:18990/hello/meson)" = "Hello, meson!"
+          kill %1
+
   perf-gate:
     # Instructions and system calls per request, compared with bench/reference.json
     # (recorded with this runner image's gcc: update it with --update when the

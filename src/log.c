@@ -25,8 +25,8 @@
  * Threads other than reactors (startup, the admin listener) write directly.
  */
 enum { LOG_ACCESS, LOG_ERROR, LOG_NCHAN };
-#define LOG_BUF       (64 * 1024)
-#define LOG_LINE_MAX  8192         /* room reserved for one line */
+#define LOG_BUF       ((size_t)64 * 1024)
+#define LOG_LINE_MAX  ((size_t)8192)       /* room reserved for one line */
 #define LOG_FLUSH_MS  100
 #define LOG_RL_MAX    10           /* same message, per reactor, per second */
 
@@ -330,9 +330,9 @@ static void lo_esc(log_out* o, const char* s, size_t n, size_t max, bool json) {
         if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; en = 2; }
         else if (c >= 0x20 && c < 0x7F) { e[0] = (char)c; en = 1; }
         else if (json && seq == 1) {            /* control character */
-            memcpy(e, "\\u00", 4); e[4] = hex[c >> 4]; e[5] = hex[c & 15]; en = 6;
+            memcpy(e, "\\u00", 4); e[4] = hex[c >> 4]; e[5] = hex[c & 15]; en = 6;   /* NOLINT(bugprone-not-null-terminated-result): e has a length */
         } else if (json) {                      /* invalid UTF-8 byte */
-            memcpy(e, "\\ufffd", 6); en = 6;
+            memcpy(e, "\\ufffd", 6); en = 6;     /* NOLINT(bugprone-not-null-terminated-result) */
         } else {
             e[0] = '\\'; e[1] = 'x'; e[2] = hex[c >> 4]; e[3] = hex[c & 15]; en = 4;
         }

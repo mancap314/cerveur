@@ -370,6 +370,7 @@ struct http_ctx {
     uint8_t locals_set;        /* which locals[] (below) hold a value */
     int ua_hdr;                /* the User-Agent header: headers[ua_hdr - 1]; 0: none */
     uint8_t nhost;             /* Host headers seen (HTTP/1.1 requires exactly one) */
+    int expect_hdr;            /* the (first) Expect header: headers[expect_hdr - 1]; 0: none */
     uint32_t chunk_ext;        /* bytes of chunk extensions so far (MAX_CHUNK_EXT) */
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */

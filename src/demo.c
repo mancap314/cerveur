@@ -94,7 +94,7 @@ static int s_numbers(void* p) {
     http_ctx* x = t->x;
     cco_async (t) {
         char buf[32];
-        t->n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 10;
+        t->n = http_query(x, "n", buf, sizeof buf) ? strtol(buf, NULL, 10) : 10;
         http_start(x, 200, "text/plain");
         for (t->i = 1; t->i <= t->n; ++t->i)
             cco_await(http_sendf(x, "line %ld\n", t->i));
@@ -132,8 +132,8 @@ static int s_events(void* p) {
     http_ctx* x = t->x;
     cco_async (t) {
         char buf[32];
-        t->n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 5;
-        t->ms = http_query(x, "ms", buf, sizeof buf) ? atol(buf) : 1000;
+        t->n = http_query(x, "n", buf, sizeof buf) ? strtol(buf, NULL, 10) : 5;
+        t->ms = http_query(x, "ms", buf, sizeof buf) ? strtol(buf, NULL, 10) : 1000;
         http_set_header(x, "Cache-Control", "no-cache");
         http_start(x, 200, "text/event-stream");
         for (t->i = 1; t->i <= t->n; ++t->i) {
@@ -160,7 +160,7 @@ static int s_blocking(void* p) {
     http_ctx* x = t->x;
     cco_async (t) {
         char buf[32];
-        t->ms = http_query(x, "ms", buf, sizeof buf) ? atol(buf) : 200;
+        t->ms = http_query(x, "ms", buf, sizeof buf) ? strtol(buf, NULL, 10) : 200;
         if (t->ms < 0 || t->ms > 10000) t->ms = 200;
         http_blocking(x, &t->job, slow_lookup, t);
         http_respondf(x, 200, "text/plain", "slept %ld ms on a %s thread\n",
@@ -339,7 +339,7 @@ static void h_stats(http_ctx* x) {
    clients that read slowly (response_min_rate). */
 static void h_big(http_ctx* x) {
     char buf[32];
-    long kb = http_query(x, "kb", buf, sizeof buf) ? atol(buf) : 1024;
+    long kb = http_query(x, "kb", buf, sizeof buf) ? strtol(buf, NULL, 10) : 1024;
     if (kb < 1 || kb > 256 * 1024) kb = 1024;
     char* body = malloc((size_t)kb * 1024);
     if (!body) { http_respond(x, 503, "text/plain", "no memory\n", 10); return; }
@@ -352,7 +352,7 @@ static void h_big(http_ctx* x) {
    becomes a 500 rather than going out without some of them. */
 static void h_headers(http_ctx* x) {
     char buf[32], name[32];
-    long n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 10;
+    long n = http_query(x, "n", buf, sizeof buf) ? strtol(buf, NULL, 10) : 10;
     for (long i = 0; i < n && i < 10000; ++i) {
         snprintf(name, sizeof name, "X-Demo-%ld", i);
         http_set_header(x, name, "a value long enough to fill the header buffer fast");

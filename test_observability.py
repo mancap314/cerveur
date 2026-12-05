@@ -65,13 +65,20 @@ class Server:
         out = self.req(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n", port=self.admin)
         st = int(out.split(b" ", 2)[1]) if out.startswith(b"HTTP/1.1") else None
         return st, out.partition(b"\r\n\r\n")[2].decode(errors="replace")
-    def metrics(self):
-        st, body = self.admin_get("/metrics")
-        m = {}
-        for line in body.splitlines():
-            if line and not line.startswith("#"):
-                name, _, v = line.rpartition(" ")
-                m[name] = float(v)
+    def metrics(self, settled=False):
+        """The metrics; with settled, once the in-progress gauge is back to 0 (a
+        request is counted just after its response goes out, so a scrape right
+        after a response may come in between)."""
+        for _ in range(50):
+            st, body = self.admin_get("/metrics")
+            m = {}
+            for line in body.splitlines():
+                if line and not line.startswith("#"):
+                    name, _, v = line.rpartition(" ")
+                    m[name] = float(v)
+            if not settled or m.get("cerveur_requests_in_progress", 0) == 0:
+                break
+            time.sleep(0.02)
         return body, m
 
 
@@ -165,7 +172,7 @@ print("metrics and health")
 with Server() as srv:
     for _ in range(7): srv.get("/users/1")
     srv.get("/nope"); srv.get("/nope")
-    body, m = srv.metrics()
+    body, m = srv.metrics(settled=True)
     check("Prometheus text: every sample line is name{labels} value",
           all(re.match(r'^[a-z_]+(\{[^}]*\})? [0-9.e+-]+$', l) for l in body.splitlines() if l and not l.startswith("#")))
     check("requests by route and status class",

@@ -181,6 +181,13 @@ def instructions(server, port, fn, n):
         files = glob.glob(out + "*")
         if not files:
             raise RuntimeError("callgrind wrote no output:\n" + err)
+        def file_total(f):
+            t = 0
+            for line in open(f):
+                if line.startswith(("summary:", "totals:")):
+                    t = max(t, int(line.split()[1]))
+            return t
+        files.sort(key=file_total, reverse=True)    # (profiles: the busiest thread, the reactor)
         if PROFILE and n == PROFILE[1]:
             r = subprocess.run(["callgrind_annotate", "--inclusive=no", "--threshold=99", files[0]],
                                capture_output=True, text=True)

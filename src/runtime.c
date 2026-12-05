@@ -240,6 +240,7 @@ struct reactor {
     _Atomic uint64_t job_wait_hist[HIST_N];/* blocking job: queued -> started on a worker */
     /* logs (src/log.c) */
     struct logbuf log[2];
+    int64_t log_due;                       /* hand log buffers over at (INT64_MAX: none waits) */
     struct log_rl log_rl[LOG_RL_SLOTS];
     unsigned log_sample;
     int64_t wall_base_ms, mono_base_ms;    /* wall clock at r->now == mono_base_ms */

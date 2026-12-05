@@ -349,6 +349,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
 static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
     dlink_init(&r->live_head);
+    r->log_due = INT64_MAX;
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
     pthread_mutex_init(&r->jq_lock, NULL);
@@ -421,6 +422,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
 static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
     dlink_init(&r->live_head);
+    r->log_due = INT64_MAX;
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
     pthread_mutex_init(&r->jq_lock, NULL);

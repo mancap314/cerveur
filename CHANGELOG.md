@@ -7,6 +7,12 @@ change the API).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+Usability: testing without sockets, request and response helpers, safer
+streaming handlers, static files, reloading and upgrading without downtime,
+and an HTTP client.
+
 ### Added
 - Testing without sockets: `http_test_start()`, `http_test_request()`,
   `http_test_connect()` and `http_test_advance()` run the real connection
@@ -249,7 +255,8 @@ First release.
   UndefinedBehaviorSanitizer, ThreadSanitizer, fuzzing, proxy tests) and
   Windows.
 
-[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/mancap314/cerveur/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mancap314/cerveur/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mancap314/cerveur/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mancap314/cerveur/releases/tag/v0.1.0

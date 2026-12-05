@@ -133,4 +133,4 @@ reactor. "Timeout for the head" is folded into the whole-exchange one.
 
 ## Release
 
-- [ ] README, CHANGELOG, ROADMAP ticks; version 0.4.0; PR, tag, release.
+- [x] README, CHANGELOG, ROADMAP ticks; version 0.4.0; PR, tag, release.

@@ -830,7 +830,7 @@ provenance attestation:
     cosign verify-blob --bundle SHA256SUMS.sigstore.json \
         --certificate-identity-regexp '^https://github.com/mancap314/cerveur/.github/workflows/release.yml@refs/tags/v' \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-    gh attestation verify cerveur-0.3.0-linux-x86_64.tar.gz --repo mancap314/cerveur
+    gh attestation verify cerveur-0.4.0-linux-x86_64.tar.gz --repo mancap314/cerveur
 
 The release also carries an SPDX SBOM (`cerveur-VERSION.spdx.json`) listing
 the dependencies at their pinned versions.
@@ -843,7 +843,7 @@ The test suites run against a running server (they need Python 3 and
     deploy/run_tests.sh ./server       # starts it, runs all nine suites, stops it
 
     ./server 8080 &                    # or by hand:
-    python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (29 checks)
+    python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (46 checks)
     python3 test_ws.py 8080        # WebSocket protocol, timers, idle timeouts (35 checks)
     python3 test_ps.py 8080        # pub/sub: rooms, fan-out, ordering, slow subscribers (14 checks)
     python3 test_config.py ./server    # settings, --config, reload, drain (starts its own servers)

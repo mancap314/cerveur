@@ -148,6 +148,9 @@ static void listener_set(struct reactor* r, bool on);
 static void accept_all(struct reactor* r) {
     struct sockaddr_storage sa;
     socklen_t salen = sizeof sa;
+    /* (an event from before the listener was closed in the same batch: after
+       a handoff, reactor_control() closes it) */
+    if (r->lfd == BAD_SOCK || !r->listening) return;
     for (;;) {
         if (atomic_load_explicit(&r->active, memory_order_relaxed) >= r->conn_share) {
             r->accept_full = true;              /* the rest waits in the kernel's backlog */
@@ -167,6 +170,8 @@ static void accept_all(struct reactor* r) {
                 listener_set(r, false);
                 break;
             }
+            if (e == EBADF || e == EINVAL || e == ENOTSOCK || e == EOPNOTSUPP) break;   /* not a listener
+                                                   (any more): retrying would spin */
             continue;                           /* that connection failed (ECONNABORTED, ...) */
         }
         struct conn* c = conn_new(r, fd, (struct sockaddr*)&sa);

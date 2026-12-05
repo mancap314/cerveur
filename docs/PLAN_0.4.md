@@ -72,15 +72,27 @@ and logs behave as in production.
 
 ## 4. Static files (F1)
 
-- [ ] `http_static(prefix, dir, options)` route: `GET`/`HEAD`, content type
-      from the extension, `ETag`/`Last-Modified` and `304`, one `Range`
-      (`206`/`416`), `Cache-Control`, optional `index.html`, no listings.
-- [ ] Paths: decoded once; `..`, `NUL`, backslashes, drive letters and device
-      names (Windows) rejected; files opened beneath the root directory
-      (`openat2` with `RESOLVE_BENEATH` where available); symbolic links
-      leaving the root and hidden files refused.
-- [ ] Files read on the worker pool, never on the reactor.
-- [ ] Fuzz target for path handling; a test suite of traversal attempts.
+- [x] `HTTP_STATIC(prefix, &options)` route (`http_static_serve`): `GET`/`HEAD`,
+      content type from the extension (`http_content_type()`), `ETag` and
+      `Last-Modified` with `304`, one `Range` (`206`/`416`, `If-Range`),
+      `Cache-Control` (default `no-cache`), optional `index.html` (a directory
+      without its `/` is redirected), no listings. Sent with a real
+      `Content-Length`: new `http_start_length()`, which refuses bytes past
+      the declared length.
+- [x] Paths: decoded once (by the router); `.`/`..`, hidden names, empty
+      segments, backslashes, colons, controls, device names, 8.3 short names
+      and names ending in `.` or ` ` rejected on every platform; opened
+      beneath the root (`openat2` with `RESOLVE_BENEATH`, a no-symlink walk
+      before Linux 5.6, the final path on Windows); only regular files, and on
+      Windows none hidden or system.
+- [x] Files opened and read on the worker pool (one job for most files: open
+      and the first 256 KB), never on the reactor; a job that outlives its
+      handler closes the file itself.
+- [x] Fuzz target `fuzz_static` (path check re-checked independently, ranges
+      in bounds, date round trip); `test_static`: 38 traversal and naming
+      attempts, symbolic links in and out of the root (Linux), validators,
+      ranges, a file larger than the read buffer. `--seccomp` allows `openat2`
+      and `pread64`.
 
 ## 5. Zero-downtime reload (F7)
 

@@ -55,7 +55,7 @@ static bool drop_privileges(const char* user, const char* group) {
 
 /* The system calls a running server makes: the event loop and sockets, the
    threads' locks and sleeps, memory, time, signals, and opening log files
-   again on SIGHUP. Not allowed, among others: creating processes or threads,
+   again on SIGHUP, and reading static files (HTTP_STATIC). Not allowed, among others: creating processes or threads,
    executing programs, opening sockets or connections, ptrace, mount, and
    anything about other users or the kernel. Handlers that need more (a
    database client opens sockets) can't use --seccomp. */
@@ -63,7 +63,7 @@ static const int seccomp_allowed[] = {
 #define A(name) SYS_##name,
     /* I/O on sockets, files and the event loop */
     A(read) A(write) A(readv) A(writev) A(close) A(lseek) A(fstat) A(newfstatat)
-    A(fcntl) A(ioctl) A(openat) A(fsync) A(fdatasync)
+    A(fcntl) A(ioctl) A(openat) A(fsync) A(fdatasync) A(pread64)
     A(epoll_pwait) A(epoll_ctl)
     A(accept) A(accept4) A(recvfrom) A(recvmsg) A(sendto) A(sendmsg) A(sendmmsg) A(shutdown)
     A(setsockopt) A(getsockopt) A(getsockname) A(getpeername)
@@ -84,6 +84,9 @@ static const int seccomp_allowed[] = {
 #endif
 #ifdef SYS_statx
     A(statx)
+#endif
+#ifdef SYS_openat2                    /* static files: opened beneath their root */
+    A(openat2)
 #endif
 #ifdef SYS_rseq
     A(rseq)

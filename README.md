@@ -28,6 +28,12 @@ your own C or C++ program.
 - **WebSockets** (RFC 6455): fragmentation, UTF-8 validation, ping/pong,
   close handshake, keepalive pings, and detection of peers that stop reading.
 - **Server-sent events** with keepalive comments.
+- **Static files**: `ETag`/`Last-Modified` and `304`, byte ranges,
+  `index.html`, opened beneath their root so no path can leave it.
+- **Request and response helpers**: query strings, forms, cookies with safe
+  defaults, a JSON writer and reader, redirects, content negotiation.
+- **Tests without sockets**: the real connection loop on in-memory buffers
+  with a fake clock, for an application's own C tests.
 - **Timers** a handler can wait on, alone or together with other events.
 - **Blocking work on a worker pool**: a handler hands a slow call (a database
   client, file I/O, a heavy computation) to a pool of threads and awaits the
@@ -391,6 +397,45 @@ static const http_route routes[] = {
 
 The demo's `/api/` routes use all of this (`src/demo.c`).
 
+### Static files
+
+```c
+static const http_static_options assets = {
+    .root = "./public",
+    .cache_control = "public, max-age=3600",   /* NULL: "no-cache" (revalidate each time) */
+    .index = true,                             /* a directory serves its index.html */
+};
+static const http_route routes[] = {
+    HTTP_STATIC("/assets/", &assets),          /* GET and HEAD /assets/<path> */
+    {0},
+};
+```
+
+- `GET` and `HEAD`, with `Content-Length` and the content type from the
+  extension (`http_content_type()`); `ETag` and `Last-Modified`, answering
+  `If-None-Match` and `If-Modified-Since` with `304`; one byte range (`206`,
+  `416` when it can't be satisfied, `If-Range` honoured; a request for
+  several ranges gets the whole file). A directory serves its `index.html`
+  if `.index` is set (`/docs` is redirected to `/docs/`), and is never
+  listed.
+- Files are opened and read on the worker pool (`--blocking-threads`), in
+  pieces of up to 256 KB, never on a reactor. Most files are opened and
+  read whole in one job.
+- **What is refused (404):** `.` and `..`, hidden names (`.git`, `.env`),
+  empty segments, backslashes, colons, control characters, Windows device
+  names and 8.3 short names, names ending in a dot or a space; the same on
+  every platform. Files are opened beneath the root (Linux: `openat2` with
+  `RESOLVE_BENEATH`, so a symbolic link may point anywhere inside the root
+  but not out of it; before Linux 5.6, symbolic links are refused; Windows:
+  the opened file's final path must be inside the root's). Only regular
+  files are served. See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- With `--seccomp`, static files still work (`openat2` and `pread64` are
+  allowed).
+- For a body of known length from your own handler, `http_start_length(x,
+  status, type, length)` sends `Content-Length` instead of chunked encoding;
+  the sends that follow can't exceed it, and a body that ends short closes
+  the connection.
+
 ## Running behind a reverse proxy
 
 The proxy handles TLS, HTTP/2 (and HTTP/3 with Caddy) and compression; the
@@ -713,12 +758,14 @@ On Windows, `deploy/build_test_server.sh` works from Git Bash, but
 **Sanitizers.** Build with Clang and `-fsanitize=address,undefined` (or
 `-fsanitize=thread`) and run `deploy/run_tests.sh` on the result.
 
-**Fuzzing.** `fuzz/` has six targets for the code that handles untrusted input:
+**Fuzzing.** `fuzz/` has eight targets for the code that handles untrusted input:
 requests (`fuzz_http.c`: parser callbacks, router, bodies, query decoding,
 `X-Forwarded-For`), WebSocket frames (`fuzz_ws.c`), PROXY protocol headers and
 address parsing (`fuzz_proxy.c`), the formatter checked against the C
-library's `vsnprintf` (`fuzz_fmt.c`), the per-address limits (`fuzz_limits.c`)
-and log escaping (`fuzz_log.c`). With Clang they build with libFuzzer:
+library's `vsnprintf` (`fuzz_fmt.c`), the per-address limits (`fuzz_limits.c`),
+log escaping (`fuzz_log.c`), the request and response helpers (`fuzz_helpers.c`:
+queries, forms, cookies, `Accept`, the JSON writer) and static files
+(`fuzz_static.c`: the path check, `Range`, `If-None-Match`, dates). With Clang they build with libFuzzer:
 
     clang -g -O1 -fsanitize=fuzzer,address,undefined -Illhttp/include fuzz/fuzz_http.c \
         llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c -pthread -o fuzz_http

@@ -831,6 +831,23 @@ void http_start(http_ctx* x, int status, const char* ctype) {
     }
 }
 
+void http_start_length(http_ctx* x, int status, const char* ctype, uint64_t length) {
+    if (x->head_sent) return;
+    hooks_head(x, status);
+    if (headers_overflowed(x)) return;
+    if (!write_head(x, status, ctype, (int64_t)(length > INT64_MAX ? INT64_MAX : length))) {
+        x->xhdr_bad = true;
+        headers_overflowed(x);
+        return;
+    }
+    if (x->status == 304 || x->status == 204) {         /* (never a body) */
+        x->ended = true;
+        return;
+    }
+    x->sized = !x->is_head;
+    x->body_left = length;
+}
+
 /* Close the open chunk: fill in its reserved size field and add the CRLF. */
 static void close_chunk(http_ctx* x) {
     if (x->open_chunk < 0) return;
@@ -847,6 +864,21 @@ static void close_chunk(http_ctx* x) {
     x->open_chunk = -1;
 }
 
+/* A response with a declared length (http_start_length): at most what's
+   left of it goes out. More is dropped (and the connection closed after the
+   response), since extra bytes would be read as the start of the next
+   response. How many of n may go; the caller subtracts what it commits. */
+static size_t sized_clip(http_ctx* x, size_t n) {
+    if (n > x->body_left) {
+        if (!x->close)
+            log_event(x->c->r, HTTP_LOG_ERROR, "body-too-long", "a handler sent more than the "
+                      "Content-Length it declared (http_start_length): the rest was dropped");
+        n = (size_t)x->body_left;
+        x->close = true;
+    }
+    return n;
+}
+
 /* Queue body bytes. All-or-nothing: returns false (and asks the connection to
    flush) if they don't fit yet, so handlers write cco_await(http_send(...)).
    Consecutive sends between flushes are coalesced into one chunk. */
@@ -858,6 +890,7 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
                   "HTTP_SEND_MAX: truncated (use http_send_all)", len);
         len = HTTP_SEND_MAX;
     }
+    if (x->sized && (len = sized_clip(x, len)) == 0) return true;
     size_t need = len;
     if (x->chunked_out) need += (x->open_chunk < 0 ? 10 : 0) + 2 + 5;  /* size, CRLF, room for end */
     if (need > (size_t)(x->out_cap - x->out_len)) out_compact(x);
@@ -872,6 +905,7 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
     }
     memcpy(x->out + x->out_len, data, len);
     x->out_len += (int)len;
+    if (x->sized) x->body_left -= len;
     return true;
 }
 
@@ -894,6 +928,10 @@ bool http_sendf(http_ctx* x, const char* fmt, ...) {
         va_end(ap);
         if (n < 0) return true;
         if ((size_t)n < room) {
+            if (x->sized) {
+                n = (int)sized_clip(x, (size_t)n);
+                x->body_left -= (size_t)n;
+            }
             if (n == 0) return true;
             if (open) {
                 x->open_chunk = x->out_len;
@@ -926,12 +964,14 @@ static char* out_room(http_ctx* x, size_t min, size_t* room) {
         return NULL;
     }
     *room = (size_t)(x->out_cap - x->out_len) - frame;
+    if (x->sized && *room > x->body_left) *room = (size_t)x->body_left;
     return x->out + x->out_len + (open ? 10 : 0);
 }
 
 /* n bytes were written where out_room() said. */
 static void out_commit(http_ctx* x, size_t n) {
     if (n == 0) return;
+    if (x->sized) x->body_left -= n;
     if (x->chunked_out && x->open_chunk < 0) {
         x->open_chunk = x->out_len;
         x->out_len += 10;
@@ -947,8 +987,9 @@ bool http_send_all(http_ctx* x, const void* data, size_t len) {
         x->send_off = 0;
     }
     if (!x->ended && !x->is_head) {
-        while (x->send_off < len) {
-            size_t left = len - x->send_off, room;
+        size_t end = x->sized ? x->send_off + sized_clip(x, len - x->send_off) : len;
+        while (x->send_off < end) {
+            size_t left = end - x->send_off, room;
             char* dst = out_room(x, left < 4096 ? left : 4096, &room);
             if (!dst) {
                 x->want_write = true;
@@ -968,8 +1009,10 @@ bool http_send_from(http_ctx* x, http_fill_fn fn, void* arg) {
     if (!x->head_sent) http_start(x, 200, "application/octet-stream");
     if (x->ended || x->is_head) return true;
     for (;;) {
+        if (x->sized && x->body_left == 0) return true;    /* the declared length is reached */
         size_t room;
-        char* dst = out_room(x, HTTP_FILL_MIN, &room);
+        char* dst = out_room(x, x->sized && x->body_left < HTTP_FILL_MIN ? (size_t)x->body_left
+                                                                          : HTTP_FILL_MIN, &room);
         if (!dst) {
             x->want_write = true;
             return false;
@@ -993,6 +1036,8 @@ void http_end(http_ctx* x) {
     if (!x->head_sent) http_start(x, 200, "application/octet-stream");
     if (x->ended) return;
     x->ended = true;
+    if (x->sized && x->body_left > 0) x->close = true;  /* short of the declared length: the
+                                                          client sees it incomplete */
     if (!x->chunked_out || x->is_head) return;
     close_chunk(x);
     if (5 > x->out_cap - x->out_len) out_compact(x);

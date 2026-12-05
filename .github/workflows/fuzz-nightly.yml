@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [http, ws, proxy, fmt, limits, log, helpers]
+        target: [http, ws, proxy, fmt, limits, log, helpers, static]
     steps:
       - uses: actions/checkout@v7
       - name: Dependencies
@@ -103,7 +103,7 @@ jobs:
           profdata=$(command -v llvm-profdata || command -v llvm-profdata-$v)
           cov=$(command -v llvm-cov || command -v llvm-cov-$v)
           objects=()
-          for t in http ws proxy fmt limits log helpers; do
+          for t in http ws proxy fmt limits log helpers static; do
             clang -std=gnu11 -O1 -fsanitize=fuzzer -fprofile-instr-generate -fcoverage-mapping \
                 -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o cov_$t
             mkdir -p corpora/corpus-$t

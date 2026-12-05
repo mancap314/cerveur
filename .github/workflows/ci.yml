@@ -403,7 +403,7 @@ jobs:
         run: deploy/fetch_deps.sh
       - name: Build the fuzz targets
         run: |
-          for t in http ws proxy fmt limits log helpers; do
+          for t in http ws proxy fmt limits log helpers static; do
             # standalone build, only to write the target's seeds as a starting corpus
             gcc -std=gnu11 -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o seeds_$t
             mkdir -p corpus/$t && ./seeds_$t --write-seeds corpus/$t
@@ -413,7 +413,7 @@ jobs:
       - name: Fuzz each target for 60 s
         run: |
           status=0
-          for t in http ws proxy fmt limits log helpers; do
+          for t in http ws proxy fmt limits log helpers static; do
             echo "=== fuzz_$t"
             ./fuzz_$t -max_total_time=60 -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
                 -artifact_prefix=crash-$t- corpus/$t || status=1
@@ -502,7 +502,7 @@ jobs:
           FAULT_SERVER=./server_fault.exe python test_limits.py ./server.exe 18700
       - name: Fuzz each target for 30 s (standalone driver)
         run: |
-          for t in http ws proxy fmt limits log helpers; do
+          for t in http ws proxy fmt limits log helpers static; do
             gcc -std=gnu11 -g -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o fuzz_$t.exe -lws2_32
             FUZZ_SECONDS=30 ./fuzz_$t.exe
           done

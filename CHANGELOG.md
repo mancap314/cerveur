@@ -23,6 +23,16 @@ change the API).
   by default in CMake and Meson, `-DHTTP_YYJSON` otherwise).
 - `http_send_all()` (a buffer of any size) and `http_send_from()` (a callback
   writes straight into the output buffer, and can abort the response).
+- Static files: `HTTP_STATIC(prefix, &options)` routes serve a directory
+  (`GET`/`HEAD`, content types, `ETag`/`Last-Modified` and `304`, one
+  `Range` with `206`/`416` and `If-Range`, `Cache-Control`, optional
+  `index.html`, no listings). Paths are checked (no `..`, hidden names,
+  backslashes, device names, ...) and opened beneath the root (`openat2`
+  with `RESOLVE_BENEATH` on Linux, the final path on Windows); files are read
+  on the worker pool. Fuzz target `fuzz_static`. `--seccomp` allows
+  `openat2` and `pread64` for them.
+- `http_start_length()`: a streamed body with `Content-Length` instead of
+  chunked encoding; sending more than declared is refused.
 - Handler debug mode, `-DHTTP_DEBUG` (CMake `CERVEUR_DEBUG`, Meson
   `handler_debug`): the stack is poisoned before each resume, so a local
   variable read after `cco_await` reads `0xA5A5A5A5` instead of a plausible

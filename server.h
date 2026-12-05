@@ -269,6 +269,11 @@ bool        http_send(http_ctx* x, const void* data, size_t len);      /* await:
 bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
 #define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
+/* A streamed body whose length is known up front: Content-Length instead of
+   chunked encoding (a file, a download). The sends after it may add up to
+   `length` bytes; more is dropped, and a body that ends short closes the
+   connection (the client sees it incomplete). Never a body for HEAD, 204, 304. */
+void        http_start_length(http_ctx* x, int status, const char* ctype, uint64_t length);
 
 /* Sending more than fits, without keeping a position in the task struct:
 
@@ -373,6 +378,38 @@ void        http_redirect(http_ctx* x, int status, const char* location);   /* 3
 /* Does the Accept header allow this media type ("application/json")? Wildcards
    and q-values count (q=0 refuses); no Accept header allows anything. */
 bool        http_accepts(const http_ctx* x, const char* type);
+
+/* Static files: a route serving the files under a directory.
+       static const http_static_options assets = {.root = "./public", .index = true};
+       static const http_route routes[] = {
+           HTTP_STATIC("/assets/", &assets),       // GET and HEAD /assets/<path>
+           ...
+   GET and HEAD; the content type from the extension; ETag and Last-Modified,
+   with 304 for If-None-Match / If-Modified-Since; one byte range (206, or
+   416 if unsatisfiable; If-Range honoured); never a directory listing.
+   Refused with 404: "." and ".." segments, hidden names (starting with "."),
+   empty segments, backslashes, colons, control characters, Windows device
+   names (CON, NUL, COM1, ...), 8.3 short names, names ending in "." or " "
+   (on every platform, so a site behaves the same everywhere), and anything
+   that isn't a regular file. Files are opened beneath the root: on Linux
+   with openat2(RESOLVE_BENEATH) (5.6+; before that, symbolic links are
+   refused altogether), on Windows by checking the opened file's final path.
+   Opening and reading happen on the worker pool, never on the reactor. */
+typedef struct {
+    const char* root;              /* the directory served */
+    const char* cache_control;     /* Cache-Control value; NULL: "no-cache" (revalidate:
+                                      a 304 when unchanged); "" sends none */
+    bool index;                    /* a directory serves its index.html (a path without
+                                      the trailing "/" is redirected to it) */
+} http_static_options;
+int         http_static_serve(void* task);
+#define HTTP_STATIC_TASK_SIZE (66 * 1024)
+#define HTTP_STATIC(prefix, opts) \
+    {"GET", prefix "*path", NULL, http_static_serve, NULL, HTTP_STATIC_TASK_SIZE, 0, 0, 0, NULL, \
+     (void*)(opts), NULL}
+/* The content type for a file name's extension ("application/octet-stream"
+   if unknown). */
+const char* http_content_type(const char* name);
 
 /* Logging, metrics. http_log writes to the error log, rate-limited (the same
    format string at most 10 times a second per reactor), with the request

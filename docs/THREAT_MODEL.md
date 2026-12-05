@@ -108,6 +108,29 @@ the total.
   address can only be limited with the PROXY protocol; the proxy should
   limit connections itself.
 
+### Static files and path traversal
+
+An `HTTP_STATIC` route must never serve a file outside its root, nor a
+hidden one inside it. Two independent layers:
+
+- The path is decoded exactly once (by the router) and checked by a pure
+  function (`static_path_ok`, fuzzed by `fuzz_static`): no `.` or `..`
+  segment and no hidden name, no empty segment (so no absolute path), no
+  backslash, colon, NUL or other control character, no Windows device name
+  (`CON`, `NUL`, `COM1`, ...) and no 8.3 short name (`PROGRA~1`), no name
+  ending in a dot or a space. The same rules on every platform. Anything
+  refused is a plain 404.
+- The file is then opened beneath the root by the kernel: `openat2` with
+  `RESOLVE_BENEATH` on Linux 5.6 and later (a symbolic link or `..` that
+  would leave the root fails), a component-by-component walk refusing every
+  symbolic link on older kernels, and on Windows a check that the opened
+  file's final path (links and junctions resolved) is still inside the
+  root's. Only regular files are served (no FIFO, device or socket), and on
+  Windows none marked hidden or system.
+
+The C tests try 38 traversal and naming tricks (`tests/test_unit.c`,
+`test_static`), and on Linux symbolic links in and out of the root.
+
 ### Memory safety
 
 The server is C. What keeps that in check:
@@ -118,7 +141,9 @@ The server is C. What keeps that in check:
   every push for each parser of untrusted input: HTTP requests through the
   router and handlers (`fuzz_http`), WebSocket frames (`fuzz_ws`), PROXY
   headers (`fuzz_proxy`), the response formatter (`fuzz_fmt`), the
-  per-address limits (`fuzz_limits`) and log escaping (`fuzz_log`).
+  per-address limits (`fuzz_limits`), log escaping (`fuzz_log`), the request
+  helpers (`fuzz_helpers`: queries, forms, cookies, the JSON writer) and
+  static-file paths and headers (`fuzz_static`).
 - A nightly fuzzing run of an hour per target, on a corpus kept and
   minimised from night to night, with a coverage report of what the corpora
   reach in `src/` (`.github/workflows/fuzz-nightly.yml`).

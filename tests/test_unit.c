@@ -12,6 +12,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>                    /* _mkdir */
+#include <process.h>                   /* _getpid */
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #ifdef HTTP_YYJSON
 #include "../yyjson/yyjson.h"
 #endif
@@ -308,7 +315,13 @@ static int s_stale(void* p) {
 }
 #endif
 
+/* ---- Static files: a directory made in main() ---- */
+static http_static_options g_files = {.index = true};
+static http_static_options g_files_noindex = {.cache_control = "public, max-age=60"};
+
 static const http_route routes[] = {
+    HTTP_STATIC("/s/", &g_files),
+    HTTP_STATIC("/n/", &g_files_noindex),
 #ifdef HTTP_DEBUG
     {"GET",  "/stale",       .stream = s_stale,  .task_size = sizeof(struct stale_task)},
 #endif
@@ -657,12 +670,236 @@ static void test_debug(void) {
 }
 #endif
 
+/* The tree served by /s/ and /n/, under the temporary directory. */
+static char g_tmp[512], g_root[600];
+static const char* const g_made[] = {   /* created in this order, removed in reverse */
+    "", "hello.txt", "index.html", "docs/", "docs/index.html", "nodir/", ".secret", "big.bin",
+    "a b.txt", "empty.txt", "data.unknownext", "../outside.txt",
+#ifndef _WIN32
+    "link_in", "link_out", "link_dir",
+#endif
+};
+static void path_of(char* buf, size_t cap, const char* rel) {
+    snprintf(buf, cap, "%s/%s", g_root, rel);
+    size_t n = strlen(buf);
+    if (n && buf[n - 1] == '/') buf[n - 1] = 0;
+}
+static void put_file(const char* rel, const void* data, size_t len) {
+    char p[800];
+    path_of(p, sizeof p, rel);
+    FILE* f = fopen(p, "wb");
+    if (!f || fwrite(data, 1, len, f) != len) { fprintf(stderr, "can't write %s\n", p); exit(2); }
+    fclose(f);
+}
+static void make_dir(const char* rel) {
+    char p[800];
+    path_of(p, sizeof p, rel);
+#ifdef _WIN32
+    _mkdir(p);
+#else
+    mkdir(p, 0755);
+#endif
+}
+static void files_setup(void) {
+    const char* tmp = getenv("TMPDIR");
+    if (!tmp) tmp = getenv("TEMP");
+    if (!tmp) tmp = "/tmp";
+#ifdef _WIN32
+    snprintf(g_tmp, sizeof g_tmp, "%s/cerveur_test_%d", tmp, (int)_getpid());
+    _mkdir(g_tmp);
+#else
+    snprintf(g_tmp, sizeof g_tmp, "%s/cerveur_test_%d", tmp, (int)getpid());
+    mkdir(g_tmp, 0755);
+#endif
+    snprintf(g_root, sizeof g_root, "%s/root", g_tmp);
+    make_dir("");
+    put_file("hello.txt", "hello world\n", 12);
+    put_file("index.html", "<h1>home</h1>", 13);
+    make_dir("docs/");
+    put_file("docs/index.html", "docs", 4);
+    make_dir("nodir/");
+    put_file(".secret", "secret", 6);
+    put_file("big.bin", g_big, sizeof g_big);
+    put_file("a b.txt", "space", 5);
+    put_file("empty.txt", "", 0);
+    put_file("data.unknownext", "?", 1);
+    put_file("../outside.txt", "secret", 6);
+#ifndef _WIN32
+    char p[800];
+    path_of(p, sizeof p, "link_in");
+    if (symlink("hello.txt", p) != 0) perror("symlink");
+    path_of(p, sizeof p, "link_out");
+    if (symlink("../outside.txt", p) != 0) perror("symlink");
+    path_of(p, sizeof p, "link_dir");
+    if (symlink("..", p) != 0) perror("symlink");
+#endif
+    g_files.root = g_files_noindex.root = g_root;
+}
+static void files_cleanup(void) {
+    for (size_t i = sizeof g_made / sizeof g_made[0]; i-- > 0; ) {
+        char p[800];
+        path_of(p, sizeof p, g_made[i]);
+        size_t n = strlen(g_made[i]);
+        if (n == 0 || g_made[i][n - 1] == '/') {
+#ifdef _WIN32
+            _rmdir(p);
+#else
+            rmdir(p);
+#endif
+        } else {
+            remove(p);
+        }
+    }
+#ifdef _WIN32
+    _rmdir(g_tmp);
+#else
+    rmdir(g_tmp);
+#endif
+}
+
+static int get_h(http_test* t, const char* method, const char* target, const char* headers,
+                 http_test_response* res) {
+    return http_test_request(t, method, target, headers, NULL, 0, res);
+}
+
+static void test_static(void) {
+    http_test* t = start();
+    http_test_response res;
+    char h[256];
+
+    CHECK(get_h(t, "GET", "/s/hello.txt", NULL, &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/plain; charset=utf-8");
+    CHECK_STR(http_test_header(&res, "content-length"), "12");
+    CHECK(http_test_header(&res, "transfer-encoding").ptr == NULL);
+    CHECK_STR(http_test_header(&res, "cache-control"), "no-cache");
+    CHECK_STR(http_test_header(&res, "accept-ranges"), "bytes");
+    http_str etag = http_test_header(&res, "etag"), lm = http_test_header(&res, "last-modified");
+    CHECK(etag.len > 2 && etag.ptr[0] == '"' && lm.len == 29);
+    char tag[64] = "", date[64] = "";
+    if (etag.len < sizeof tag) memcpy(tag, etag.ptr, etag.len), tag[etag.len] = 0;
+    if (lm.len < sizeof date) memcpy(date, lm.ptr, lm.len), date[lm.len] = 0;
+
+    CHECK(get_h(t, "HEAD", "/s/hello.txt", NULL, &res) == 200);
+    CHECK(res.body.len == 0);
+    CHECK_STR(http_test_header(&res, "content-length"), "12");
+    CHECK(get_h(t, "GET", "/s/hello.txt", NULL, &res) == 200);     /* still in step after HEAD */
+
+    /* conditional requests */
+    snprintf(h, sizeof h, "If-None-Match: %s\r\n", tag);
+    CHECK(get_h(t, "GET", "/s/hello.txt", h, &res) == 304);
+    CHECK(res.body.len == 0 && http_test_header(&res, "content-length").ptr == NULL);
+    CHECK(http_str_eq(http_test_header(&res, "etag"), tag));
+    snprintf(h, sizeof h, "If-None-Match: \"x\", W/%s\r\n", tag);
+    CHECK(get_h(t, "GET", "/s/hello.txt", h, &res) == 304);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "If-None-Match: *\r\n", &res) == 304);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "If-None-Match: \"nope\"\r\n", &res) == 200);
+    snprintf(h, sizeof h, "If-Modified-Since: %s\r\n", date);
+    CHECK(get_h(t, "GET", "/s/hello.txt", h, &res) == 304);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "If-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n", &res) == 200);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "If-Modified-Since: yesterday\r\n", &res) == 200);
+    snprintf(h, sizeof h, "If-None-Match: \"nope\"\r\nIf-Modified-Since: %s\r\n", date);
+    CHECK(get_h(t, "GET", "/s/hello.txt", h, &res) == 200);        /* If-None-Match wins */
+
+    /* ranges */
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=0-4\r\n", &res) == 206);
+    CHECK_STR(res.body, "hello");
+    CHECK_STR(http_test_header(&res, "content-range"), "bytes 0-4/12");
+    CHECK_STR(http_test_header(&res, "content-length"), "5");
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=-6\r\n", &res) == 206);
+    CHECK_STR(res.body, "world\n");
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=6-\r\n", &res) == 206);
+    CHECK_STR(res.body, "world\n");
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=6-1000\r\n", &res) == 206);
+    CHECK_STR(http_test_header(&res, "content-range"), "bytes 6-11/12");
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=-100\r\n", &res) == 206);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=12-\r\n", &res) == 416);
+    CHECK_STR(http_test_header(&res, "content-range"), "bytes */12");
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=-0\r\n", &res) == 416);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=0-1,3-4\r\n", &res) == 200);   /* one range only */
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=5-2\r\n", &res) == 200);       /* invalid: ignored */
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: items=0-1\r\n", &res) == 200);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=99999999999999999999-\r\n", &res) == 200);
+    snprintf(h, sizeof h, "Range: bytes=0-4\r\nIf-Range: %s\r\n", tag);
+    CHECK(get_h(t, "GET", "/s/hello.txt", h, &res) == 206);
+    snprintf(h, sizeof h, "Range: bytes=0-4\r\nIf-Range: %s\r\n", date);
+    CHECK(get_h(t, "GET", "/s/hello.txt", h, &res) == 206);
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Range: bytes=0-4\r\nIf-Range: \"old\"\r\n", &res) == 200);
+    CHECK(res.body.len == 12);
+    CHECK(get_h(t, "HEAD", "/s/hello.txt", "Range: bytes=0-4\r\n", &res) == 206);
+    CHECK(res.body.len == 0);
+
+    /* a file bigger than the read buffer, whole and in part */
+    CHECK(get_h(t, "GET", "/s/big.bin", NULL, &res) == 200);
+    CHECK_STR(http_test_header(&res, "content-type"), "application/octet-stream");
+    CHECK(res.body.len == sizeof g_big && memcmp(res.body.ptr, g_big, sizeof g_big) == 0);
+    CHECK(get_h(t, "GET", "/s/big.bin", "Range: bytes=100000-299998\r\n", &res) == 206);
+    CHECK(res.body.len == 199999 && memcmp(res.body.ptr, g_big + 100000, 199999) == 0);
+    CHECK(get_h(t, "GET", "/s/big.bin", "Range: bytes=270000-\r\n", &res) == 206);
+    CHECK(res.body.len == 30000 && memcmp(res.body.ptr, g_big + 270000, 30000) == 0);
+    CHECK(get_h(t, "GET", "/s/empty.txt", NULL, &res) == 200);
+    CHECK(res.body.len == 0);
+    CHECK_STR(http_test_header(&res, "content-length"), "0");
+    CHECK(get_h(t, "GET", "/s/a%20b.txt", NULL, &res) == 200);
+    CHECK_STR(res.body, "space");
+    CHECK(get_h(t, "GET", "/s/data.unknownext", NULL, &res) == 200);
+    CHECK_STR(http_test_header(&res, "content-type"), "application/octet-stream");
+
+    /* directories */
+    CHECK(get_h(t, "GET", "/s/", NULL, &res) == 200);
+    CHECK_STR(res.body, "<h1>home</h1>");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/html; charset=utf-8");
+    CHECK(get_h(t, "GET", "/s/docs", NULL, &res) == 301);
+    CHECK_STR(http_test_header(&res, "location"), "/s/docs/");
+    CHECK(get_h(t, "GET", "/s/docs?v=1", NULL, &res) == 301);
+    CHECK_STR(http_test_header(&res, "location"), "/s/docs/?v=1");
+    CHECK(get_h(t, "GET", "/s/docs/", NULL, &res) == 200);
+    CHECK_STR(res.body, "docs");
+    CHECK(get_h(t, "GET", "/s/nodir/", NULL, &res) == 404);
+    CHECK(get_h(t, "GET", "/s/hello.txt/", NULL, &res) == 404);
+    CHECK(get_h(t, "GET", "/s/missing.txt", NULL, &res) == 404);
+    CHECK(get_h(t, "GET", "/n/", NULL, &res) == 404);                /* no index: no listing */
+    CHECK(get_h(t, "GET", "/n/docs/", NULL, &res) == 404);
+    CHECK(get_h(t, "GET", "/n/hello.txt", NULL, &res) == 200);
+    CHECK_STR(http_test_header(&res, "cache-control"), "public, max-age=60");
+    CHECK(get_h(t, "POST", "/s/hello.txt", NULL, &res) == 405);
+
+    /* attempts to leave the root, or to reach what isn't served */
+    static const char* const bad[] = {
+        "/s/../outside.txt", "/s/..%2foutside.txt", "/s/%2e%2e/outside.txt", "/s/%2E%2E%2Foutside.txt",
+        "/s/docs/../../outside.txt", "/s/docs/..%2f..%2foutside.txt", "/s/.secret", "/s/%2esecret",
+        "/s/docs/./index.html", "/s//hello.txt", "/s/%2fhello.txt", "/s/docs//index.html",
+        "/s/hello.txt%00.png", "/s/hello.txt%00", "/s/%5c..%5coutside.txt", "/s/..%5coutside.txt",
+        "/s/C:%5cWindows%5cwin.ini", "/s/c:/windows/win.ini", "/s/hello.txt::$DATA", "/s/hello.txt:x",
+        "/s/CON", "/s/nul.txt", "/s/docs/aux", "/s/com1.html", "/s/LPT9", "/s/con%20.txt",
+        "/s/COM%C2%B9", "/s/clock$", "/s/hello.txt.", "/s/hello.txt%20", "/s/HELLO~1.TXT",
+        "/s/%252e%252e/outside.txt", "/s/hello%0a.txt", "/s/hello*", "/s/hello?.txt%3f",
+        "/s/%e2%80%ae.txt.exe", "/s/link_dir/outside.txt", "/s/link_out",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        int st = get_h(t, "GET", bad[i], NULL, &res);
+        bool ok = (st == 404 || st == 400) && !str_has(res.body, "secret");
+        if (!ok) fprintf(stderr, "  %s -> %d\n", bad[i], st);
+        CHECK(ok);
+    }
+#ifndef _WIN32
+    /* a symbolic link inside the root is followed where openat2 exists */
+    int st = get_h(t, "GET", "/s/link_in", NULL, &res);
+    CHECK(st == 200 || st == 404);
+    if (st == 200) CHECK_STR(res.body, "hello world\n");
+#endif
+    http_test_stop(t);
+}
+
 int main(void) {
     for (size_t i = 0; i < sizeof g_big; ++i) g_big[i] = (char)('a' + (i * 7 + i / 251) % 26);
+    files_setup();
     struct { const char* name; void (*fn)(void); } tests[] = {
         {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
+        {"static", test_static},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},
 #endif
@@ -672,6 +909,7 @@ int main(void) {
         tests[i].fn();
         printf("%s %s\n", g_failed == before ? "ok  " : "FAIL", tests[i].name);
     }
+    files_cleanup();
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

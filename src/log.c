@@ -33,17 +33,20 @@ enum { LOG_ACCESS, LOG_ERROR, LOG_NCHAN };
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    pthread_mutex_t fmu;           /* f[]: written by the writer and by any thread logging off
+                                      the reactors, replaced by the writer on reopen */
     FILE* f[LOG_NCHAN];            /* NULL: channel off (or the sink is used) */
     bool own[LOG_NCHAN];           /* opened by us: closed and reopened */
+    bool on[LOG_NCHAN];            /* f[ch] set (read without the lock; fixed while running) */
     const char* path[LOG_NCHAN];
     bool pending, reopen, stopping, started;
     pthread_t thread;
     _Atomic uint64_t dropped;
-} g_log = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+} g_log = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .fmu = PTHREAD_MUTEX_INITIALIZER};
 
 static const char* const log_level_names[] = {"error", "warn", "info", "debug"};
 
-static bool log_on(int chan) { return g_log.f[chan] || (g_cfg.log_sink && g_log.started); }
+static bool log_on(int chan) { return g_log.on[chan] || (g_cfg.log_sink && g_log.started); }
 
 /* ---- Writer thread ---- */
 
@@ -60,10 +63,13 @@ static void log_write_out(int chan, const char* p, size_t n) {
 static void log_emit(int chan, const char* p, size_t n) {
     if (!n) return;
     if (g_cfg.log_sink) { g_cfg.log_sink(chan == LOG_ACCESS ? HTTP_LOG_ACCESS : HTTP_LOG_ERRORS, p, n); return; }
+    pthread_mutex_lock(&g_log.fmu);
     FILE* f = g_log.f[chan];
-    if (!f) return;
-    fwrite(p, 1, n, f);
-    fflush(f);
+    if (f) {
+        fwrite(p, 1, n, f);
+        fflush(f);
+    }
+    pthread_mutex_unlock(&g_log.fmu);
 }
 
 #ifndef _WIN32
@@ -97,8 +103,11 @@ static void log_reopen_files(void) {
         if (!g_log.own[ch]) continue;
         FILE* f = log_fopen(g_log.path[ch]);
         if (!f) continue;                       /* keep writing to the old one */
-        fclose(g_log.f[ch]);
+        pthread_mutex_lock(&g_log.fmu);
+        FILE* old = g_log.f[ch];
         g_log.f[ch] = f;
+        pthread_mutex_unlock(&g_log.fmu);
+        fclose(old);
     }
 }
 
@@ -169,6 +178,7 @@ static bool log_start(void) {
             lb->spare = malloc(LOG_BUF);
             if (!lb->cur || !lb->spare) return false;
         }
+    for (int ch = 0; ch < LOG_NCHAN; ++ch) g_log.on[ch] = g_log.f[ch] && !g_cfg.log_sink;
     if (pthread_create(&g_log.thread, NULL, log_thread, NULL) != 0) return false;
     g_log.started = true;
     return true;
@@ -194,6 +204,7 @@ static void log_stop(void) {
         if (g_log.own[ch]) fclose(g_log.f[ch]);
         g_log.f[ch] = NULL;
         g_log.own[ch] = false;
+        g_log.on[ch] = false;
     }
     g_log.started = false;
 }

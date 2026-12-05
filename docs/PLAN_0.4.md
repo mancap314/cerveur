@@ -112,14 +112,24 @@ and logs behave as in production.
 
 ## 6. HTTP client (F2)
 
-- [ ] `http_client_request()` and `cco_await(http_client_done())` in
-      handlers; response head, then the body as a stream (`http_body_ready`
-      shape).
-- [ ] llhttp in response mode; per-reactor connection pool per host and
-      port; timeouts (connect, head, whole request); limits on head and body.
-- [ ] Name resolution on the worker pool.
-- [ ] `--seccomp` with an option allowing outgoing connections.
-- [ ] Tests against a local server; fuzz target for response parsing.
+- [x] `http_client_request()` and `cco_await(http_client_done())` in
+      handlers; the body whole, or with `.stream` in pieces
+      (`http_client_body_ready()` / `http_client_body_take()`).
+- [x] llhttp in response mode (strict; `1xx` skipped, trailers ignored);
+      connection pool per host and port; timeouts (connect, whole
+      exchange); limits on head (16 KB, 64 headers) and body (`max_body`).
+- [x] Name resolution on the worker pool.
+- [x] `--seccomp=client` allows outgoing connections.
+- [x] Tests against a local server (`test_client`: a canned server thread);
+      fuzz target `fuzz_client` (response parsing, url and header checks).
+
+Deviation: the whole exchange (lookup, connect, send, receive) runs on the
+worker pool with blocking sockets and `poll` deadlines, not on the reactors.
+It keeps the reactors' code unchanged and the client simple; the cost is a
+worker thread per request in flight (`--blocking-threads`), fine for calls
+to a few backends, not for thousands of concurrent outgoing requests. For
+the same reason the connection pool is global (with a lock), not per
+reactor. "Timeout for the head" is folded into the whole-exchange one.
 
 ## Release
 

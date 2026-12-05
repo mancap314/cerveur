@@ -30,6 +30,8 @@ your own C or C++ program.
 - **Server-sent events** with keepalive comments.
 - **Static files**: `ETag`/`Last-Modified` and `304`, byte ranges,
   `index.html`, opened beneath their root so no path can leave it.
+- **HTTP client** for handlers: requests to other servers on the worker pool,
+  with a connection pool, timeouts, limits, and the body whole or streamed.
 - **Request and response helpers**: query strings, forms, cookies with safe
   defaults, a JSON writer and reader, redirects, content negotiation.
 - **Tests without sockets**: the real connection loop on in-memory buffers
@@ -189,7 +191,7 @@ Useful compile-time options:
 | `--admin=ADDR:PORT`, `--drain-ms=MS` | Admin listener for `/metrics`, `/healthz`, `/readyz`; drain time on shutdown (see [Metrics](#metrics-and-health-checks)). |
 | `--max-connections`, `--rate-limit`, ... | Limits: see [Limits and abuse protection](#limits-and-abuse-protection). |
 | `--user=NAME`, `--group=NAME` | Linux, started as root: drop to this user (and group; default the user's) after binding and opening the logs. |
-| `--seccomp[=on\|log\|off]` | Linux: allow only the system calls the server makes (others fail with `EPERM`; `log` only logs them). |
+| `--seccomp[=on\|log\|client\|off]` | Linux: allow only the system calls the server makes (others fail with `EPERM`; `log` only logs them; `client` also allows outgoing connections, for the HTTP client). |
 | `--print-config` | Print the settings that would be used, and exit. |
 
 Every value is checked at startup: a bad one stops the server with a message
@@ -436,6 +438,68 @@ static const http_route routes[] = {
   the sends that follow can't exceed it, and a body that ends short closes
   the connection.
 
+### HTTP client
+
+```c
+struct fetch_task { HTTP_TASK; http_client* c; };
+static int fetch(void* p) {
+    struct fetch_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->c = http_client_request(x, &(http_client_options){
+            .url = "http://10.0.0.5:8080/api/users?active=1",
+            .headers = "Accept: application/json\r\n",
+            .timeout_ms = 2000,
+        });
+        cco_await(http_client_done(x, t->c));
+        if (http_client_status(t->c) != 200) {
+            const char* why = http_client_error(t->c);   /* NULL if the server answered */
+            http_respondf(x, 502, "text/plain", "upstream: %s", why ? why : "not 200");
+        } else {
+            http_str users = http_client_body(t->c);
+            http_respond(x, 200, "application/json", users.ptr, users.len);
+        }
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+```
+
+- From streaming and WebSocket handlers. `http_client_request()` returns at
+  once; the name lookup, connecting, sending and reading run on the worker
+  pool (`--blocking-threads` bounds how many requests are in flight), and the
+  handler awaits `http_client_done()` like any job. Always call
+  `http_client_free()` (from `cco_finalize`, so it runs if the client goes
+  away); a request still running then finishes on the pool and is dropped.
+- `http://` only: TLS belongs to a proxy or sidecar. No redirects are
+  followed and no cookies kept.
+- `.method` (default `GET`), `.headers` (extra `Name: value\r\n` lines;
+  `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` are set by
+  the client and refused there), `.body` and `.body_len` (sent with
+  `Content-Length`). Urls with user names, spaces or control characters,
+  invalid header lines and methods are refused before anything is sent.
+- **The response:** `http_client_status()` (`0` if the request failed:
+  `http_client_error()` says why: refused, timed out, invalid response,
+  too large, ...), `http_client_header()`, `http_client_body()`. A `1xx`
+  response before the real one is skipped; trailers are ignored.
+- **Streaming the body:** with `.stream = true`, `http_client_done()` waits for
+  the head only; then `cco_await(http_client_body_ready(x, c))` and
+  `http_client_body_take(c)` give the body in pieces of up to 64 KB, until
+  `http_client_body_done(c)`. A piece is valid until the next await.
+- **Limits:** `.connect_timeout_ms` (5 s), `.timeout_ms` for the whole
+  exchange (30 s), a 16 KB response head with at most 64 headers,
+  `.max_body` (8 MiB; no limit with `.stream`). Responses are parsed by llhttp
+  in strict mode, like requests.
+- **Connections are reused:** idle ones are kept per host and port (up to 8
+  each, 64 in all, for 30 s), and only when the response ended cleanly. A
+  request on a kept connection that the server had closed is sent again
+  once on a new one, if its method is idempotent (`GET`, `HEAD`, `PUT`,
+  `DELETE`, `OPTIONS`).
+- Under `--seccomp`, use `--seccomp=client`.
+- Where the url comes from a client, check it first: the HTTP client reaches
+  whatever the server can (internal addresses included).
+
 ## Reloading, draining and upgrading
 
 **Settings from a file.** `--config=FILE` reads options from FILE, one per
@@ -478,6 +542,10 @@ the server uses the sockets systemd opened: one per reactor, or a single
 one shared by all of them (each connection wakes one reactor). systemd
 keeps the socket across restarts, so `systemctl restart` refuses nothing
 either, though connections open in the old process are closed.
+
+**On Windows** there is no handoff: run two instances on different ports
+behind the proxy and upgrade them one at a time (the proxy's health checks
+see `/readyz` go down while one drains).
 
 ## Running behind a reverse proxy
 
@@ -750,7 +818,8 @@ a `-DIO_STATS` build it also shows system calls per request.
   call filter and `--seccomp`. Without systemd, start it as root with
   `--user=www-data --seccomp` to bind port 80, then run as that user with no
   way back to root. Under `--seccomp`, a handler can't start programs or
-  threads or open sockets of its own (see the threat model).
+  threads or open sockets of its own (see the threat model);
+  `--seccomp=client` allows outgoing connections, for the HTTP client.
 
 **Verifying a release.** Every file on a release is listed in `SHA256SUMS`,
 which is signed with Sigstore by the release workflow (no key to trust: the
@@ -809,7 +878,8 @@ address parsing (`fuzz_proxy.c`), the formatter checked against the C
 library's `vsnprintf` (`fuzz_fmt.c`), the per-address limits (`fuzz_limits.c`),
 log escaping (`fuzz_log.c`), the request and response helpers (`fuzz_helpers.c`:
 queries, forms, cookies, `Accept`, the JSON writer) and static files
-(`fuzz_static.c`: the path check, `Range`, `If-None-Match`, dates). With Clang they build with libFuzzer:
+(`fuzz_static.c`: the path check, `Range`, `If-None-Match`, dates), the HTTP
+client's response parser and its url and header checks (`fuzz_client.c`). With Clang they build with libFuzzer:
 
     clang -g -O1 -fsanitize=fuzzer,address,undefined -Illhttp/include fuzz/fuzz_http.c \
         llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c -pthread -o fuzz_http
@@ -838,7 +908,7 @@ target for an hour every night on a kept corpus and reports coverage;
 | File | Contents |
 |---|---|
 | `server.c` | What you compile: overview, includes and tunable limits; includes the files in `src/` in order. |
-| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `sandbox.c` (`--user`, `--seccomp`), `demo.c` (demo routes), `main.c`. Not compiled on their own. |
+| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `static.c` (static files), `client.c` (HTTP client), `connection.c`, `reactor.c`, `eventloop.c`, `sandbox.c` (`--user`, `--seccomp`), `demo.c` (demo routes), `main.c`. Not compiled on their own. |
 | `server.h` | Public API for handlers, and `http_server_config` / `http_server_run()` for library builds. |
 | `example.cpp` | Using the server from C++. |
 | `bench.py` | Benchmark driver (oha-based). |

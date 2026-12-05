@@ -8,6 +8,19 @@
  *       -o test_unit [-lws2_32]
  *   ./test_unit                  (exit status 1 if a check fails)
  */
+#include <pthread.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET tsock;
+#define tclose closesocket
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+typedef int tsock;
+#define tclose close
+#endif
 #include "../server.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -315,6 +328,53 @@ static int s_stale(void* p) {
 }
 #endif
 
+/* ---- HTTP client: a handler that makes the request in g_clo ---- */
+static http_client_options g_clo;
+static struct {
+    int status;
+    char error[160], xtest[64];
+    char* body;
+    size_t len;
+    int pieces;
+} g_clr;
+
+struct client_task { HTTP_TASK; http_client* c; };
+static int s_client(void* p) {
+    struct client_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->c = http_client_request(x, &g_clo);
+        cco_await(http_client_done(x, t->c));
+        g_clr.status = http_client_status(t->c);
+        snprintf(g_clr.error, sizeof g_clr.error, "%s", http_client_error(t->c) ? http_client_error(t->c) : "");
+        http_str h = http_client_header(t->c, "x-test");
+        snprintf(g_clr.xtest, sizeof g_clr.xtest, "%.*s", (int)h.len, h.ptr ? h.ptr : "");
+        g_clr.len = 0;
+        g_clr.pieces = 0;
+        if (!g_clo.stream) {
+            http_str b = http_client_body(t->c);
+            memcpy(g_clr.body, b.ptr ? b.ptr : "", b.len < 300000 ? b.len : 300000);
+            g_clr.len = b.len;
+        } else {
+            while (!http_client_body_done(t->c)) {
+                cco_await(http_client_body_ready(x, t->c));
+                http_str b = http_client_body_take(t->c);
+                if (b.len && g_clr.len + b.len <= 300000) {
+                    memcpy(g_clr.body + g_clr.len, b.ptr, b.len);
+                    g_clr.len += b.len;
+                    ++g_clr.pieces;
+                }
+            }
+            g_clr.status = http_client_status(t->c);
+            snprintf(g_clr.error, sizeof g_clr.error, "%s", http_client_error(t->c) ? http_client_error(t->c) : "");
+        }
+        http_respond(x, 200, "text/plain", "done", 4);
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+
 /* ---- Static files: a directory made in main() ---- */
 static http_static_options g_files = {.index = true};
 static http_static_options g_files_noindex = {.cache_control = "public, max-age=60"};
@@ -326,6 +386,7 @@ static const http_route routes[] = {
     {"GET",  "/stale",       .stream = s_stale,  .task_size = sizeof(struct stale_task)},
 #endif
     {"GET",  "/hello/:name", .handle = h_hello},
+    {"GET",  "/client",      .stream = s_client, .task_size = sizeof(struct client_task)},
     {"POST", "/echo",        .handle = h_echo_body, .body_limit = 1024},
     {"GET",  "/whoami",      .handle = h_whoami},
     {"GET",  "/lines",       .stream = s_lines,  .task_size = sizeof(struct lines_task)},
@@ -935,6 +996,240 @@ static void test_static(void) {
     http_test_stop(t);
 }
 
+/* ---- HTTP client against a canned server (a thread with real sockets) ---- */
+
+static tsock g_up_lfd;
+static int g_up_port;
+static char g_up_last[4096];          /* the last request head (and body) the server got */
+
+static bool up_send(tsock s, const char* d, size_t n) {
+    while (n) {
+        int w = (int)send(s, d, (int)n, 0);
+        if (w <= 0) return false;
+        d += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+#define UP_LIT(s, lit) up_send((s), (lit), sizeof(lit) - 1)
+
+static void* up_conn(void* arg) {
+    tsock s = (tsock)(intptr_t)arg;
+    char buf[65536];
+    size_t have = 0;
+    int nreq = 0;
+    for (;;) {
+        char* end;
+        while (!(end = (have ? strstr(buf, "\r\n\r\n") : NULL))) {
+            if (have >= sizeof buf - 1) goto out;
+            int n = (int)recv(s, buf + have, (int)(sizeof buf - 1 - have), 0);
+            if (n <= 0) goto out;
+            have += (size_t)n;
+            buf[have] = 0;
+        }
+        size_t hl = (size_t)(end - buf) + 4, bl = 0;
+        const char* cl = strstr(buf, "Content-Length: ");
+        if (cl && cl < end) bl = (size_t)strtoul(cl + 16, NULL, 10);
+        while (have < hl + bl) {
+            int n = (int)recv(s, buf + have, (int)(sizeof buf - 1 - have), 0);
+            if (n <= 0) goto out;
+            have += (size_t)n;
+            buf[have] = 0;
+        }
+        snprintf(g_up_last, sizeof g_up_last, "%.*s", (int)(hl + bl), buf);
+        ++nreq;
+        char path[256] = "";
+        sscanf(buf, "%*s %255s", path);
+        bool head = strncmp(buf, "HEAD ", 5) == 0;
+        memmove(buf, buf + hl + bl, have - hl - bl);
+        have -= hl + bl;
+        buf[have] = 0;
+        char out[512];
+        if (!strcmp(path, "/hello") || !strcmp(path, "/hello?a=1")) {
+            snprintf(out, sizeof out, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: req%d\r\n\r\n%s",
+                     nreq, head ? "" : "hello");
+            if (!up_send(s, out, strlen(out))) goto out;
+        } else if (!strcmp(path, "/head")) {
+            if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")) goto out;
+        } else if (!strcmp(path, "/echo")) {
+            snprintf(out, sizeof out, "HTTP/1.1 201 Created\r\nContent-Length: %lu\r\n\r\n", (unsigned long)bl);
+            if (!up_send(s, out, strlen(out)) || !up_send(s, g_up_last + hl, bl)) goto out;
+        } else if (!strcmp(path, "/chunked")) {
+            if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")) goto out;
+            if (!UP_LIT(s, "4\r\ndefg\r\n0\r\nX-Trailer: t\r\n\r\n")) goto out;
+        } else if (!strcmp(path, "/early")) {
+            if (!UP_LIT(s, "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n"
+                           "HTTP/1.1 200 OK\r\nX-Test: final\r\nContent-Length: 2\r\n\r\nok")) goto out;
+        } else if (!strcmp(path, "/close")) {
+            UP_LIT(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil the end");
+            goto out;
+        } else if (!strcmp(path, "/short")) {
+            UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+            goto out;
+        } else if (!strcmp(path, "/big")) {
+            if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n")) goto out;
+            static char big[200000];
+            for (size_t i = 0; i < sizeof big; ++i) big[i] = (char)('a' + i % 26);
+            if (!up_send(s, big, sizeof big)) goto out;
+        } else if (!strcmp(path, "/bad")) {
+            UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!");
+            goto out;
+        } else if (!strcmp(path, "/hugehead")) {
+            if (!UP_LIT(s, "HTTP/1.1 200 OK\r\nX-Big: ")) goto out;
+            static char xs[512];
+            memset(xs, 'x', sizeof xs);
+            for (int i = 0; i < 40; ++i)
+                if (!up_send(s, xs, sizeof xs)) goto out;
+            UP_LIT(s, "\r\nContent-Length: 0\r\n\r\n");
+            goto out;
+        } else if (!strcmp(path, "/slow")) {
+            char tmp[16];
+            recv(s, tmp, sizeof tmp, 0);              /* until the client gives up */
+            goto out;
+        } else if (!strcmp(path, "/garbage")) {
+            UP_LIT(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA");
+        } else {
+            if (!UP_LIT(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")) goto out;
+        }
+    }
+out:
+    tclose(s);
+    return NULL;
+}
+
+static void* up_accept(void* arg) {
+    (void)arg;
+    for (;;) {
+        tsock s = accept(g_up_lfd, NULL, NULL);
+#ifdef _WIN32
+        if (s == INVALID_SOCKET) break;
+#else
+        if (s < 0) break;
+#endif
+        pthread_t th;
+        if (pthread_create(&th, NULL, up_conn, (void*)(intptr_t)s) == 0) pthread_detach(th);
+        else tclose(s);
+    }
+    return NULL;
+}
+
+static bool up_start(void) {
+#ifdef _WIN32
+    WSADATA w;
+    WSAStartup(MAKEWORD(2, 2), &w);
+#endif
+    g_up_lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t al = sizeof a;
+    if (bind(g_up_lfd, (struct sockaddr*)&a, sizeof a) != 0 || listen(g_up_lfd, 64) != 0 ||
+        getsockname(g_up_lfd, (struct sockaddr*)&a, &al) != 0) return false;
+    g_up_port = ntohs(a.sin_port);
+    pthread_t th;
+    if (pthread_create(&th, NULL, up_accept, NULL) != 0) return false;
+    pthread_detach(th);
+    return true;
+}
+
+static int client_run(http_test* t, http_client_options o, const char* path) {
+    static char url[300];
+    if (path) {
+        snprintf(url, sizeof url, "http://127.0.0.1:%d%s", g_up_port, path);
+        o.url = url;
+    }
+    g_clo = o;
+    g_clr.status = -1;
+    g_clr.error[0] = g_clr.xtest[0] = 0;
+    g_clr.len = 0;
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/client", NULL, NULL, 0, &res) == 200);
+    if (getenv("CLDBG")) fprintf(stderr, "  %s -> %d [%s]\n", path ? path : o.url, g_clr.status, g_clr.error);
+    return g_clr.status;
+}
+#define BODY_IS(lit) (g_clr.len == sizeof(lit) - 1 && memcmp(g_clr.body, (lit), g_clr.len) == 0)
+
+static void test_client(void) {
+    if (!up_start()) { CHECK(!"canned server"); return; }
+    g_clr.body = malloc(300000);
+    http_test* t = start();
+
+    CHECK(client_run(t, (http_client_options){0}, "/hello") == 200);
+    CHECK(BODY_IS("hello"));
+    CHECK(!strcmp(g_clr.xtest, "req1"));
+    char host[64];
+    snprintf(host, sizeof host, "Host: 127.0.0.1:%d\r\n", g_up_port);
+    CHECK(strstr(g_up_last, "GET /hello HTTP/1.1\r\n") == g_up_last && strstr(g_up_last, host));
+    /* the same connection again, from the pool */
+    CHECK(client_run(t, (http_client_options){0}, "/hello?a=1") == 200);
+    CHECK(!strcmp(g_clr.xtest, "req2"));
+    CHECK(client_run(t, (http_client_options){.method = "HEAD"}, "/head") == 200);
+    CHECK(g_clr.len == 0 && !g_clr.error[0]);
+    CHECK(client_run(t, (http_client_options){0}, "/hello") == 200);   /* in step after HEAD */
+    CHECK(BODY_IS("hello"));
+
+    CHECK(client_run(t, (http_client_options){.method = "POST", .headers = "Content-Type: text/plain\r\nX-A: 1\r\n",
+                                              .body = "posted", .body_len = 6}, "/echo") == 201);
+    CHECK(BODY_IS("posted"));
+    CHECK(strstr(g_up_last, "POST /echo HTTP/1.1\r\n") && strstr(g_up_last, "X-A: 1\r\n")
+          && strstr(g_up_last, "Content-Length: 6\r\n"));
+    CHECK(client_run(t, (http_client_options){.method = "POST"}, "/echo") == 201);   /* empty body */
+    CHECK(strstr(g_up_last, "Content-Length: 0\r\n") != NULL);
+    CHECK(client_run(t, (http_client_options){0}, "/chunked") == 200);
+    CHECK(BODY_IS("abcdefg"));
+    CHECK(client_run(t, (http_client_options){0}, "/early") == 200);
+    CHECK(BODY_IS("ok") && !strcmp(g_clr.xtest, "final"));
+    CHECK(client_run(t, (http_client_options){0}, "/close") == 200);
+    CHECK(BODY_IS("until the end"));
+    CHECK(client_run(t, (http_client_options){0}, "/missing") == 404);
+    CHECK(client_run(t, (http_client_options){0}, "/garbage") == 200);   /* extra bytes: not reused */
+    CHECK(BODY_IS("ok"));
+    CHECK(client_run(t, (http_client_options){0}, "/hello") == 200);
+    CHECK(client_run(t, (http_client_options){0}, "/big") == 200);
+    CHECK(g_clr.len == 200000 && g_clr.body[199999] == (char)('a' + 199999 % 26));
+
+    /* streamed */
+    CHECK(client_run(t, (http_client_options){.stream = true}, "/big") == 200);
+    CHECK(g_clr.len == 200000 && g_clr.pieces >= 4 && g_clr.body[123456] == (char)('a' + 123456 % 26));
+    CHECK(client_run(t, (http_client_options){.stream = true}, "/chunked") == 200);
+    CHECK(BODY_IS("abcdefg"));
+    CHECK(client_run(t, (http_client_options){.stream = true}, "/short") == 0);
+    CHECK(strstr(g_clr.error, "closed") != NULL);
+
+    /* failures */
+    CHECK(client_run(t, (http_client_options){.max_body = 1000}, "/big") == 0);
+    CHECK(strstr(g_clr.error, "max_body") != NULL);
+    CHECK(client_run(t, (http_client_options){0}, "/short") == 0);
+    CHECK(strstr(g_clr.error, "closed before the end") != NULL);
+    CHECK(client_run(t, (http_client_options){0}, "/bad") == 0);
+    CHECK(client_run(t, (http_client_options){0}, "/hugehead") == 0);
+    CHECK(strstr(g_clr.error, "too large") != NULL);
+    CHECK(client_run(t, (http_client_options){.timeout_ms = 300}, "/slow") == 0);
+    CHECK(strstr(g_clr.error, "timed out") != NULL);
+    CHECK(client_run(t, (http_client_options){.url = "http://127.0.0.1:1/"}, NULL) == 0);
+    CHECK(g_clr.error[0] != 0);
+    static const char* const bad_urls[] = {
+        "https://example.com/", "ftp://x/", "http://", "http:///x", "http://user:pw@127.0.0.1/",
+        "http://127.0.0.1:0/", "http://127.0.0.1:65536/", "http://127.0.0.1:8a/", "http://a b/",
+        "http://127.0.0.1/a b", "http://127.0.0.1/a\r\nX: y", "http://[::1/", "http://[zz]/", "http://[]:80/", NULL,
+    };
+    for (size_t i = 0; i < sizeof bad_urls / sizeof bad_urls[0]; ++i) {
+        CHECK(client_run(t, (http_client_options){.url = bad_urls[i]}, NULL) == 0);
+        CHECK(g_clr.error[0] != 0);
+    }
+    static const char* const bad_headers[] = {
+        "X-A: 1", "X-A: 1\r\nX-B: 2", "Host: other\r\n", "content-length: 5\r\n", "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n", "X A: 1\r\n", ": 1\r\n", "X-A: 1\nX-B: 2\r\n", "X-A: \x01\r\n", "NoColon\r\n",
+    };
+    for (size_t i = 0; i < sizeof bad_headers / sizeof bad_headers[0]; ++i)
+        CHECK(client_run(t, (http_client_options){.headers = bad_headers[i]}, "/hello") == 0);
+    CHECK(client_run(t, (http_client_options){.method = "GE T"}, "/hello") == 0);
+    CHECK(client_run(t, (http_client_options){.method = "GET\r\n"}, "/hello") == 0);
+    CHECK(client_run(t, (http_client_options){0}, "/hello") == 200);   /* still fine */
+    http_test_stop(t);
+    free(g_clr.body);
+}
+
 int main(void) {
     for (size_t i = 0; i < sizeof g_big; ++i) g_big[i] = (char)('a' + (i * 7 + i / 251) % 26);
     files_setup();
@@ -943,6 +1238,7 @@ int main(void) {
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
         {"static", test_static}, {"reload", test_reload},
+        {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},
 #endif

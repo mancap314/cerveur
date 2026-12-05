@@ -143,8 +143,10 @@ if os.name != "nt":
     with open(conf, "w") as f:
         f.write("--header-timeout=5000\n")
     log = os.path.join(cfgdir, "err.log")
+    stderr_path = os.path.join(cfgdir, "stderr.txt")
+    stderr_file = open(stderr_path, "w")
     srv = subprocess.Popen([SERVER, "--bind=127.0.0.1", f"--config={conf}", f"--error-log={log}",
-                            str(PORT + 2), "2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            str(PORT + 2), "2"], stdout=subprocess.DEVNULL, stderr=stderr_file)
     try:
         wait_port(PORT + 2)
         check("served before the reload", [get(PORT + 2)[0] for _ in range(3)] == [200] * 3)
@@ -164,7 +166,12 @@ if os.name != "nt":
         check("invalid settings on SIGHUP change nothing", "nothing changed" in open(log).read()
               and srv.poll() is None)
     finally:
+        died = srv.poll()
         srv.kill(); srv.wait()
+        stderr_file.close()
+        if died is not None:                    # (a sanitizer report, for instance)
+            print(f"  the server exited with {died}; its stderr:")
+            print(open(stderr_path).read()[-6000:])
 
     print("graceful shutdown (Linux)")
     srv = subprocess.Popen([SERVER, "--bind=127.0.0.1", "--drain-ms=1500", str(PORT + 3), "1"],

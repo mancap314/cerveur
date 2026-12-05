@@ -131,6 +131,24 @@ hidden one inside it. Two independent layers:
 The C tests try 38 traversal and naming tricks (`tests/test_unit.c`,
 `test_static`), and on Linux symbolic links in and out of the root.
 
+### Responses read by the HTTP client
+
+A server a handler calls with `http_client_request()` is less trusted than
+the application: it may be compromised, or simply broken. Its responses are
+parsed by llhttp in strict mode (the same as requests; duplicate
+`Content-Length`, bad chunk sizes and a status below 100 are refused), into
+a head of at most 16 KB and 64 headers and a body of at most `max_body`
+(8 MiB by default; pieces of up to 64 KB when streamed). Every step has a
+deadline (connect, and the whole exchange), so a server that stops answering
+holds a worker thread no longer than `timeout_ms`. A connection goes back
+to the pool only after a complete response with nothing after it. The parser
+is fuzzed by `fuzz_client`, with the checks on urls and extra request
+headers (no user names, spaces or control characters; whole `CRLF` lines,
+no `Host`/`Content-Length`/`Transfer-Encoding`/`Connection`), so a value
+from a request can't add headers or a second request. Which hosts a handler
+may reach is the application's call: a url built from client input can
+reach internal addresses (SSRF).
+
 ### Memory safety
 
 The server is C. What keeps that in check:
@@ -143,7 +161,8 @@ The server is C. What keeps that in check:
   headers (`fuzz_proxy`), the response formatter (`fuzz_fmt`), the
   per-address limits (`fuzz_limits`), log escaping (`fuzz_log`), the request
   helpers (`fuzz_helpers`: queries, forms, cookies, the JSON writer) and
-  static-file paths and headers (`fuzz_static`).
+  static-file paths and headers (`fuzz_static`), and the HTTP client's
+  response parser and request checks (`fuzz_client`).
 - A nightly fuzzing run of an hour per target, on a corpus kept and
   minimised from night to night, with a coverage report of what the corpora
   reach in `src/` (`.github/workflows/fuzz-nightly.yml`).
@@ -169,8 +188,10 @@ The server is C. What keeps that in check:
   that allows only the system calls the server makes; any other fails with
   `EPERM` (`--seccomp=log` only logs it, to find what a handler needs). It
   limits what an attacker can do with a bug in the server or a handler: no
-  new programs, threads, sockets or outgoing connections. (So a handler that
-  connects to a database can't run under it yet.)
+  new programs, threads, sockets or outgoing connections.
+  `--seccomp=client` also allows `socket`, `connect` and `bind`, for the
+  HTTP client (and a database client); it gives up "no outgoing
+  connections", the rest stays.
 - **systemd:** `deploy/cerveur.service` runs it with a dynamic user, a
   read-only file system except the log directory, no new privileges, and
   only IPv4, IPv6 and Unix sockets, alongside `--seccomp`.

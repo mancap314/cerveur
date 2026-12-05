@@ -40,12 +40,14 @@ static bool inherit_check(int fd) {
 static bool inherit_systemd(void) {
     const char* pid = getenv("LISTEN_PID");
     const char* fds = getenv("LISTEN_FDS");
-    if (!pid || !fds || atoll(pid) != (long long)getpid()) return true;
-    int n = atoi(fds);
-    if (n < 1 || n > INHERIT_MAX) {
+    char* end;
+    if (!pid || !fds || strtoll(pid, &end, 10) != (long long)getpid() || *end) return true;
+    long count = strtol(fds, &end, 10);
+    if (*end || count < 1 || count > INHERIT_MAX) {
         fprintf(stderr, "socket activation: LISTEN_FDS=%s: expected 1 to %d sockets\n", fds, INHERIT_MAX);
         return false;
     }
+    int n = (int)count;
     for (int i = 0; i < n; ++i) {
         if (!inherit_check(3 + i)) {
             fprintf(stderr, "socket activation: descriptor %d isn't a listening socket\n", 3 + i);
@@ -162,7 +164,8 @@ static void* handoff_run(void* arg) {
             if (n > 0 && sendmsg(c, &m, MSG_NOSIGNAL) > 0 && read(c, &ready, 1) == 1 && ready == 'R') {
                 close(c);
                 atomic_store(&g_handed_off, true);
-                pthread_kill(g_main_thread, SIGTERM);  /* main: drain, then exit */
+                /* main waits for SIGTERM in sigwait(): this asks it to drain and exit */
+                pthread_kill(g_main_thread, SIGTERM);  // NOLINT(bugprone-bad-signal-to-kill-thread,cert-pos44-c)
                 return NULL;
             }
         }

@@ -141,7 +141,9 @@ static void http_date_format(int64_t t, char out[30]) {
     size_t w = (size_t)(((days % 7) + 7) % 7);
     /* By hand: every field has a fixed width, and no locale gets a say. */
     memcpy(out, k_wday + (size_t)3 * w, 3);
-    memcpy(out + 3, ", 00 ", 5);
+    out[3] = ',';
+    out[4] = ' ';
+    out[7] = ' ';
     out[5] = (char)('0' + d / 10);
     out[6] = (char)('0' + d % 10);
     memcpy(out + 8, k_month + (size_t)3 * (m - 1), 3);

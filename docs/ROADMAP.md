@@ -163,18 +163,19 @@ The Linux build has had no performance work yet; Windows did.
 
 ### F1. Static files (M)
 
-- [ ] `http_static(prefix, root_dir, options)` building a route: `GET`/`HEAD`,
+- [x] `http_static(prefix, root_dir, options)` building a route: `GET`/`HEAD`,
       `Content-Type` from the extension (built-in table), `ETag` (size and
       modification time) and `Last-Modified` with `304` answers, `Range` with
       a single range (`206`/`416`), `Cache-Control` per option, optional
-      `index.html`, no directory listings.
-- [ ] Security: decode the path once, reject `..`, `NUL`, backslashes and
+      `index.html`, no directory listings. 0.4: `HTTP_STATIC(prefix, &options)`.
+- [x] Security: decode the path once, reject `..`, `NUL`, backslashes and
       drive letters (Windows), open files relative to a directory handle
       (`openat` with `RESOLVE_BENEATH` on Linux 5.6+), refuse symbolic links
       leaving the root, no hidden files by default. A fuzz target for path
-      handling, and a test suite of traversal attempts.
-- [ ] Files are opened and read on the worker pool, never on the reactor;
-      the transfer uses §P5.
+      handling, and a test suite of traversal attempts. 0.4 (`fuzz_static`,
+      38 attempts in `test_static`).
+- [x] Files are opened and read on the worker pool, never on the reactor;
+      the transfer uses §P5. 0.4: read in pieces of up to 256 KB (§P5 later).
 - [ ] Precompressed files: serve `file.br` / `file.gz` next to `file` when
       the client accepts them (no compression at request time).
 
@@ -183,12 +184,14 @@ The Linux build has had no performance work yet; Windows did.
 `tcp_open` gives raw TCP. An HTTP client on top of it, with the same
 coroutine style:
 
-- [ ] `http_client_request(x, &t->req, "GET", url, headers, body)` then
+- [x] `http_client_request(x, &t->req, "GET", url, headers, body)` then
       `cco_await(http_client_done(&t->req))`; response head, then the body
       as a stream (same API shape as `http_body_ready` / `http_body_take`).
-- [ ] llhttp in response mode for parsing; connection pooling per
+      0.4: `http_client_request(x, &options)`, the exchange on the worker pool.
+- [x] llhttp in response mode for parsing; connection pooling per
       (host, port) on each reactor; timeouts for connect, head and whole
-      request; limits on response head and body size.
+      request; limits on response head and body size. 0.4: one pool for the
+      process, `fuzz_client`, `--seccomp=client`.
 - [ ] No TLS at first (calls to services on a private network); TLS once §F4
       exists.
 
@@ -243,18 +246,18 @@ deployments:
 
 ### F7. Zero-downtime reload and upgrade (M)
 
-- [ ] Configuration reload on `SIGHUP` (Linux) or `http_server_reload()`:
+- [x] Configuration reload on `SIGHUP` (Linux) or `http_server_reload()`:
       new limits, trusted proxies and log settings for new connections
       without a restart. Only for settings that can change safely; the rest
-      require a restart and say so.
-- [ ] Binary upgrade on Linux: the old process passes its listening sockets
+      require a restart and say so. 0.4, with `--config=FILE`.
+- [x] Binary upgrade on Linux: the old process passes its listening sockets
       to the new one (over a Unix socket, or systemd socket activation with
       `LISTEN_FDS`), stops accepting, and drains its connections for up to
       `--drain-ms`. On Windows, document the alternative (two instances
-      behind the proxy).
-- [ ] Shutdown: stop accepting, mark `/readyz` as down, wait `--drain-ms`,
+      behind the proxy). 0.4: `--handoff=PATH`, `LISTEN_FDS`.
+- [x] Shutdown: stop accepting, mark `/readyz` as down, wait `--drain-ms`,
       send `Connection: close` on the next response of every keep-alive
-      connection, close WebSockets with code 1001, then stop.
+      connection, close WebSockets with code 1001, then stop. 0.4.
 
 ### F8. More platforms (M)
 
@@ -272,21 +275,23 @@ deployments:
 
 Every one of these parses untrusted input: each gets a fuzz target and limits.
 
-- [ ] Cookies: `http_cookie(x, name)` and `http_set_cookie(x, name, value,
+- [x] Cookies: `http_cookie(x, name)` and `http_set_cookie(x, name, value,
       options)` with secure defaults (`HttpOnly`, `Secure` when the scheme is
-      `https`, `SameSite=Lax`).
-- [ ] Forms: `application/x-www-form-urlencoded` body fields
-      (`http_form(x, key, buf, cap)`, the same shape as `http_query`).
+      `https`, `SameSite=Lax`). 0.4.
+- [x] Forms: `application/x-www-form-urlencoded` body fields
+      (`http_form(x, key, buf, cap)`, the same shape as `http_query`). 0.4.
 - [ ] Multipart (`multipart/form-data`) as a stream: a streaming handler
       receives each part's headers, then its data in chunks, so large
       uploads never sit in memory. Limits on the number of parts and header
       size.
-- [ ] JSON: no built-in parser; documented integration with yyjson (fast,
+- [x] JSON: no built-in parser; documented integration with yyjson (fast,
       MIT), with an example reading a request and writing a response, and a
       small helper to write escaped JSON strings with the built-in
-      formatter.
-- [ ] `http_redirect(x, status, location)`, `Accept` negotiation helper,
-      typed header helpers (`http_header_int`, ...).
+      formatter. 0.4: yyjson built in as an option (`http_json_body()`), and a
+      JSON writer (`http_json`).
+- [x] `http_redirect(x, status, location)`, `Accept` negotiation helper.
+      0.4 (`http_redirect()`, `http_accepts()`).
+- [ ] Typed header helpers (`http_header_int`, ...).
 
 ### D2. Hooks that can wait (M)
 
@@ -302,25 +307,27 @@ Every one of these parses untrusted input: each gets a fuzz target and limits.
 The rule "local variables don't survive a `cco_await`" is the easiest way to
 get a bug with this library.
 
-- [ ] A debug build mode (`-DHTTP_DEBUG`) that fills the stack area a handler
+- [x] A debug build mode (`-DHTTP_DEBUG`) that fills the stack area a handler
       used with a pattern before each resume, so a local read after an
       await gives an obviously wrong value instead of an occasionally right
-      one. Document it next to the rule.
-- [ ] Helpers for the common shapes, so fewer handlers need to be written as
+      one. Document it next to the rule. 0.4.
+- [x] Helpers for the common shapes, so fewer handlers need to be written as
       coroutines: send a whole buffer of any size (`http_send_all`), send
       lines from a callback until it returns false, forward an outbound
-      stream to the client.
+      stream to the client. 0.4: `http_send_all()`, `http_send_from()`
+      (forwarding: with the HTTP client's `.stream`).
 - [ ] More C++ examples covering the pitfalls, and a check in CI that
       `example.cpp` builds with `-Werror` on GCC, Clang and MSVC.
 
 ### D4. Testing without sockets (M)
 
-- [ ] An in-process test client: `http_test_request(app, "GET", "/users/42",
+- [x] An in-process test client: `http_test_request(app, "GET", "/users/42",
       headers, body)` returning status, headers and body, running the real
       parser, router, hooks and handlers on a reactor without a socket.
       Works for streaming handlers, and for WebSockets with a scripted peer.
-- [ ] Use it for a C unit test suite of our own, run in CI, next to the
-      Python suites.
+      0.4: `http_test_*`, with a fake clock.
+- [x] Use it for a C unit test suite of our own, run in CI, next to the
+      Python suites. 0.4: `tests/test_unit.c`.
 
 ### D5. Documentation (M)
 

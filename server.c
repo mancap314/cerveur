@@ -286,6 +286,7 @@ struct http_task { HTTP_TASK; };
 #include "src/metrics.c"
 #include "src/helpers.c"
 #include "src/static.c"
+#include "src/client.c"
 #include "src/connection.c"
 #include "src/reactor.c"
 #include "src/upgrade.c"

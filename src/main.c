@@ -198,7 +198,7 @@ static bool config_check(const http_server_config* cfg) {
         fprintf(stderr, "invalid settings: group needs user\n");
         ok = false;
     }
-    if (cfg->seccomp < HTTP_SECCOMP_OFF || cfg->seccomp > HTTP_SECCOMP_LOG) {
+    if (cfg->seccomp < HTTP_SECCOMP_OFF || cfg->seccomp > HTTP_SECCOMP_CLIENT) {
         fprintf(stderr, "invalid setting: seccomp = %d\n", cfg->seccomp);
         ok = false;
     }
@@ -225,10 +225,10 @@ static void print_config(const http_server_config* cfg) {
            cfg->log_format == HTTP_LOG_TEXT ? "text" : "json", log_level_names[cfg->log_level],
            cfg->log_query ? "true" : "false", cfg->admin ? cfg->admin : "(none)");
     printf("defer_accept = %s\n", cfg->defer_accept ? "true" : "false");
-    static const char* const seccomp_names[] = {"off", "on", "log"};
+    static const char* const seccomp_names[] = {"off", "on", "log", "client"};
     printf("user = %s\ngroup = %s\nseccomp = %s\n", cfg->user ? cfg->user : "(unchanged)",
            cfg->group ? cfg->group : cfg->user ? "(the user's)" : "(unchanged)",
-           cfg->seccomp >= 0 && cfg->seccomp <= 2 ? seccomp_names[cfg->seccomp] : "?");
+           cfg->seccomp >= 0 && cfg->seccomp <= 3 ? seccomp_names[cfg->seccomp] : "?");
     printf("handoff = %s\n", cfg->handoff ? cfg->handoff : "(none)");
 }
 
@@ -258,8 +258,9 @@ static void usage(const char* prog) {
         "  --admin=ADDR:PORT      admin listener: /metrics, /healthz, /readyz (e.g. 127.0.0.1:9090)\n"
         "  --user=NAME            Linux: run as this user once the ports are open (start as root)\n"
         "  --group=NAME           Linux: ... and this group (default: the user's own)\n"
-        "  --seccomp[=on|log]     Linux: allow only the system calls the server makes (log: the\n"
-        "                         kernel logs the others instead of refusing them)\n"
+        "  --seccomp[=on|log|client]  Linux: allow only the system calls the server makes (log:\n"
+        "                         the kernel logs the others instead of refusing them; client:\n"
+        "                         also outgoing connections, for the HTTP client)\n"
         "  --handoff=PATH         Linux: take the listening sockets of the server running with\n"
         "                         the same PATH (it then drains and exits), and offer ours\n"
         "                         to the next one: upgrades without refusing a connection\n"
@@ -327,8 +328,9 @@ static int parse_args_inner(http_server_config* cfg, int argc, char* argv[]) {
         case OPT_SECCOMP:
             if (!optarg || strcmp(optarg, "on") == 0) cfg->seccomp = HTTP_SECCOMP_ON;
             else if (strcmp(optarg, "log") == 0) cfg->seccomp = HTTP_SECCOMP_LOG;
+            else if (strcmp(optarg, "client") == 0) cfg->seccomp = HTTP_SECCOMP_CLIENT;
             else if (strcmp(optarg, "off") == 0) cfg->seccomp = HTTP_SECCOMP_OFF;
-            else { fprintf(stderr, "%s: --seccomp: on, log or off, got '%s'\n", argv[0], optarg); return 2; }
+            else { fprintf(stderr, "%s: --seccomp: on, log, client or off, got '%s'\n", argv[0], optarg); return 2; }
             break;
         case OPT_FORMAT:
             if (strcmp(optarg, "json") == 0) cfg->log_format = HTTP_LOG_JSON;
@@ -370,7 +372,7 @@ static int parse_args_inner(http_server_config* cfg, int argc, char* argv[]) {
    real command line, which wins. Returns the combined argument list (its
    strings stay allocated: settings point into them), or NULL after printing
    what's wrong. */
-#define CONFIG_FILE_MAX (64 * 1024)
+#define CONFIG_FILE_MAX ((size_t)64 * 1024)
 #define CONFIG_ARGS_MAX 256
 static char** config_expand(int argc, char* argv[], int* out_argc) {
     const char* path = NULL;
@@ -508,10 +510,19 @@ static int reload_apply(const http_server_config* n) {
             num_set(&g_cfg, s, v);
         }
     }
-    g_cfg.log_level = n->log_level;
-    g_cfg.log_query = n->log_query;
+    /* (written only when they change: threads off the reactors read them) */
+    if (g_cfg.log_level != n->log_level) g_cfg.log_level = n->log_level;
+    if (g_cfg.log_query != n->log_query) g_cfg.log_query = n->log_query;
     if (!str_same(n->trust_proxy, g_cfg.trust_proxy)) {
-        g_cfg.trust_proxy = n->trust_proxy;
+        static char* owned;                     /* the copy made by the last reload */
+        char* copy = n->trust_proxy ? strdup(n->trust_proxy) : NULL;
+        if (n->trust_proxy && !copy) {
+            log_event(NULL, HTTP_LOG_ERROR, "reload-oom", "reload: out of memory, trust_proxy unchanged");
+            return restart;
+        }
+        g_cfg.trust_proxy = copy;
+        free(owned);
+        owned = copy;
         g_ntrusted = 0;
         if (g_cfg.trust_proxy) parse_trusted(g_cfg.trust_proxy, true);
         if (g_cfg.proxy_protocol && g_ntrusted == 0) parse_trusted("127.0.0.1,::1", true);
@@ -559,10 +570,6 @@ int http_server_reload(const http_server_config* cfg) {
         return -1;
     }
     http_server_config n = *cfg;
-    if (n.trust_proxy && !(n.trust_proxy = strdup(n.trust_proxy))) {   /* (kept: the old one may */
-        pthread_mutex_unlock(&g_reload_mu);                               /*  be the caller's) */
-        return -1;
-    }
     world_stop();
     int restart = reload_apply(&n);
     world_start();
@@ -734,6 +741,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
            g_cfg.proxy_protocol ? ", PROXY protocol" : "", g_ntrusted, g_ntrusted == 1 ? "y" : "ies",
            g_pool.nthreads, g_cfg.max_connections, g_cfg.user ? ", running as " : "",
            g_cfg.user ? g_cfg.user : "", g_cfg.seccomp == HTTP_SECCOMP_ON ? ", seccomp on"
+           : g_cfg.seccomp == HTTP_SECCOMP_CLIENT ? ", seccomp on (outgoing connections allowed)"
            : g_cfg.seccomp == HTTP_SECCOMP_LOG ? ", seccomp logging" : "");
     fflush(stdout);
     if (!upgrade_start()) _exit(1);            /* (tells the server we took over from) */

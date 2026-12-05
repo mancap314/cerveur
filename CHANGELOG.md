@@ -42,6 +42,14 @@ change the API).
 - Upgrades without refusing a connection (Linux): `--handoff=PATH` passes the
   listening sockets to a new server, the old one drains and exits; systemd
   socket activation (`LISTEN_FDS`). New suite `test_upgrade.py`.
+- HTTP client: `http_client_request()` and `cco_await(http_client_done())`
+  from handlers, for `http://` servers. The exchange runs on the worker pool
+  with connect and overall timeouts; llhttp parses the response (strict);
+  limits on the head (16 KB, 64 headers) and body (`max_body`, 8 MiB by
+  default); the body whole or in pieces (`.stream`); idle connections kept
+  per host and port and reused, with one retry for idempotent methods on a
+  connection the server had closed. `--seccomp=client` allows outgoing
+  connections. Fuzz target `fuzz_client`.
 - Handler debug mode, `-DHTTP_DEBUG` (CMake `CERVEUR_DEBUG`, Meson
   `handler_debug`): the stack is poisoned before each resume, so a local
   variable read after `cco_await` reads `0xA5A5A5A5` instead of a plausible
@@ -51,6 +59,11 @@ change the API).
 - Query keys are compared decoded (`?a%62=1` matches `ab`).
 - `http_send()` of more than `HTTP_SEND_MAX` bytes still truncates, and now
   logs `send-too-big`.
+
+### Fixed
+- Reopening the log files on `SIGHUP` could close a file while another
+  thread (main, a worker) was writing a line to it; the files are now
+  swapped under a lock (found by ThreadSanitizer).
 
 ## [0.3.0] - 2026-12-05
 

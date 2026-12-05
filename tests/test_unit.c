@@ -17,6 +17,7 @@ static int g_checks, g_failed;
 #define CHECK(cond) do { ++g_checks; if (!(cond)) { ++g_failed; \
     fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 #define CHECK_STR(s, lit) CHECK(http_str_eq((s), (lit)))
+#define SEND_LIT(tc, lit) http_test_send((tc), (lit), sizeof(lit) - 1)
 
 static bool str_has(http_str s, const char* needle) {
     size_t n = strlen(needle);
@@ -171,6 +172,68 @@ static void h_bad_header(http_ctx* x) {
     http_respond(x, 200, "text/plain", "no", 2);
 }
 
+
+/* ---- helpers ---- */
+static void h_query(http_ctx* x) {
+    char a[64] = "-", s[8] = "-";
+    long long n = -1;
+    bool has_a = http_query(x, "a b", a, sizeof a);
+    bool has_n = http_query_int(x, "n", &n);
+    bool fits = http_query(x, "long", s, sizeof s);
+    size_t it = 0, count = 0;
+    http_str k, v;
+    char all[256] = "";
+    while (http_query_next(x, &it, &k, &v)) {
+        char kb[32], vb[32];
+        if (http_url_decode(k, kb, sizeof kb) < 0 || http_url_decode(v, vb, sizeof vb) < 0) continue;
+        size_t l = strlen(all);
+        snprintf(all + l, sizeof all - l, "%s%s=%s", count++ ? "," : "", kb, vb);
+    }
+    http_respondf(x, 200, "text/plain", "a=%s n=%lld/%d long=%d all=%s", has_a ? a : "(none)", n, has_n, fits, all);
+}
+static void h_form(http_ctx* x) {
+    char name[32] = "(none)";
+    long long age = -1;
+    http_form(x, "name", name, sizeof name);
+    bool ok = http_form_int(x, "age", &age);
+    http_respondf(x, 200, "text/plain", "%s %lld %d", name, age, ok);
+}
+static void h_cookie(http_ctx* x) {
+    http_str sid = http_cookie(x, "sid");
+    http_set_cookie(x, "seen", "yes", NULL);
+    http_set_cookie(x, "pref", "dark", &(http_cookie_opts){.max_age = 3600, .same_site = HTTP_SAMESITE_STRICT,
+                                                            .script_access = true, .path = "/app"});
+    bool bad = http_set_cookie(x, "evil", "a;b", NULL);
+    http_set_cookie(x, "old", "", &(http_cookie_opts){.max_age = HTTP_COOKIE_EXPIRE});
+    http_respondf(x, 200, "text/plain", "%.*s|%d", (int)sid.len, sid.ptr ? sid.ptr : "", bad);
+}
+static void h_json(http_ctx* x) {
+    http_json j;
+    http_json_init(&j);
+    http_json_object(&j);
+    http_json_key(&j, "id");     http_json_int(&j, -42);
+    http_json_key(&j, "name");   http_json_string(&j, "a \"b\"\n<script>\xe2\x80\xa8\xff");
+    http_json_key(&j, "list");   http_json_array(&j);
+    http_json_double(&j, 1.5);   http_json_bool(&j, true); http_json_null(&j); http_json_string(&j, NULL);
+    http_json_end(&j);
+    http_json_key(&j, "empty");  http_json_object(&j); http_json_end(&j);
+    http_json_end(&j);
+    http_json_respond(x, 200, &j);
+}
+static void h_json_bad(http_ctx* x) {
+    http_json j;
+    http_json_init(&j);
+    http_json_object(&j);
+    http_json_int(&j, 1);                               /* no key: misuse */
+    http_json_end(&j);
+    http_json_respond(x, 200, &j);
+}
+static void h_redirect(http_ctx* x) { http_redirect(x, 303, "/elsewhere"); }
+static void h_accept(http_ctx* x) {
+    http_respondf(x, 200, "text/plain", "%d%d%d", http_accepts(x, "application/json"),
+                  http_accepts(x, "text/html"), http_accepts(x, "image/png"));
+}
+
 static const http_route routes[] = {
     {"GET",  "/hello/:name", .handle = h_hello},
     {"POST", "/echo",        .handle = h_echo_body, .body_limit = 1024},
@@ -184,6 +247,13 @@ static const http_route routes[] = {
     {"GET",  "/feed",        .stream = s_feed,   .task_size = sizeof(struct feed_task)},
     {"POST", "/publish",     .handle = h_publish},
     {"GET",  "/bad-header",  .handle = h_bad_header},
+    {"GET",  "/q",           .handle = h_query},
+    {"POST", "/form",        .handle = h_form},
+    {"GET",  "/cookie",      .handle = h_cookie},
+    {"GET",  "/json",        .handle = h_json},
+    {"GET",  "/json-bad",    .handle = h_json_bad},
+    {"GET",  "/redirect",    .handle = h_redirect},
+    {"GET",  "/accept",      .handle = h_accept},
     {.pattern = "/admin/", .group = admin_routes, .hooks = guard_list},
     {0},
 };
@@ -285,7 +355,7 @@ static void test_clock(void) {
     http_server_config cfg;
     http_config_init(&cfg);
     http_test_conn* slow = http_test_connect(t, NULL);
-    http_test_send(slow, "GET / HTTP/1.1\r\n", 16);
+    SEND_LIT(slow, "GET / HTTP/1.1\r\n");
     http_test_advance(t, cfg.header_timeout_ms - 1);
     CHECK(!http_test_closed(slow));
     http_test_advance(t, 1);
@@ -317,7 +387,7 @@ static void test_connections(void) {
 
     /* malformed request: 400, and the connection closes */
     http_test_conn* bad = http_test_connect(t, NULL);
-    http_test_send(bad, "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", 76);
+    SEND_LIT(bad, "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
     CHECK(http_test_next(bad, &res) == 1);
     CHECK(res.status == 400);
     CHECK(http_test_closed(bad));
@@ -325,7 +395,7 @@ static void test_connections(void) {
 
     /* the client closes mid-request */
     http_test_conn* gone = http_test_connect(t, NULL);
-    http_test_send(gone, "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc", 57);
+    SEND_LIT(gone, "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc");
     http_test_close(gone);
     CHECK(http_test_closed(gone));
 
@@ -399,11 +469,70 @@ static void test_metrics(void) {
     http_test_stop(t);
 }
 
+
+static int count_headers(const http_test_response* res, const char* name) {
+    int n = 0;
+    size_t nl = strlen(name);
+    for (size_t i = 0; i + nl + 2 < res->head.len; ++i)
+        if ((i == 0 || res->head.ptr[i - 1] == '\n') && strncasecmp(res->head.ptr + i, name, nl) == 0
+            && res->head.ptr[i + nl] == ':')
+            ++n;
+    return n;
+}
+
+static void test_helpers(void) {
+    http_test* t = start();
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/q?a+b=x%26y&n=-17&long=123456789&a+b=second&&k", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "a=x&y n=-17/1 long=0 all=a b=x&y,n=-17,long=123456789,a b=second,k=");
+    CHECK(http_test_request(t, "GET", "/q?n=12x", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "a=(none) n=-1/0 long=0 all=n=12x");
+    CHECK(http_test_request(t, "GET", "/q?n=99999999999999999999", NULL, NULL, 0, &res) == 200);
+    CHECK(str_has(res.body, "n=-1/0"));
+
+    CHECK(http_test_request(t, "POST", "/form", "Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n",
+                            "name=Ada+L%C3%B6&age=36", 23, &res) == 200);
+    CHECK_STR(res.body, "Ada L\xc3\xb6 36 1");
+    CHECK(http_test_request(t, "POST", "/form", "Content-Type: text/plain\r\n", "name=x&age=1", 12, &res) == 200);
+    CHECK_STR(res.body, "(none) -1 0");
+
+    CHECK(http_test_request(t, "GET", "/cookie", "Cookie: a=1; sid=\"abc123\" ; b=2\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "abc123|0");
+    CHECK(count_headers(&res, "set-cookie") == 3);
+    CHECK_STR(http_test_header(&res, "set-cookie"), "seen=yes; Path=/; HttpOnly; SameSite=Lax");
+    CHECK(str_has(res.head, "pref=dark; Path=/app; Max-Age=3600; SameSite=Strict\r\n"));
+    CHECK(str_has(res.head, "old=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n"));
+    /* over HTTPS (a trusted proxy says so): Secure */
+    http_test_conn* p = http_test_connect(t, "10.0.0.1");
+    http_test_send_request(p, "GET", "/cookie", "X-Forwarded-Proto: https\r\n", NULL, 0);
+    CHECK(http_test_next(p, &res) == 1);
+    CHECK_STR(http_test_header(&res, "set-cookie"), "seen=yes; Path=/; HttpOnly; Secure; SameSite=Lax");
+    CHECK(http_test_request(t, "GET", "/cookie", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "|0");
+
+    CHECK(http_test_request(t, "GET", "/json", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(http_test_header(&res, "content-type"), "application/json");
+    CHECK_STR(res.body, "{\"id\":-42,\"name\":\"a \\\"b\\\"\\n\\u003cscript\\u003e\\u2028\\ufffd\","
+                        "\"list\":[1.5,true,null,null],\"empty\":{}}");
+    CHECK(http_test_request(t, "GET", "/json-bad", NULL, NULL, 0, &res) == 500);
+
+    CHECK(http_test_request(t, "GET", "/redirect", NULL, NULL, 0, &res) == 303);
+    CHECK_STR(http_test_header(&res, "location"), "/elsewhere");
+
+    CHECK(http_test_request(t, "GET", "/accept", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "111");
+    CHECK(http_test_request(t, "GET", "/accept", "Accept: application/json, text/*;q=0.5\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "110");
+    CHECK(http_test_request(t, "GET", "/accept", "Accept: */*, text/html;q=0\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "101");
+    http_test_stop(t);
+}
+
 int main(void) {
     struct { const char* name; void (*fn)(void); } tests[] = {
         {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
-        {"metrics", test_metrics},
+        {"metrics", test_metrics}, {"helpers", test_helpers},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
         int before = g_failed;

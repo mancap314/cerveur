@@ -290,8 +290,8 @@ static int fill(struct conn* c) {
         c->in_off = 0;
     }
     if (c->in_len == c->in_cap) return 0;
-    if (__builtin_expect(c->mem != NULL, 0)) return mem_fill(c);
 #ifdef _WIN32
+    if (c->mem) return mem_fill(c);             /* an http_test connection: no socket */
     rd_post(c, false);
     return c->rd.state == IO_DONE ? rd_take(c) : 0;
 #else
@@ -305,6 +305,9 @@ static int fill(struct conn* c) {
         return (int)n;
     }
     if (n < 0 && would_block()) { IOSTAT(c->r, IO_RECV_EMPTY, 1); return 0; }
+    /* An http_test connection has no socket (recv failed with EBADF): it is
+       checked for only here, so it costs real connections nothing. */
+    if (__builtin_expect(c->mem != NULL, 0)) return mem_fill(c);
     return -1;
 #endif
 }
@@ -356,25 +359,6 @@ static int url_decode(http_str src, char* dst, size_t cap, bool plus_is_space) {
     }
     if (cap) dst[j] = '\0';
     return (int)j;
-}
-
-/* Find query parameter `key`, decode its value into buf. */
-bool http_query(const http_ctx* x, const char* key, char* buf, size_t cap) {
-    size_t klen = strlen(key);
-    const char* p = x->query.ptr;
-    const char* end = p + x->query.len;
-    while (p < end) {
-        const char* amp = memchr(p, '&', (size_t)(end - p));
-        const char* stop = amp ? amp : end;
-        const char* eq = memchr(p, '=', (size_t)(stop - p));
-        const char* kend = eq ? eq : stop;
-        if ((size_t)(kend - p) == klen && memcmp(p, key, klen) == 0) {
-            http_str v = eq ? (http_str){eq + 1, (size_t)(stop - eq - 1)} : (http_str){"", 0};
-            return url_decode(v, buf, cap, true) >= 0;
-        }
-        p = stop + 1;
-    }
-    return false;
 }
 
 /* ---- Streaming request body ---- */
@@ -1037,21 +1021,25 @@ static int send_from(struct conn* c, const char* buf, size_t len, size_t* off) {
 static int flush(struct conn* c) {
     http_ctx* x = c->x;
     if (!x) return 1;
-    if (__builtin_expect(c->mem != NULL, 0)) return mem_flush(c);
     close_chunk(x);
     size_t off = (size_t)x->out_off;
     int r = send_from(c, x->out, (size_t)x->out_len, &off);
     x->out_off = (int)off;
-    if (r <= 0) return r;
+    if (r <= 0) goto failed;
     x->out_off = x->out_len = 0;
     r = send_from(c, x->ext, x->ext_len, &x->ext_off);
-    if (r <= 0) return r;
+    if (r <= 0) goto failed;
     if (x->ext) {
         free(x->ext);
         x->ext = NULL;
         x->ext_len = x->ext_off = 0;
     }
     return 1;
+failed:
+    /* An http_test connection has no socket (send failed with EBADF): checked
+       for only here, as in fill(). */
+    if (__builtin_expect(r < 0 && c->mem != NULL, 0)) return mem_flush(c);
+    return r;
 }
 #endif
 

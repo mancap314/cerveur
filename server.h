@@ -270,6 +270,80 @@ bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
 #define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
 
+/* ---- Helpers: query strings, forms, cookies, JSON, redirects ----
+   Query and form values are decoded (%XX, + as space) into the caller's
+   buffer; false if the key is missing or the value doesn't fit. Keys are
+   compared decoded. The _int versions accept a whole decimal integer only. */
+bool        http_query_int(const http_ctx* x, const char* key, long long* out);
+/* Every pair in order, raw (still encoded: see http_url_decode), repeated
+   keys included:  size_t it = 0; http_str k, v; while (http_query_next(x, &it, &k, &v)) ... */
+bool        http_query_next(const http_ctx* x, size_t* it, http_str* key, http_str* value);
+int         http_url_decode(http_str s, char* buf, size_t cap);   /* length, or -1 if it doesn't fit */
+/* Forms: a buffered body with Content-Type application/x-www-form-urlencoded
+   (anything else reads as an empty form). */
+bool        http_form(const http_ctx* x, const char* key, char* buf, size_t cap);
+bool        http_form_int(const http_ctx* x, const char* key, long long* out);
+bool        http_form_next(const http_ctx* x, size_t* it, http_str* key, http_str* value);
+
+/* Cookies. http_cookie: the value sent by the client (quotes removed), or
+   {NULL, 0}. http_set_cookie adds a Set-Cookie header with safe defaults:
+   HttpOnly, SameSite=Lax, Path=/, Secure when the request came over HTTPS
+   (a trusted proxy said so); false (and nothing set) if the name isn't a
+   token, the value has characters a cookie can't hold (space, quote, comma,
+   semicolon, backslash, controls: encode it first), or headers are full. */
+enum { HTTP_SAMESITE_LAX, HTTP_SAMESITE_STRICT, HTTP_SAMESITE_NONE };   /* NONE implies Secure */
+enum { HTTP_COOKIE_SECURE_AUTO, HTTP_COOKIE_SECURE_ALWAYS, HTTP_COOKIE_SECURE_NEVER };
+#define HTTP_COOKIE_EXPIRE (-1)        /* max_age: remove the cookie */
+typedef struct {
+    long long max_age;                 /* seconds; 0: until the browser closes; HTTP_COOKIE_EXPIRE */
+    const char* path;                  /* NULL: "/" */
+    const char* domain;                /* NULL: this host only */
+    int same_site;                     /* HTTP_SAMESITE_* (default Lax) */
+    int secure;                        /* HTTP_COOKIE_SECURE_* (default: auto) */
+    bool script_access;                /* true: no HttpOnly (JavaScript may read it) */
+} http_cookie_opts;
+http_str    http_cookie(const http_ctx* x, const char* name);
+bool        http_set_cookie(http_ctx* x, const char* name, const char* value, const http_cookie_opts* opts);
+
+/* JSON writer. Strings are escaped (also <, > and &, so the output can sit
+   in an HTML page), invalid UTF-8 becomes U+FFFD, NaN and infinities null.
+   Misuse (a value without a key in an object, unbalanced ends, more than 64
+   levels) or running out of memory is remembered: http_json_respond then
+   answers 500 instead, and http_json_text returns {NULL, 0}.
+       http_json j; http_json_init(&j);
+       http_json_object(&j);
+       http_json_key(&j, "id");   http_json_int(&j, 42);
+       http_json_key(&j, "tags"); http_json_array(&j); http_json_string(&j, "a"); http_json_end(&j);
+       http_json_end(&j);
+       http_json_respond(x, 200, &j);           // sends it and frees the buffer */
+typedef struct {
+    char* buf;
+    size_t len, cap;
+    unsigned long long in_array, has_items;    /* one bit per level */
+    int depth;
+    bool after_key, err;
+} http_json;
+void        http_json_init(http_json* j);
+void        http_json_object(http_json* j);
+void        http_json_array(http_json* j);
+void        http_json_end(http_json* j);       /* closes the innermost object or array */
+void        http_json_key(http_json* j, const char* key);
+void        http_json_string(http_json* j, const char* s);          /* NULL: null */
+void        http_json_stringn(http_json* j, const char* s, size_t n);
+void        http_json_int(http_json* j, long long v);
+void        http_json_double(http_json* j, double v);
+void        http_json_bool(http_json* j, bool v);
+void        http_json_null(http_json* j);
+void        http_json_raw(http_json* j, const char* json);           /* already JSON: not checked */
+http_str    http_json_text(const http_json* j);                      /* the document, if complete */
+void        http_json_respond(http_ctx* x, int status, http_json* j);   /* application/json; frees */
+void        http_json_free(http_json* j);
+
+void        http_redirect(http_ctx* x, int status, const char* location);   /* 301/302/303/307/308 */
+/* Does the Accept header allow this media type ("application/json")? Wildcards
+   and q-values count (q=0 refuses); no Accept header allows anything. */
+bool        http_accepts(const http_ctx* x, const char* type);
+
 /* Logging, metrics. http_log writes to the error log, rate-limited (the same
    format string at most 10 times a second per reactor), with the request
    ID. Reactor threads only (handlers, hooks). */

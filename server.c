@@ -23,6 +23,7 @@
  *   src/middleware.c  built-in hooks: request IDs, CORS, security headers
  *   src/log.c         access and error logs: per-reactor buffers, a writer thread
  *   src/metrics.c     metrics, the end of each request, the admin listener
+ *   src/helpers.c     query strings, forms, cookies, JSON writer, redirects, Accept
  *   src/pool.c        worker pool for blocking jobs (http_offload)
  *   src/connection.c  the connection coroutine
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
@@ -169,6 +170,7 @@
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
+#include <float.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -279,6 +281,7 @@ struct http_task { HTTP_TASK; };
 #include "src/pool.c"
 #include "src/log.c"
 #include "src/metrics.c"
+#include "src/helpers.c"
 #include "src/connection.c"
 #include "src/reactor.c"
 #include "src/eventloop.c"

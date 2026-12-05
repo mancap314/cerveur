@@ -441,6 +441,7 @@ static void fmt_put(fmt_out* o, const char* s, size_t len) {
 }
 
 static void fmt_pad(fmt_out* o, char c, size_t len) {
+    if (!len) return;                           /* (the usual case: no width) */
     if (o->n < o->room) {
         size_t k = o->room - o->n;
         memset(o->p + o->n, c, len < k ? len : k);
@@ -515,9 +516,20 @@ static int fmt_v(char* buf, size_t cap, const char* f, va_list ap) {
             if (conv == 'x' || conv == 'X') {       /* constant bases: shifts and multiplies */
                 const char* digits = conv == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
                 do *--d = digits[v & 15]; while ((v >>= 4));
-            } else if (v <= UINT32_MAX) {           /* 32-bit division is cheaper still */
+            } else if (v <= UINT32_MAX) {           /* 32-bit division, two digits at a time */
+                static const char pairs[] =
+                    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+                    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+                    "8081828384858687888990919293949596979899";
                 uint32_t w = (uint32_t)v;
-                do *--d = (char)('0' + w % 10); while ((w /= 10));
+                while (w >= 100) {
+                    uint32_t p = (w % 100) * 2;
+                    w /= 100;
+                    *--d = pairs[p + 1];
+                    *--d = pairs[p];
+                }
+                if (w >= 10) { *--d = pairs[w * 2 + 1]; *--d = pairs[w * 2]; }
+                else *--d = (char)('0' + w);
             } else {
                 do *--d = (char)('0' + v % 10); while ((v /= 10));
             }
@@ -720,6 +732,34 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
 }
 
 bool http_sendf(http_ctx* x, const char* fmt, ...) {
+    if (!x->head_sent) http_start(x, 200, "application/octet-stream");
+    if (x->ended || x->is_head) return true;
+    /* Formatted straight into the output buffer when it fits (the usual
+       case): no copy, and no limit on the length. The chunk framing is
+       reserved as http_send() does. */
+    bool open = x->chunked_out && x->open_chunk < 0;
+    size_t frame = x->chunked_out ? (open ? 10 : 0) + 2 + 5 : 0;
+    if (OUT_CAP - (size_t)x->out_len < frame + 256) out_compact(x);
+    size_t free_ = OUT_CAP - (size_t)x->out_len;
+    if (free_ > frame) {
+        size_t room = free_ - frame;            /* (fmt_v's NUL included: it stays inside) */
+        char* dst = x->out + x->out_len + (open ? 10 : 0);
+        va_list ap;
+        va_start(ap, fmt);
+        int n = fmt_v(dst, room, fmt, ap);
+        va_end(ap);
+        if (n < 0) return true;
+        if ((size_t)n < room) {
+            if (n == 0) return true;
+            if (open) {
+                x->open_chunk = x->out_len;
+                x->out_len += 10;
+            }
+            x->out_len += n;
+            return true;
+        }
+    }
+    /* Doesn't fit now: as before, through a buffer (http_send asks for a flush). */
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -727,7 +767,7 @@ bool http_sendf(http_ctx* x, const char* fmt, ...) {
     va_end(ap);
     if (n < 0) return true;
     if (n >= (int)sizeof buf) n = sizeof buf - 1;
-return http_send(x, buf, (size_t)n);
+    return http_send(x, buf, (size_t)n);
 }
 
 void http_end(http_ctx* x) {

@@ -101,10 +101,13 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     dlink_init(&c->link);
     llhttp_init(&c->parser, HTTP_REQUEST, &g_parser_settings);
     c->parser.data = c;
-    /* Wait for the first EPOLLIN rather than reading right away: accept
-       returns once the handshake completes, before the client's request
-       has arrived, so an immediate recv() nearly always comes back empty. */
     c->interest = EPOLLIN | EPOLLRDHUP;     /* see set_interest() */
+#ifndef _WIN32
+    /* With TCP_DEFER_ACCEPT the request is usually here already: read it at
+       once rather than after another trip through epoll (if it isn't, the
+       read finds nothing and the connection waits as usual). */
+    c->ready = EPOLLIN;
+#endif
 #ifdef _WIN32
     c->rd.c = c->wr.c = c;
 #endif

@@ -188,7 +188,13 @@ static int conn_run(struct conn* c) {
                             http_send(x, ": keepalive\n\n", 13);
                     }
                     c->progress = false;
-                    int fr = flush(c);
+                    /* Flush, unless the handler only waits for body bytes that
+                       are already here: parse them first, so that what it sends
+                       next joins this output in one write (an echo of a 64 KB
+                       body took 6 writes, now 2 or 3). */
+                    bool more_input = x->want_body && !x->want_write && x->chunk.len == 0 && !x->msg_done
+                                      && (c->in_off < c->in_len || c->paused);
+                    int fr = more_input ? 1 : flush(c);
                     if (fr < 0) cco_return;
                     if (x->want_body && x->chunk.len == 0 && !x->msg_done) {
                         if (c->in_off < c->in_len || c->paused) {
@@ -213,6 +219,7 @@ static int conn_run(struct conn* c) {
                         }
                     }
                     if (c->progress) { touch(c); continue; }
+                    if (more_input && (fr = flush(c)) < 0) cco_return;   /* about to wait: send first */
                     if (!x->want_body && fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs)
                         cco_return;                     /* waits on nothing */
                     set_interest(c, (x->want_body ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)

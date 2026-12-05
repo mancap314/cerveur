@@ -142,7 +142,7 @@ Options: `CERVEUR_BUILD_SHARED`, `CERVEUR_BUILD_STATIC`, `CERVEUR_BUILD_DEMO`,
 `meson test` runs the C tests.
 A program then uses it through either:
 
-    find_package(cerveur 0.3 REQUIRED)                  # CMake
+    find_package(cerveur 0.4 REQUIRED)                  # CMake
     target_link_libraries(app PRIVATE cerveur::cerveur)
 
     cc app.c $(pkg-config --cflags --libs cerveur)      # anything else

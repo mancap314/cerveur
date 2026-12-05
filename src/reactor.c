@@ -103,10 +103,11 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     c->parser.data = c;
     c->interest = EPOLLIN | EPOLLRDHUP;     /* see set_interest() */
 #ifndef _WIN32
-    /* With TCP_DEFER_ACCEPT the request is usually here already: read it at
-       once rather than after another trip through epoll (if it isn't, the
-       read finds nothing and the connection waits as usual). */
-    c->ready = EPOLLIN;
+    /* With --defer-accept the request is here already: read it at once
+       rather than after another trip through epoll. Without it, accept
+       returns as soon as the handshake completes, before the request has
+       arrived, so an immediate read would nearly always come back empty. */
+    if (g_cfg.defer_accept) c->ready = EPOLLIN;
 #endif
 #ifdef _WIN32
     c->rd.c = c->wr.c = c;

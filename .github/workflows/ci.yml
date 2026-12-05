@@ -95,7 +95,7 @@ jobs:
         run: python3 bench/gate.py --server ./server --iostats-server ./server_io
       - name: Cost of optional features (for information, never fails)
         run: |
-          for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000 --rate-burst=1000000"; do
+          for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000 --rate-burst=1000000" "--defer-accept"; do
             echo "=== $opts"
             python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
           done

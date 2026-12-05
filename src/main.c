@@ -204,6 +204,7 @@ static void print_config(const http_server_config* cfg) {
            cfg->access_log ? cfg->access_log : "off", cfg->error_log ? cfg->error_log : "off",
            cfg->log_format == HTTP_LOG_TEXT ? "text" : "json", log_level_names[cfg->log_level],
            cfg->log_query ? "true" : "false", cfg->admin ? cfg->admin : "(none)");
+    printf("defer_accept = %s\n", cfg->defer_accept ? "true" : "false");
 }
 
 static void usage(const char* prog) {
@@ -228,6 +229,7 @@ static void usage(const char* prog) {
         "  --log-format=FORMAT    json (default: one object per line) or text\n"
         "  --log-level=LEVEL      error, warn, info (default) or debug\n"
         "  --log-query            include query strings in the access log\n"
+        "  --defer-accept         Linux: accept connections once their first bytes arrive\n"
         "  --admin=ADDR:PORT      admin listener: /metrics, /healthz, /readyz (e.g. 127.0.0.1:9090)\n"
         "  --print-config         print the settings that would be used, and exit\n"
         "  --help                 this text\n");
@@ -235,8 +237,8 @@ static void usage(const char* prog) {
 
 int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
     enum { OPT_BIND = 1000, OPT_TRUST, OPT_PROXYPROTO, OPT_PRINT, OPT_HELP, OPT_ACCESS, OPT_ERRLOG,
-           OPT_FORMAT, OPT_LEVEL, OPT_QUERY, OPT_ADMIN, OPT_NUM = 2000 };
-    struct option opts[NNUM + 12];
+           OPT_FORMAT, OPT_LEVEL, OPT_QUERY, OPT_ADMIN, OPT_DEFER, OPT_NUM = 2000 };
+    struct option opts[NNUM + 13];
     int n = 0;
     opts[n++] = (struct option){"bind", required_argument, 0, OPT_BIND};
     opts[n++] = (struct option){"trust-proxy", required_argument, 0, OPT_TRUST};
@@ -249,6 +251,7 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
     opts[n++] = (struct option){"log-level", required_argument, 0, OPT_LEVEL};
     opts[n++] = (struct option){"log-query", no_argument, 0, OPT_QUERY};
     opts[n++] = (struct option){"admin", required_argument, 0, OPT_ADMIN};
+    opts[n++] = (struct option){"defer-accept", no_argument, 0, OPT_DEFER};
     for (int i = 0; i < NNUM; ++i)
         opts[n++] = (struct option){num_settings[i].opt, required_argument, 0, OPT_NUM + i};
     opts[n] = (struct option){0, 0, 0, 0};
@@ -278,6 +281,7 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
         case OPT_ERRLOG:     cfg->error_log = optarg; break;
         case OPT_QUERY:      cfg->log_query = true; break;
         case OPT_ADMIN:      cfg->admin = optarg; break;
+        case OPT_DEFER:      cfg->defer_accept = true; break;
         case OPT_FORMAT:
             if (strcmp(optarg, "json") == 0) cfg->log_format = HTTP_LOG_JSON;
             else if (strcmp(optarg, "text") == 0) cfg->log_format = HTTP_LOG_TEXT;

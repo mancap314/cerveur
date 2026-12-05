@@ -200,6 +200,9 @@ typedef struct http_server_config {
                                   (Prometheus), /healthz and /readyz; NULL (default): none */
     int drain_ms;              /* on shutdown, /readyz answers 503 this long before
                                   connections are closed (default 0) */
+    bool defer_accept;         /* Linux: accept connections once their first bytes arrive
+                                  (TCP_DEFER_ACCEPT): cheaper, but a silent client waits in
+                                  the kernel before timeouts and limits see it (default off) */
 } http_server_config;
 
 enum { HTTP_LOG_ERROR, HTTP_LOG_WARN, HTTP_LOG_INFO, HTTP_LOG_DEBUG };   /* log levels */

@@ -40,12 +40,14 @@ static sock_t listen_open(int port) {
     if (s == BAD_SOCK) return BAD_SOCK;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0) goto fail;
-    /* Accept a connection only once its first bytes have arrived (or after
-       1 s): the reactor then reads the request at once instead of waiting
-       for another wake-up, and connections that send nothing cost nothing
-       meanwhile. */
-    int defer_s = 1;
-    setsockopt(s, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer_s, sizeof defer_s);
+    /* --defer-accept: accept a connection only once its first bytes have
+       arrived (or after 1 s). One wake-up and system call less per
+       connection; but a client that sends nothing waits in the kernel, so
+       the header timeout and the per-address limit see it only later. */
+    if (g_cfg.defer_accept) {
+        int defer_s = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer_s, sizeof defer_s);
+    }
 #endif
     if (addr.ss_family == AF_INET6)             /* "::" also accepts IPv4 */
         setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&zero, sizeof zero);

@@ -358,12 +358,14 @@ There are also two bugs when the process runs out of file descriptors:
       *Measured (CI step "Cost of optional features"): +6.1% per keep-alive
       request (~235 instructions: the client address, a hash, a spin lock),
       over the target.*
-- [ ] Bring rate limiting under 2%. *Tried: each connection remembers its
-      table slot (no hash or probe after the first request). At +6.4%
-      (about 245 instructions), most of it in the table lookup and the
-      address handling around it. That round also found and fixed a real
-      bug: the limiter's millisecond clock let only `rate_burst` requests
-      through per millisecond, whatever the rate.*
+- [x] Bring rate limiting under 2%. *Done: +1.1% to +1.5% per keep-alive
+      request (CI, three runs). The connection's own client needs no address
+      lookup, its table entry is cached and checked by generation number, and
+      the usual case (cached entry, request allowed) runs inline in the
+      connection loop. An earlier round, with only the slot cached, stayed at
+      +6.4%; it found and fixed a real bug: the limiter's millisecond clock
+      let only `rate_burst` requests through per millisecond, whatever the
+      rate (now microseconds).*
 
 **Tasks: documentation**
 
@@ -599,13 +601,18 @@ can collect.
       instructions per line after a first optimization (cached timestamps,
       no per-request address formatting, bulk escaping). Both miss their
       targets.
-- [ ] Bring the access log closer to its 5% target (fewer small appends,
-      two digits at a time for numbers) and metrics under 2% (a cheaper clock
-      for durations). *Done for the access log: +42% to +32% (JSON) and +34%
-      to +28% (text); a line is a few hundred bytes of escaped, formatted
-      text, so 5% of a ~3,800-instruction request isn't reachable this way.
-      Metrics stay at +3.9%: the clock read is the larger part, and a
-      coarser clock would make the latency histograms useless.*
+- [x] Bring the access log closer to its 5% target and metrics under 2%.
+      *Done, measured in CI (instructions per keep-alive request):*
+      - *Access log, request path (the reactor thread): +4.6%. The reactor
+        stores a binary record (status, sizes, times, the client's address,
+        the path, user agent and request ID as bytes); the writer thread turns
+        it into a JSON or text line. Over all threads it is +32% (JSON) and
+        +27% (text): escaping and formatting a few hundred bytes has a cost,
+        but it no longer delays responses, and it runs on another core.*
+      - *Metrics: +1.1% against a build without them (`-DCERVEUR_NO_METRICS`,
+        measured in CI). Durations come from the CPU's time-stamp counter on
+        x86, anchored to the monotonic clock at every poll (elsewhere,
+        `clock_gettime`), and the last route's statistics slot is cached.*
 
 **Tasks: documentation**
 
@@ -617,7 +624,7 @@ can collect.
 
 ## Done when
 
-- [ ] All phases checked, CI green on Linux and Windows with sanitizers and
+- [x] All phases checked, CI green on Linux and Windows with sanitizers and
       fuzzing.
 - [x] Windows benchmark re-run against the phase 0 baseline with every
       feature at its default, and the results in the README: no difference
@@ -625,4 +632,4 @@ can collect.
       build); the instruction counts show −31% / −18%.
 - [x] Linux benchmark: same throughput and CPU per request as 0.1.0, within
       1.5% (docs/LINUX_RESULTS.md).
-- [ ] A release, `0.2.0`, with the changes in the CHANGELOG.
+- [x] A release, `0.2.0`, with the changes in the CHANGELOG.

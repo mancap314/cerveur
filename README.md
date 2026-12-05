@@ -380,10 +380,12 @@ written to the error log, rate-limited.
   take the lines itself with `http_server_config.log_sink`.
 
 Cost, measured by the performance gate (CI step "Cost of optional
-features"): the access log adds about 1,070 (text) to 1,240 (JSON)
-instructions per request, 28 to 32% of a minimal request's cost; it is off
-by default. For comparison, the rate limit adds 6%, and the request-ID, CORS
-and security-header hooks together 25%.
+features"): on the thread that serves the request, the access log adds
+about 4.6% to a minimal keep-alive request (it stores a small binary record;
+the writer thread turns it into a line). Counting the writer thread too,
+it is 27% (text) to 32% (JSON), on another core. It is off by default. For
+comparison, the rate limit adds 1.1–1.5%, metrics (always on) 1.1%, and the
+request-ID, CORS and security-header hooks together 24%.
 
 ## Metrics and health checks
 

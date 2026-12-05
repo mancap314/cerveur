@@ -7,6 +7,8 @@ change the API).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
 ### Added
 - Worker pool for blocking work: `http_offload()`, `http_job_done()` and
   `http_blocking()` run a slow call on a pool of threads (`--blocking-threads`,
@@ -79,6 +81,14 @@ change the API).
   feature above at its default, a keep-alive request costs 31% fewer
   instructions than in 0.1.0 (3,836 against 5,547) and a new connection 18%
   fewer (7,619 against 9,283).
+- Optional features cost less on the request path (instructions per
+  keep-alive request, CI): the rate limit 1.1–1.5% (the connection's own
+  client needs no lookup, its table entry is cached), the access log 4.6%
+  on the reactor (binary records there, lines formatted on the writer
+  thread), metrics 1.1% (request durations from the CPU's time-stamp counter
+  on x86, anchored to the monotonic clock at every poll).
+- The rate limiter counts in microseconds: with a millisecond clock, only
+  `rate_burst` requests got through per millisecond, whatever the rate.
 - The header timeout and the idle timeout are separate settings (both still
   default to 10 s).
 - Every setting is checked at startup and a bad value stops the server with
@@ -143,4 +153,6 @@ First release.
   UndefinedBehaviorSanitizer, ThreadSanitizer, fuzzing, proxy tests) and
   Windows.
 
+[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mancap314/cerveur/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mancap314/cerveur/releases/tag/v0.1.0

@@ -384,6 +384,17 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     g_parser_settings.on_headers_complete = on_headers_complete;
     g_parser_settings.on_body = on_body;
     g_parser_settings.on_message_complete = on_message_complete;
+    g_parser_settings.on_chunk_extension_name = on_chunk_ext;
+    g_parser_settings.on_chunk_extension_value = on_chunk_ext;
+    {   /* None of llhttp's lenient modes (each relaxes a framing rule that
+           request smuggling relies on) may ever be on. */
+        llhttp_t probe;
+        llhttp_init(&probe, HTTP_REQUEST, &g_parser_settings);
+        if (probe.lenient_flags != 0) {
+            fprintf(stderr, "llhttp starts with lenient flags 0x%x: refusing to run\n", (unsigned)probe.lenient_flags);
+            return 1;
+        }
+    }
     g_routes = routes;
 
     g_nreactors = nthreads;

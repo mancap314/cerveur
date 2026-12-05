@@ -48,6 +48,8 @@ static int on_header_value(llhttp_t* p, const char* at, size_t n) {
         x->hstate = 2;
         if (h->name.len == 10 && strncasecmp(h->name.ptr, "user-agent", 10) == 0)
             x->ua_hdr = x->nheaders;            /* (for the access log: no search later) */
+        else if (h->name.len == 4 && strncasecmp(h->name.ptr, "host", 4) == 0 && x->nhost < 255)
+            ++x->nhost;
     }
     if (arena_append(x, at, n) < 0) return -1;
     h->value.len += n;
@@ -60,6 +62,12 @@ static int on_headers_complete(llhttp_t* p) {
     x->method = (http_str){m, strlen(m)};
     x->version_major = llhttp_get_http_major(p);
     x->version_minor = llhttp_get_http_minor(p);
+    /* RFC 9112 3.2: an HTTP/1.1 request has exactly one Host, and none has
+       two (a proxy and the server could each pick a different one). */
+    if (x->nhost > 1 || (x->nhost == 0 && (x->version_major > 1 || x->version_minor >= 1))) {
+        x->err = 400;
+        return -1;
+    }
     if (!x->target.ptr) x->target = (http_str){"/", 1};
     const char* q = memchr(x->target.ptr, '?', x->target.len);
     x->path = (http_str){x->target.ptr, q ? (size_t)(q - x->target.ptr) : x->target.len};
@@ -115,6 +123,16 @@ static int on_body(llhttp_t* p, const char* at, size_t n) {
         if (x->discarded > MAX_DRAIN) { x->close = true; return -1; }
         return 0;
     }
+}
+
+/* Chunk extensions are parsed and ignored, but they count against a small
+   limit (MAX_CHUNK_EXT bytes per request). */
+static int on_chunk_ext(llhttp_t* p, const char* at, size_t n) {
+    http_ctx* x = parser_ctx(p);
+    (void)at;
+    x->chunk_ext += (uint32_t)(n < MAX_CHUNK_EXT ? n : MAX_CHUNK_EXT);
+    if (x->chunk_ext > MAX_CHUNK_EXT) { x->err = 400; return -1; }
+    return 0;
 }
 
 static int on_message_complete(llhttp_t* p) {
@@ -635,17 +653,50 @@ static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* v
 #define set_header_lit(x, name, value) set_header_n(x, name, sizeof name - 1, value, strlen(value))
 #define set_header_lits(x, name, value) set_header_n(x, name, sizeof name - 1, value, sizeof value - 1)
 
+/* What may go into a response head (RFC 9110 5.1, 5.5): a header name is a
+   token; a value has no control characters except tab, so a value taken from
+   a request (a decoded %0d%0a) can't end the header or the head. */
+static bool hdr_name_ok(const char* s, size_t n) {
+    if (!n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+              (ch && strchr("!#$%&'*+-.^_`|~", ch)))) return false;
+    }
+    return true;
+}
+static bool hdr_value_ok(const char* s, size_t* len) {
+    size_t i = 0;
+    for (unsigned char ch; (ch = (unsigned char)s[i]); ++i)
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return false;
+    if (len) *len = i;
+    return true;
+}
+
 void http_set_header(http_ctx* x, const char* name, const char* value) {
-    set_header_n(x, name, strlen(name), value, strlen(value));
+    size_t nl = strlen(name), vl;
+    if (!hdr_name_ok(name, nl) || !hdr_value_ok(value, &vl)) {
+        if (!x->head_sent) x->xhdr_bad = true;
+        return;
+    }
+    set_header_n(x, name, nl, value, vl);
 }
 
 /* A header didn't fit (http_set_header): answer 500 instead of the response
    the handler meant to send. True if that happened (the response is done). */
 static bool headers_overflowed(http_ctx* x) {
-    if (!x->xhdr_overflow || x->head_sent) return false;
-    x->xhdr_overflow = false;
+    if (!(x->xhdr_overflow | x->xhdr_bad) || x->head_sent) return false;
     x->xhdr_len = 0;
     x->close = true;
+    if (x->xhdr_bad) {
+        x->xhdr_bad = false;
+        log_event(x->c->r, HTTP_LOG_ERROR, "bad-header", "a handler set a response header or content type with "
+                  "a control character (CR, LF, ...) or an invalid name: answered 500 instead");
+        static const char msg[] = "internal server error: invalid response header\n";
+        http_respond(x, 500, "text/plain", msg, sizeof msg - 1);
+        return true;
+    }
+    x->xhdr_overflow = false;
     LIMSTAT(x->c->r, LIM_HEADERS_OVERFLOW);
     static const char msg[] = "internal server error: response headers too large\n";
     http_respond(x, 500, "text/plain", msg, sizeof msg - 1);
@@ -702,6 +753,7 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
 
 void http_respond(http_ctx* x, int status, const char* ctype, const void* body, size_t len) {
     if (x->head_sent) return;
+    if (ctype && !hdr_value_ok(ctype, NULL)) x->xhdr_bad = true;
     hooks_head(x, status);
     if (headers_overflowed(x)) return;
     write_head(x, status, ctype, (int64_t)len);
@@ -732,6 +784,7 @@ void http_respondf(http_ctx* x, int status, const char* ctype, const char* fmt, 
 
 void http_start(http_ctx* x, int status, const char* ctype) {
     if (x->head_sent) return;
+    if (ctype && !hdr_value_ok(ctype, NULL)) x->xhdr_bad = true;
     hooks_head(x, status);
     if (headers_overflowed(x)) return;          /* (ended: later sends are dropped) */
     write_head(x, status, ctype, -1);

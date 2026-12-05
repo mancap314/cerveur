@@ -360,6 +360,16 @@ static void h_headers(http_ctx* x) {
     http_respondf(x, 200, "text/plain", "%ld headers\n", n);
 }
 
+/* GET /set-header?name=N&value=V&ctype=T - a response header (and content
+   type) taken from the query, as a careless handler would: values with CR or
+   LF (%0d%0a) must not split the response (test_http.py). */
+static void h_set_header(http_ctx* x) {
+    char name[64], value[256], ctype[64];
+    if (!http_query(x, "name", name, sizeof name)) strcpy(name, "X-Echo");
+    if (http_query(x, "value", value, sizeof value)) http_set_header(x, name, value);
+    http_respond(x, 200, http_query(x, "ctype", ctype, sizeof ctype) ? ctype : "text/plain", "ok\n", 3);
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
     int64_t end = now_ns() + WORK_US * 1000;
@@ -502,6 +512,7 @@ static const http_route app_routes[] = {
     {"GET",  "/work",         .handle = h_work},
     {"GET",  "/big",          .handle = h_big},
     {"GET",  "/headers",      .handle = h_headers},
+    {"GET",  "/set-header",   .handle = h_set_header},
     /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},

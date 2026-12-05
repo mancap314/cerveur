@@ -126,7 +126,7 @@ static int ws_handshake(http_ctx* x) {
     base64_encode(digest, 20, accept);
 
     hooks_head(x, 101);
-    if (x->xhdr_overflow) return 500;
+    if (x->xhdr_overflow || x->xhdr_bad) return 500;
     out_compact(x);
     x->out_len += fmt_to(x->out + x->out_len, (size_t)(x->out_cap - x->out_len),
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"

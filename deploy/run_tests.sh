@@ -20,7 +20,7 @@ for _ in $(seq 100); do
 done
 
 status=0
-for t in test_http.py test_ws.py test_ps.py; do
+for t in test_http.py test_ws.py test_ps.py test_smuggling.py; do
     echo "=== $t"
     "$PY" "$t" "$PORT" || status=1
 done

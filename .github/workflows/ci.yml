@@ -240,6 +240,8 @@ jobs:
         run: sudo deploy/start_test_stack.sh
       - name: Tests
         run: python3 test_proxy.py
+      - name: Request smuggling through each proxy (proxy and server agree on every request's end)
+        run: python3 test_smuggling.py --stack
       - name: Stack logs
         if: failure()
         run: sudo sh -c 'for f in /tmp/stack/*.log /tmp/stack/*.txt; do [ -f "$f" ] && { echo "=== $f"; tail -n 50 "$f"; }; done' || true

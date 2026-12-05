@@ -144,6 +144,34 @@ jobs:
           test "$(curl -s -N '127.0.0.1:18900/events?n=2&ms=10' | grep -c '^data: tick')" = 2
           kill %1
 
+  load:
+    # For information, never fails: bench.py with oha against cerveur and the
+    # Axum server on the same runner (noisy, but enough to see tail latencies).
+    name: Load test against Axum (information)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build both servers, get oha
+        run: |
+          deploy/fetch_deps.sh
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
+          cargo build -q --release --manifest-path bench/axum/Cargo.toml
+          curl -sSfL -o oha https://github.com/hatoo/oha/releases/latest/download/oha-linux-amd64 && chmod +x oha
+          nproc
+      - name: Alternating runs (newconn, stream, echo)
+        run: |
+          for round in 1 2; do
+            for s in ./server bench/axum/target/release/cerveur-axum-bench; do
+              echo "== round $round: $s"
+              python3 bench.py --oha ./oha --server "$s" --only newconn,stream,echo --runs 3 --duration 4 \
+                  | grep -E "^  (newconn|stream|echo)"
+            done
+          done
+
   fuzz:
     name: Fuzzing (libFuzzer)
     runs-on: ubuntu-24.04

@@ -29,6 +29,9 @@ your own C or C++ program.
   close handshake, keepalive pings, and detection of peers that stop reading.
 - **Server-sent events** with keepalive comments.
 - **Timers** a handler can wait on, alone or together with other events.
+- **Blocking work on a worker pool**: a handler hands a slow call (a database
+  client, file I/O, a heavy computation) to a pool of threads and awaits the
+  result, so its reactor keeps serving every other connection.
 - **Publish/subscribe between connections** on any thread (chat rooms, live
   feeds), with per-subscriber mailboxes that never block the publisher.
 - **Load-based rebalancing**: every 250 ms each core measures its CPU load and,
@@ -38,6 +41,16 @@ your own C or C++ program.
   from trusted proxies) or the PROXY protocol v1/v2, and
   `X-Forwarded-Proto`. TLS, HTTP/2 and HTTP/3 are left to the proxy by design;
   example configs for Caddy, nginx and HAProxy are included.
+- **Limits against abuse**, on by default: connections in all and per
+  client address, slow uploads and slow readers, memory for buffered bodies,
+  requests per connection, and an optional rate limit per address and per
+  route. See [Limits and abuse protection](#limits-and-abuse-protection).
+- **Hooks (middleware) and route groups**: code before and after handlers,
+  per server, group or route; request IDs, CORS and security headers
+  built in; custom error pages; application state.
+- **Logs and metrics**: access and error logs that never block a request,
+  Prometheus metrics with per-route latency histograms, `/healthz` and
+  `/readyz` on a separate admin listener.
 - **Graceful shutdown** on SIGINT/SIGTERM (Ctrl+C / Ctrl+Break on Windows).
 
 ## How it works
@@ -84,12 +97,17 @@ anything else: printf was the main cost of handlers that format their output.
 
 ## Building
 
-The server needs two dependencies, downloaded next to `server.c` by
-`deploy/fetch_deps.sh` (or by hand):
+The server needs two dependencies, downloaded next to `server.c` at the
+versions it is tested with (STC's coroutine header at a fixed commit, checked
+against its SHA-256, and an llhttp release tag):
+
+    deploy/fetch_deps.sh
+
+or by hand (the versions are in that script):
 
     mkdir -p stc && curl -sSLo stc/coroutine.h \
-        https://raw.githubusercontent.com/stclib/stcsingle/main/stc/coroutine.h
-    git clone --depth 1 --branch release https://github.com/nodejs/llhttp.git
+        https://raw.githubusercontent.com/stclib/stcsingle/581b925fbeacea9c125e61c7a9e4f9a4721c2923/stc/coroutine.h
+    git clone --depth 1 --branch release/v9.4.3 https://github.com/nodejs/llhttp.git
 
 **Linux** (gcc or clang):
 
@@ -106,7 +124,7 @@ Useful compile-time options:
 | Option | Effect |
 |---|---|
 | `-DSERVER_NO_MAIN` | Build as a library: leaves out the demo routes and `main()` (see below). |
-| `-DOUT_CAP=131072` | Larger response buffer per active request: about 10% less CPU for large bodies, at the cost of memory for every open WebSocket or SSE stream (default 32768). |
+| `-DOUT_CAP=131072` | Larger starting response buffer per active request (default 32768), at the cost of memory for every open WebSocket or SSE stream. Rarely needed now: a streamed response that produces bulk data grows its buffer to 128 KB for the rest of the request. |
 | `-DIO_STATS` | Count system calls per request (reads, writes, wasted calls, accepts), shown by `GET /stats` and by `bench.py`. |
 | `-DTIMEOUT_MS=…`, `-DWS_PING_MS=…`, … | Shorter timers, used by the test build (`deploy/build_test_server.sh`). |
 
@@ -117,9 +135,27 @@ Useful compile-time options:
 | Option | Meaning |
 |---|---|
 | `--bind=ADDR` | Listen address (default `0.0.0.0`; `::` for dual stack; `127.0.0.1` behind a proxy). |
-| `--keepalive=MS` | Idle keep-alive between requests (default 75000). |
 | `--trust-proxy=LIST` | Comma-separated addresses/CIDRs of your proxies, e.g. `127.0.0.1,::1,10.0.0.0/8`; only these may set `X-Forwarded-*` or send PROXY headers. |
 | `--proxy-protocol` | Every connection starts with a PROXY v1/v2 header. |
+| `--blocking-threads=N` | Worker threads for blocking jobs (default 16; 0 runs jobs inline on the reactor). |
+| `--header-timeout=MS` | Time for a whole request head to arrive (default 10000). |
+| `--idle-timeout=MS` | Time without a byte moving while a request is handled (default 10000). |
+| `--keepalive=MS` | Idle keep-alive between requests (default 75000; at least the header timeout). |
+| `--body-limit=SIZE` | Largest buffered request body, unless the route sets its own (default 1M; `K`, `M`, `G` suffixes). |
+| `--ws-max-message=SIZE` | Largest incoming WebSocket message; larger ones close the connection with 1009 (default 1M). |
+| `--ws-ping=MS`, `--ws-pong=MS` | Ping a quiet WebSocket after this long (default 20000), and close it if nothing answers within this (default 10000). |
+| `--ws-stall=MS` | How long a WebSocket peer may take none of our data (default 60000). |
+| `--sse-keepalive=MS` | Comment line on a quiet server-sent-event stream (default 20000). |
+| `--linger=MS` | Lingering close: how long to discard unread input before closing (default 2000). |
+| `--access-log=WHERE`, `--error-log=WHERE` | Logs: `stderr`, `stdout`, a file, or `off` (see [Logging](#logging)). |
+| `--log-format=json\|text`, `--log-level=LEVEL`, `--log-query`, `--access-log-sample=N` | Log format, error-log level, query strings, sampling. |
+| `--admin=ADDR:PORT`, `--drain-ms=MS` | Admin listener for `/metrics`, `/healthz`, `/readyz`; drain time on shutdown (see [Metrics](#metrics-and-health-checks)). |
+| `--max-connections`, `--rate-limit`, ... | Limits: see [Limits and abuse protection](#limits-and-abuse-protection). |
+| `--print-config` | Print the settings that would be used, and exit. |
+
+Every value is checked at startup: a bad one stops the server with a message
+(exit status 2) instead of being adjusted silently. `--print-config` shows
+what a deployment actually runs with.
 
 The demo routes show every feature:
 
@@ -129,6 +165,7 @@ The demo routes show every feature:
     curl -N 'localhost:8080/events?n=5'                    # server-sent events, one per second
     curl 'localhost:8080/users/42?verbose=1'               # path parameter and query string
     curl -N 'localhost:8080/stream?n=5'                    # streamed response
+    curl 'localhost:8080/blocking?ms=500'                  # a blocking call run on the worker pool
     curl --data-binary @bigfile localhost:8080/echo | cmp - bigfile   # full-duplex streaming
     curl localhost:8080/stats                              # per-core load, requests, migrations
 
@@ -160,7 +197,18 @@ int main(int argc, char** argv) { return http_server_main(argc, argv, routes); }
     gcc -c -O2 -pthread -Illhttp/include -DSERVER_NO_MAIN server.c llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c
     g++ -std=c++17 -O2 -pthread -Illhttp/include example.cpp *.o -o example    # Windows: add -lws2_32
 
-`http_server_main` takes the same command-line options as the demo.
+`http_server_main` takes the same command-line options as the demo. To set
+things from code instead, fill an `http_server_config`:
+
+```c
+http_server_config cfg;
+http_config_init(&cfg);                 /* safe defaults */
+cfg.port = 9000;
+cfg.body_limit = 8 << 20;
+int rc = http_config_parse_args(&cfg, argc, argv);   /* optional: command line on top */
+if (rc >= 0) return rc;                 /* --help, --print-config, or a bad option */
+return http_server_run(&cfg, routes);   /* checks every value first */
+```
 `example.cpp` shows a buffered handler (a plain function or a capture-less
 lambda), a streaming handler with a timer, and a WebSocket handler in C++. The
 demo handlers in `src/demo.c` cover the rest of the API.
@@ -171,6 +219,70 @@ survive a `cco_await`: keep that state in the task struct (which starts with
 and the awaits, since the coroutine macros jump over them. `server.h` supplies
 a C++-compatible `cco_async`; on Windows, include `<windows.h>` (if you need
 it) before `server.h`.
+
+### Hooks, route groups and application state
+
+Hooks run code around handlers, for the whole server
+(`http_server_config.hooks`), a group of routes, or one route:
+
+```c
+static http_hook_result require_token(http_ctx* x) {
+    if (!http_str_eq(http_header_get(x, "authorization"), "Bearer s3cret")) {
+        http_respond(x, 401, "text/plain", "unauthorized\n", 13);
+        return HTTP_DONE;                   /* the handler never runs */
+    }
+    http_local_set(x, user_key, "alice");   /* for the handler: http_local_get() */
+    return HTTP_NEXT;
+}
+static const http_hooks auth = {.before = require_token};
+static const http_hooks request_id = HTTP_REQUEST_ID_HOOKS;
+static const http_hooks* const api_hooks[] = {&request_id, &auth, NULL};
+
+static const http_route api[] = {
+    {"GET",  "/me",     .handle = me},          /* GET /api/me */
+    {"POST", "/upload", .handle = upload},
+    {0},
+};
+static const http_route routes[] = {
+    {"GET", "/", .handle = home},
+    {.pattern = "/api/", .group = api, .hooks = api_hooks},
+    {0},
+};
+```
+
+- **`before`** runs once the route is known and before the request body is
+  read; it can answer instead of the handler (`HTTP_DONE`). `Expect:
+  100-continue` is answered only after every `before` hook agreed, so a
+  refused upload is never sent.
+- **`on_response_head`** runs just before the response head is written, to
+  add headers.
+- **`after`** runs exactly once per request, after the response is sent or
+  when the request ended early, with its status, bytes in and out,
+  duration, and outcome (`ok`, `rejected`, `timeout`, `client_gone`,
+  `too_slow`, `limit`, `shutdown`): the place for access logs and metrics.
+- Order: server, outer groups, inner groups, route (`after` in reverse).
+  Hooks run on the reactor and must not block.
+- **Groups** match a prefix (ending in `/`, parameters allowed) and look the
+  rest of the path up in their own table, up to 4 levels deep.
+- **State**: `http_server_config.app` (`http_app(x)`), `http_route.data`
+  (`http_route_data(x)`, falling back to the enclosing groups'), per-request
+  slots (`http_local_key()` at startup, `http_local_set/get`), and
+  `http_hook_arg(x)` for a hook's own configuration.
+- **Error pages**: `http_server_config.error_page` replaces the built-in
+  text of 400, 404, 405, 408, 413, 429, 431, 500 and 503 responses (e.g. with
+  JSON); the status can't be changed.
+- **Built-in hooks**: `HTTP_REQUEST_ID_HOOKS` (`X-Request-Id`, kept only
+  from `--trust-proxy` peers, else generated; `http_request_id(x)`),
+  `HTTP_CORS_HOOKS(&options)` (exact origins, preflights answered, never
+  reflecting an arbitrary origin), `HTTP_SECURITY_HEADERS_HOOKS(&options)`
+  (`nosniff`, `Referrer-Policy`, `X-Frame-Options`, optional CSP, HSTS only
+  over https).
+- **Route tables are checked at startup**: a pattern without a leading `/`,
+  a route with no or several handlers, a duplicate, a misplaced `*`, a group
+  without a trailing `/`: every mistake is listed and the server doesn't
+  start (exit status 2).
+
+The demo's `/api/` routes use all of this (`src/demo.c`).
 
 ## Running behind a reverse proxy
 
@@ -199,6 +311,125 @@ and SSE responses carry `X-Accel-Buffering: no` so nginx streams them.
 
 In handlers, use `http_client_ip(x)` and `http_scheme(x)`; `GET /whoami` shows
 what the server sees.
+
+## Limits and abuse protection
+
+Every limit is on by default with a value that a normal client never reaches,
+except the rate limit, which depends on the application. Each one is a setting
+(`http_server_config`) and a command-line option. Every refusal is counted:
+the `limits` line of `GET /stats` in the demo shows the counters, summed over
+the reactors.
+
+| Limit (option) | Default | What the client sees | Counter |
+|---|---|---|---|
+| Open connections (`--max-connections`) | 90% of the file descriptor limit (raised to the hard limit at startup); Windows 65536 | Nothing: new connections wait in the kernel's backlog until we're below 90% again | `accept_paused_full` |
+| Out of file descriptors or memory when accepting | always on | The same; accepting is retried every 100 ms | `accept_paused_error` |
+| Connections per client address (`--max-conns-per-ip`) | 256 (IPv6: per `--ipv6-prefix`, /64) | The connection is reset at once | `refused_per_ip` |
+| Requests per connection (`--max-requests-per-conn`) | 10000 | `Connection: close` on the last one | `closed_max_requests` |
+| Request head (`--header-timeout`) | 10 s for the whole head, however it's sent | Connection closed | |
+| Request body sent too slowly (`--body-min-rate`, `--min-rate-grace`) | 1 KB/s, after 10 s of waiting for the client | `408`, then close | `slow_body` |
+| Buffered body taking too long (`--body-timeout`) | 60 s | `408`, then close | `body_timeout` |
+| Response read too slowly (`--response-min-rate`) | 1 KB/s after 10 s, measured on bytes the client acknowledged | Connection closed | `slow_response` |
+| Buffered request bodies in memory (`--max-buffered-total`) | 256 MB in all | `503` with `Retry-After: 1` | `body_memory` |
+| Requests per client address (`--rate-limit`, `--rate-burst`; `http_route.rate_limit` per route) | off (burst 20) | `429` with `Retry-After`, the body not read; closed after 10 in a row | `rate_limited` |
+| Response headers set by a handler | 4 KB | `500` rather than a response missing a header | `headers_overflow` |
+
+Behind a proxy, connections are counted per client address only with the
+PROXY protocol (the address arrives with the connection); with
+`X-Forwarded-For` the address is known per request, so only the rate limit
+applies to it, and the proxy should limit connections itself. Addresses in
+`--trust-proxy` are never counted. The per-address table has a fixed size
+(64K entries, about 3 MB, allocated only when a per-address limit is set):
+when it is full, a new address is let through and counted as
+`address_table_full`, and `--max-connections` still bounds the total.
+
+The numbers worth an alert: `accept_paused_*` (at capacity, or out of
+descriptors), and a sudden rise of `refused_per_ip`, `slow_*` or
+`rate_limited` (someone is trying). They are also exported as
+`cerveur_limit_events_total{event="..."}` (see below), and each event is
+written to the error log, rate-limited.
+
+## Logging
+
+    ./server --access-log=/var/log/cerveur/access.log --error-log=stderr --log-format=json
+
+- **Access log** (`--access-log`, off by default): one line per request,
+  whatever happened to it: `ts`, `reactor`, `conn`, `req_id` (with
+  `HTTP_REQUEST_ID_HOOKS`), `client` (the real client behind a trusted
+  proxy), `method`, `path`, `status`, `bytes_in`, `bytes_out`, `dur_us`,
+  `outcome` (`ok`, `rejected`, `timeout`, `client_gone`, `too_slow`,
+  `limit`, `shutdown`), `ua`, `migrated`. Query strings are left out unless
+  `--log-query` (they often hold tokens). `--access-log-sample=N` keeps one
+  successful request in N; errors are always logged.
+- **Error log** (`--error-log`, stderr by default; `--log-level=error|warn|
+  info|debug`, default `info`): limit events, failures, and what handlers
+  write with `http_log(x, level, fmt, ...)`. The same message is written at
+  most 10 times a second per reactor; the next line after a burst says how
+  many were suppressed.
+- **Formats**: `--log-format=json` (default, one object per line) or `text`
+  (close to the common log format).
+- **Never blocking**: each reactor writes lines into its own buffer and
+  hands full buffers to one writer thread (at the latest after 100 ms). If
+  the output can't keep up, lines are dropped and counted
+  (`cerveur_log_dropped_total`) rather than slowing requests down.
+- **Safe with hostile input**: everything taken from a request is escaped
+  (quotes, backslashes, control characters, invalid UTF-8) and cut (path
+  1 KB, user agent 256 bytes), so a request can't forge log lines.
+- **Rotation**: on `SIGHUP` (Linux) the files are reopened, as logrotate
+  expects; `http_log_reopen()` does the same from code. A program can also
+  take the lines itself with `http_server_config.log_sink`.
+
+Cost, measured by the performance gate (CI step "Cost of optional
+features"): on the thread that serves the request, the access log adds
+about 4.6% to a minimal keep-alive request (it stores a small binary record;
+the writer thread turns it into a line). Counting the writer thread too,
+it is 27% (text) to 32% (JSON), on another core. It is off by default. For
+comparison, the rate limit adds 1.1–1.5%, metrics (always on) 1.1%, and the
+request-ID, CORS and security-header hooks together 24%.
+
+## Metrics and health checks
+
+    ./server --admin=127.0.0.1:9090 --drain-ms=5000
+
+`--admin` starts a separate listener (keep it on a private address) with:
+
+- `/metrics`, in Prometheus text format: requests by route and status class
+  (`cerveur_requests_total`), per-route latency histograms
+  (`cerveur_request_duration_seconds`, 50 µs to 13 s), outcomes, limit
+  events, bytes, open connections per reactor, reactor load, requests in
+  progress, memory held by buffered bodies, WebSocket sessions and messages,
+  pub/sub messages published, delivered and dropped, blocking jobs, dropped
+  log lines;
+- `/healthz` (the process answers) and `/readyz` (it accepts traffic).
+
+On shutdown, `/readyz` answers 503 at once, and with `--drain-ms` the server
+keeps serving that long before closing connections, so a load balancer has
+time to take it out. `http_metrics_write(buf, cap)` gives the same text for
+exposing it some other way.
+
+A Prometheus scrape and some alerts worth having:
+
+```yaml
+scrape_configs:
+  - job_name: cerveur
+    static_configs: [{targets: ["10.0.0.5:9090"]}]
+
+groups:
+  - name: cerveur
+    rules:
+      - alert: ServerErrors          # more than 1% of requests answered 5xx
+        expr: sum(rate(cerveur_requests_total{code="5xx"}[5m])) / sum(rate(cerveur_requests_total[5m])) > 0.01
+      - alert: AtCapacity            # max_connections reached, or out of descriptors
+        expr: increase(cerveur_limit_events_total{event=~"accept_paused_.*"}[5m]) > 0
+      - alert: ReactorSaturated
+        expr: max(cerveur_reactor_load_ratio) > 0.9
+      - alert: LogLinesDropped       # the log output can't keep up
+        expr: increase(cerveur_log_dropped_total[10m]) > 0
+```
+
+Metrics are always counted (about 145 instructions per request, mostly a
+clock read): one writer per counter, no locks, added up when `/metrics` is
+read.
 
 ## Benchmarks
 
@@ -237,16 +468,61 @@ connection; Axum moves large bodies about 10% more cheaply (building cerveur
 with `-DOUT_CAP=131072` closes most of that gap). Axum does far more (HTTP/2,
 TLS, middleware), so this compares the core HTTP/1.1 path only.
 
-**Caveats.** One laptop, loopback only, Windows only: the Linux build has not
-been benchmarked, and a real network changes the cost of sending. Run-to-run
-noise on this machine reached 10–30%, so compare builds by alternating them
-and looking at paired differences rather than single runs.
+**Caveats.** One laptop, loopback only, and a real network changes the cost
+of sending. Run-to-run noise on this machine reached 10–30%, so compare
+builds by alternating them and looking at paired differences rather than
+single runs.
+
+**On Linux.** `bench.py` on another laptop: Intel Core i5-10300H, Debian 12,
+gcc 12, `performance` CPU governor; the server on 2 physical cores, oha on 2
+others; medians of 3 runs of 5 s (`bench/baseline-linux.json`; details in
+[docs/LINUX_RESULTS.md](docs/LINUX_RESULTS.md)):
+
+| Scenario | Requests/s | Latency p50 / p99 | Server CPU per request | Server CPU busy |
+|---|---|---|---|---|
+| `GET /`, 64 keep-alive connections | 202,800 | 0.17 / 0.31 ms | 7.3 µs | 68% |
+| `GET /`, 32 connections, a new TCP connection per request | 32,600 | 0.48 / 20.5 ms | 28.6 µs | 46% |
+| `GET /stream?n=2000`, 16 connections | 15,500 (293 MB/s) | 1.0 / 2.1 ms | 129 µs | 99% |
+| `POST /echo` with 64 KB bodies, 16 connections | 44,300 (2.9 GB/s) | 0.20 / 2.1 ms | 42.6 µs | 93% |
+
+Run-to-run noise there was about 1%, much lower than on the Windows laptop.
+
+**Since 0.1.0.** The limits, hooks, logging and metrics added in 0.2 were
+measured two ways. Counting instructions under callgrind on Linux (CI's
+performance gate, every feature at its default), a keep-alive `GET /`
+costs 3,836 instructions against 5,547 in 0.1.0 (−31%), and a request on a
+new connection 7,619 against 9,283 (−18%): writing response heads without
+the printf-like formatter more than paid for the new features. On this
+Windows laptop, four rounds alternating 0.1.0 and 0.2 builds on the
+`hello`, `stream` and `echo` scenarios showed no difference beyond the
+noise in either direction. On Linux, three alternating rounds put
+throughput and CPU per request within 1.5% of 0.1.0 in every scenario,
+with mixed signs between rounds: the new features cost nothing measurable.
 
 **Running the benchmark yourself:**
 
     python bench.py --oha path/to/oha --save before.json
     python bench.py --oha path/to/oha --compare before.json
     python bench.py --server path/to/other/server --only hello,echo
+
+**Checking a change for performance regressions.** Timings on a laptop or a
+shared CI runner are too noisy to catch a few percent, so CI counts work
+instead: `bench/gate.py` (Linux, needs valgrind) measures the server's
+instructions per request under callgrind and its system calls per request
+with an `-DIO_STATS` build, for keep-alive requests and for a new connection
+per request, and fails if instructions grow by more than 3% or system calls
+by more than 0.05 per request over `bench/reference.json`:
+
+    gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP
+    gcc -std=gnu11 -O2 -pthread -Illhttp/include -DIO_STATS -o server_io server.c $LLHTTP
+    python3 bench/gate.py --server ./server --iostats-server ./server_io
+    python3 bench/gate.py --server ./server --iostats-server ./server_io --update   # new reference
+
+The reference depends on the compiler, so it is recorded with CI's gcc
+(Ubuntu 24.04). A change that costs more on purpose updates it in the same
+commit, with the reason. For throughput and latency, compare `bench.py` runs
+(`bench/baseline-windows.json` is this laptop's baseline) by alternating the
+builds, as described above.
 
 `bench.py` pins the server and oha to separate CPUs (`--server-cpus`,
 `--client-cpus`) and reports throughput, latency, the server's CPU time per
@@ -259,12 +535,16 @@ a `-DIO_STATS` build it also shows system calls per request.
 The test suites run against a running server (they need Python 3 and
 `pip install websockets`, and exit with status 1 if a check fails):
 
-    deploy/run_tests.sh ./server       # starts it, runs the three suites, stops it
+    deploy/run_tests.sh ./server       # starts it, runs all seven suites, stops it
 
     ./server 8080 &                    # or by hand:
     python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (29 checks)
     python3 test_ws.py 8080        # WebSocket protocol, timers, idle timeouts (35 checks)
     python3 test_ps.py 8080        # pub/sub: rooms, fan-out, ordering, slow subscribers (14 checks)
+    python3 test_config.py ./server    # settings and run-time timeouts (starts its own servers)
+    python3 test_limits.py ./server    # limits against abuse (starts its own servers)
+    python3 test_hooks.py ./server     # hooks, route groups, built-in hooks (starts its own servers)
+    python3 test_observability.py ./server   # logs, metrics, health checks (starts its own servers)
 
 `deploy/run_tests.sh` also fails if the server dies, if a sanitizer reports
 anything, or (on Linux) if it doesn't shut down cleanly. On Windows, run it
@@ -308,8 +588,8 @@ and builds and tests on Windows (MinGW-w64).
 | File | Contents |
 |---|---|
 | `server.c` | What you compile: overview, includes and tunable limits; includes the files in `src/` in order. |
-| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `connection.c`, `reactor.c`, `eventloop.c`, `demo.c` (demo routes), `main.c`. Not compiled on their own. |
-| `server.h` | Public API for handlers, and `http_server_main()` for library builds. |
+| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `demo.c` (demo routes), `main.c`. Not compiled on their own. |
+| `server.h` | Public API for handlers, and `http_server_config` / `http_server_run()` for library builds. |
 | `example.cpp` | Using the server from C++. |
 | `bench.py` | Benchmark driver (oha-based). |
 | `test_http.py`, `test_ws.py`, `test_ps.py`, `test_proxy.py` | Test suites. |

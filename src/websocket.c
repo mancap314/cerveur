@@ -125,12 +125,16 @@ static int ws_handshake(http_ctx* x) {
     char accept[32];
     base64_encode(digest, 20, accept);
 
+    hooks_head(x, 101);
+    if (x->xhdr_overflow) return 500;
     out_compact(x);
-    x->out_len += fmt_to(x->out + x->out_len, OUT_CAP - (size_t)x->out_len,
+    x->out_len += fmt_to(x->out + x->out_len, (size_t)(x->out_cap - x->out_len),
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-        "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept);
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n%.*s\r\n", accept, x->xhdr_len, x->xhdr);
+    x->status = 101;
     x->head_sent = x->ended = true;   /* the HTTP part is over */
     x->ws = true;
+    MADD(x->c->r->ws_sessions, 1);
     x->close = true;                  /* no HTTP keep-alive after a WebSocket */
     return 0;
 }
@@ -153,14 +157,14 @@ static bool ws_put_frame(http_ctx* x, int op, const void* data, size_t len) {
     if (x->ext_off < x->ext_len) return false;          /* a large frame is still going out */
     uint8_t h[10];
     size_t hl = ws_frame_header(h, op, len);
-    if (hl + len > OUT_CAP - (size_t)x->out_len) out_compact(x);
-    if (hl + len <= OUT_CAP - (size_t)x->out_len) {
+    if (hl + len > (size_t)(x->out_cap - x->out_len)) out_compact(x);
+    if (hl + len <= (size_t)(x->out_cap - x->out_len)) {
         memcpy(x->out + x->out_len, h, hl);
         if (len) memcpy(x->out + x->out_len + hl, data, len);
         x->out_len += (int)(hl + len);
         return true;
     }
-    if (hl + len <= OUT_CAP || x->out_len > x->out_off) return false;   /* wait for room */
+    if (hl + len <= (size_t)x->out_cap || x->out_len > x->out_off) return false;   /* wait for room */
     char* copy = malloc(len);
     if (!copy) { x->ws_failed = true; x->close = true; return true; }
     memcpy(copy, data, len);
@@ -202,6 +206,7 @@ static void ws_request_close(http_ctx* x, int code, const char* reason, size_t r
 
 /* Protocol violation: close with `code` and stop reading. */
 static void ws_fail(http_ctx* x, int code) {
+    if (code == 1009) MADD(x->c->r->ws_too_big, 1);
     x->ws_failed = true;
     if (!x->ws_close_code) x->ws_close_code = code;
     ws_request_close(x, code, NULL, 0);
@@ -258,6 +263,7 @@ static void ws_parse(struct conn* c) {
                     break;
                 }
                 x->ws_msg_ready = true;
+                MADD(x->c->r->ws_in, 1);
             }
             continue;
         }
@@ -289,12 +295,12 @@ static void ws_parse(struct conn* c) {
         /* data frame: text/binary starts a message, continuation extends it */
         if (op == 0 ? !x->ws_in_msg : (op > 2 || x->ws_in_msg)) { ws_fail(x, 1002); break; }
         if (op != 0) { x->ws_msg_op = op; x->ws_in_msg = true; x->ws_msg_len = 0; }
-        if (x->ws_msg_len + len > WS_MAX_MSG) { ws_fail(x, 1009); break; }
+        if (x->ws_msg_len + len > g_cfg.ws_max_message) { ws_fail(x, 1009); break; }
         size_t need = x->ws_msg_len + (size_t)len;
         if (need > x->ws_msg_cap) {
             size_t cap = x->ws_msg_cap ? x->ws_msg_cap : 4096;
             while (cap < need) cap *= 2;
-            if (cap > WS_MAX_MSG) cap = WS_MAX_MSG;
+            if (cap > g_cfg.ws_max_message) cap = g_cfg.ws_max_message;
             char* m = realloc(x->ws_msg, cap);
             if (!m) { ws_fail(x, 1011); break; }
             x->ws_msg = m;
@@ -338,7 +344,7 @@ ws_message ws_recv(http_ctx* x) {
 bool ws_send(http_ctx* x, int opcode, const void* data, size_t len) {
     if (x->ws_close_queued || x->ws_failed) return true;   /* closing: drop */
     ws_queue_control(x);                                /* control frames go first */
-    if (!x->ws_pong_pending && ws_put_frame(x, opcode, data, len)) return true;
+    if (!x->ws_pong_pending && ws_put_frame(x, opcode, data, len)) { MADD(x->c->r->ws_out, 1); return true; }
     x->want_write = true;
     return false;
 }

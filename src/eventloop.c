@@ -7,18 +7,18 @@
 /* ------------------------------------------------------------------ */
 /* Reactor setup and event loop                                       */
 /* ------------------------------------------------------------------ */
-/* A non-blocking listening socket on g_bind:port, or BAD_SOCK. */
+/* A non-blocking listening socket on the configured address and port, or BAD_SOCK. */
 static sock_t listen_open(int port) {
     struct sockaddr_storage addr;
     memset(&addr, 0, sizeof addr);
     socklen_t addrlen;
     struct sockaddr_in* a4 = (struct sockaddr_in*)&addr;
     struct sockaddr_in6* a6 = (struct sockaddr_in6*)&addr;
-    if (inet_pton(AF_INET, g_bind, &a4->sin_addr) == 1) {
+    if (inet_pton(AF_INET, g_cfg.bind, &a4->sin_addr) == 1) {
         a4->sin_family = AF_INET;
         a4->sin_port = htons((uint16_t)port);
         addrlen = sizeof *a4;
-    } else if (inet_pton(AF_INET6, g_bind, &a6->sin6_addr) == 1) {
+    } else if (inet_pton(AF_INET6, g_cfg.bind, &a6->sin6_addr) == 1) {
         a6->sin6_family = AF_INET6;
         a6->sin6_port = htons((uint16_t)port);
         addrlen = sizeof *a6;
@@ -40,6 +40,14 @@ static sock_t listen_open(int port) {
     if (s == BAD_SOCK) return BAD_SOCK;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0) goto fail;
+    /* --defer-accept: accept a connection only once its first bytes have
+       arrived (or after 1 s). One wake-up and system call less per
+       connection; but a client that sends nothing waits in the kernel, so
+       the header timeout and the per-address limit see it only later. */
+    if (g_cfg.defer_accept) {
+        int defer_s = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_DEFER_ACCEPT, &defer_s, sizeof defer_s);
+    }
 #endif
     if (addr.ss_family == AF_INET6)             /* "::" also accepts IPv4 */
         setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&zero, sizeof zero);
@@ -68,7 +76,7 @@ fail:
 #define ACCEPT_ADDR (sizeof(SOCKADDR_STORAGE) + 16)
 #define STATUS_CANCELLED_ ((LONG)0xC0000120)    /* CancelIoEx'd operation */
 
-struct accept_op { OVERLAPPED ov; sock_t s; char addr[2 * ACCEPT_ADDR]; };
+struct accept_op { OVERLAPPED ov; sock_t s; bool parked; char addr[2 * ACCEPT_ADDR]; };
 
 static LPFN_ACCEPTEX g_AcceptEx;
 static LPFN_GETACCEPTEXSOCKADDRS g_GetAcceptExSockaddrs;
@@ -204,18 +212,75 @@ static void kick_done(struct reactor* r, OVERLAPPED* ov) {
     resume_timed(c);
 }
 
+/* Keep an accept operation aside: max_connections reached, or posting it
+   failed (out of sockets or memory), in which case it is retried after
+   ACCEPT_RETRY_MS. It is never dropped: dropping them would leave the server
+   unable to accept once all ACCEPT_OPS had failed once. */
+static void accept_park(struct reactor* r, struct accept_op* op, bool failed) {
+    op->parked = true;
+    r->nparked++;
+    if (failed) {
+        r->accept_retry_at = r->now + ACCEPT_RETRY_MS;
+        LIMSTAT(r, LIM_ACCEPT_ERROR);
+    }
+}
+
+#ifdef FAULT_ACCEPT
+/* Tests only (-DFAULT_ACCEPT): CERVEUR_FAULT_ACCEPT=N makes the next N
+   accept posts after startup fail, as when the process is out of sockets. */
+static int fault_accept_left = -1;
+static bool fault_accept(struct reactor* r) {
+    if (fault_accept_left < 0) {
+        const char* v = getenv("CERVEUR_FAULT_ACCEPT");
+        fault_accept_left = v ? atoi(v) : 0;
+    }
+    if (!r->now || fault_accept_left <= 0) return false;    /* (not at startup) */
+    --fault_accept_left;
+    return true;
+}
+#else
+static bool fault_accept(struct reactor* r) { (void)r; return false; }
+#endif
+
 static void accept_post(struct reactor* r, struct accept_op* op) {
     memset(&op->ov, 0, sizeof op->ov);
+    if (fault_accept(r)) { op->s = BAD_SOCK; accept_park(r, op, true); return; }
     op->s = WSASocketW(r->lfamily, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-    if (op->s == BAD_SOCK) return;
+    if (op->s == BAD_SOCK) { accept_park(r, op, true); return; }
     DWORD got = 0;
     if (!g_AcceptEx(r->lfd, op->s, op->addr, 0, ACCEPT_ADDR, ACCEPT_ADDR, &got, &op->ov)
         && WSAGetLastError() != ERROR_IO_PENDING) {
         closesocket(op->s);
         op->s = BAD_SOCK;
+        accept_park(r, op, true);
         return;
     }
     r->naccept++;
+}
+
+/* max_connections on Windows: open connections plus AcceptEx operations
+   in flight never exceed it, so the limit holds exactly (an operation that is
+   posted may take a connection at any moment, and can't be withdrawn
+   reliably). Connections on their way to another reactor's inbox aren't
+   counted yet, so with several reactors it can be passed by a few. */
+static bool accept_room(struct reactor* r) {
+    return conns_total() + r->naccept < g_cfg.max_connections;
+}
+
+/* Post parked accept operations again once that's possible: after the retry
+   delay, and below 90% of max_connections if they were parked for it. */
+static void accept_resume(struct reactor* r) {
+    if (!r->nparked || r->stopping || r->lfd == BAD_SOCK || r->now < r->accept_retry_at) return;
+    if (r->accept_full && conns_total() >= g_cfg.max_connections - g_cfg.max_connections / 10)
+        return;
+    r->accept_full = false;
+    for (int i = 0; i < ACCEPT_OPS && accept_room(r) && r->now >= r->accept_retry_at; ++i) {
+        struct accept_op* op = &r->acc[i];
+        if (!op->parked) continue;
+        op->parked = false;
+        r->nparked--;
+        accept_post(r, op);             /* (parks it again, with a retry delay, if it fails) */
+    }
 }
 
 /* An AcceptEx completed: set up the connection, deal it out, post another. */
@@ -233,6 +298,11 @@ static void accept_done(struct reactor* r, OVERLAPPED_ENTRY* e) {
         INT lal, ral;
         g_GetAcceptExSockaddrs(op->addr, 0, ACCEPT_ADDR, ACCEPT_ADDR, &la, &lal, &ra, &ral);
         c = conn_new(r, fd, ra);
+        if (c && !conn_admit(r, c)) {           /* its address is at max_connections_per_ip */
+            free(c);
+            c = NULL;
+            sock_set_reset(fd);
+        }
     }
     if (!c) {
         IOSTAT(r, IO_ACCEPT_EMPTY, 1);
@@ -242,7 +312,16 @@ static void accept_done(struct reactor* r, OVERLAPPED_ENTRY* e) {
         struct reactor* home = &g_reactors[r->next_home++ % (unsigned)g_nreactors];
         if (home == r || !hand_off_new(home, c)) conn_start(r, c);
     }
-    if (!r->stopping && r->lfd != BAD_SOCK) accept_post(r, op);
+    if (r->stopping || r->lfd == BAD_SOCK) return;
+    if (accept_room(r)) {
+        accept_post(r, op);
+        return;
+    }
+    accept_park(r, op, false);          /* new clients wait in the backlog */
+    if (conns_total() >= g_cfg.max_connections && !r->accept_full) {
+        r->accept_full = true;
+        LIMSTAT(r, LIM_ACCEPT_FULL);
+    }
 }
 
 /* Wait up to `timeout` ms (-1: no limit) and handle what completed. */
@@ -251,7 +330,11 @@ static void reactor_poll(struct reactor* r, int timeout) {
     ULONG n = 0;
     if (!GetQueuedCompletionStatusEx(r->ep, ev, MAX_EVENTS, &n, timeout < 0 ? INFINITE : (DWORD)timeout, FALSE))
         n = 0;                          /* timed out */
-    r->now = now_ms();
+    r->now_ns = now_ns();
+#ifdef HAVE_TSC
+    r->tsc_anchor = __rdtsc();
+#endif
+    r->now = r->now_ns / 1000000;
     IOSTAT(r, IO_WAIT, 1);
     for (ULONG i = 0; i < n; ++i) {
         switch (ev[i].lpCompletionKey) {
@@ -259,6 +342,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
         case KEY_ACCEPT: accept_done(r, &ev[i]); break;
         case KEY_INBOX:  adopt_inbox(r); break;
         case KEY_PS:     ps_drain(r); break;         /* other threads posted mail */
+        case KEY_JOB:    jobs_drain(r); break;       /* blocking jobs finished */
         case KEY_KICK:   kick_done(r, ev[i].lpOverlapped); break;
         case KEY_STOP:   r->stopping = true; break;
         }
@@ -267,8 +351,11 @@ static void reactor_poll(struct reactor* r, int timeout) {
 
 static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
+    dlink_init(&r->live_head);
+    r->log_due = INT64_MAX;
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
+    pthread_mutex_init(&r->jq_lock, NULL);
     r->lfd = BAD_SOCK;
     r->ep = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     if (!r->ep) return -1;
@@ -290,8 +377,19 @@ static int reactor_open(struct reactor* r) {
     r->lfamily = la.ss_family;
     r->acc = calloc(ACCEPT_OPS, sizeof *r->acc);
     if (!r->acc) return -1;
-    for (int i = 0; i < ACCEPT_OPS; ++i) accept_post(r, &r->acc[i]);
+    for (int i = 0; i < ACCEPT_OPS; ++i) {      /* as many as max_connections allows */
+        if (r->naccept < g_cfg.max_connections) accept_post(r, &r->acc[i]);
+        else accept_park(r, &r->acc[i], false);
+    }
     return r->naccept ? 0 : -1;
+}
+
+/* When accepting may resume (parked operations), or INT64_MAX. */
+static int64_t accept_wake_at(const struct reactor* r) {
+    if (!r->nparked) return INT64_MAX;
+    /* Waiting for connections to close: they may close on other reactors,
+       which don't wake this one, so look again regularly. */
+    return r->now < r->accept_retry_at ? r->accept_retry_at : r->now + ACCEPT_RETRY_MS;
 }
 
 #else  /* Linux: epoll */
@@ -300,7 +398,11 @@ static int reactor_open(struct reactor* r) {
 static void reactor_poll(struct reactor* r, int timeout) {
     struct epoll_event evs[MAX_EVENTS];
     int nev = epoll_wait(r->ep, evs, MAX_EVENTS, timeout);
-    r->now = now_ms();
+    r->now_ns = now_ns();
+#ifdef HAVE_TSC
+    r->tsc_anchor = __rdtsc();
+#endif
+    r->now = r->now_ns / 1000000;
     IOSTAT(r, IO_WAIT, 1);
 
     for (int i = 0; i < nev; ++i) {
@@ -312,6 +414,7 @@ static void reactor_poll(struct reactor* r, int timeout) {
             ps_drain(r);
             continue;
         }
+        if (tag == &JOB_TAG)      { jobs_drain(r); continue; }   /* blocking jobs finished */
         if (tag == &WAKE_TAG)     { r->stopping = true; continue; }
         struct conn* c = tag;
         if (c->dead) continue;                   /* finished earlier in this batch */
@@ -324,8 +427,11 @@ static void reactor_poll(struct reactor* r, int timeout) {
 
 static int reactor_open(struct reactor* r) {
     dlink_init(&r->live);
+    dlink_init(&r->live_head);
+    r->log_due = INT64_MAX;
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
+    pthread_mutex_init(&r->jq_lock, NULL);
     r->lfd = listen_open(r->port);
     if (r->lfd == BAD_SOCK) return -1;
 
@@ -333,26 +439,68 @@ static int reactor_open(struct reactor* r) {
     r->wakefd = notify_open();
     r->inboxfd = notify_open();
     r->psfd = notify_open();
-    if (r->ep == BAD_POLL || r->wakefd == BAD_SOCK || r->inboxfd == BAD_SOCK || r->psfd == BAD_SOCK)
+    r->jobfd = notify_open();
+    if (r->ep == BAD_POLL || r->wakefd == BAD_SOCK || r->inboxfd == BAD_SOCK || r->psfd == BAD_SOCK
+        || r->jobfd == BAD_SOCK)
         return -1;
     struct epoll_event pev = {.events = EPOLLIN, .data.ptr = &PS_TAG};
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->psfd, &pev);
-    struct epoll_event lev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
+    struct epoll_event jev = {.events = EPOLLIN, .data.ptr = &JOB_TAG};
+    epoll_ctl(r->ep, EPOLL_CTL_ADD, r->jobfd, &jev);
     struct epoll_event wev = {.events = EPOLLIN, .data.ptr = &WAKE_TAG};
     struct epoll_event iev = {.events = EPOLLIN, .data.ptr = &INBOX_TAG};
-    epoll_ctl(r->ep, EPOLL_CTL_ADD, r->lfd, &lev);
+    listener_set(r, true);
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->wakefd, &wev);
     epoll_ctl(r->ep, EPOLL_CTL_ADD, r->inboxfd, &iev);
     return 0;
 }
+
+/* Put the listener in the epoll set, or take it out (accepting paused). */
+static void listener_set(struct reactor* r, bool on) {
+    if (r->listening == on) return;
+    struct epoll_event ev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
+    epoll_ctl(r->ep, on ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, r->lfd, &ev);
+    r->listening = on;
+}
+
+/* Accept again once that's possible: after the retry delay, and below 90%
+   of this reactor's share of max_connections if it was full. */
+static void accept_resume(struct reactor* r) {
+    if (r->listening || r->stopping || r->now < r->accept_retry_at) return;
+    if (r->accept_full
+        && atomic_load_explicit(&r->active, memory_order_relaxed) >= r->conn_share - r->conn_share / 10)
+        return;
+    r->accept_full = false;
+    listener_set(r, true);
+}
+
+/* When accepting may resume after running out of descriptors, or INT64_MAX
+   (resuming after connections close happens as they close). */
+static int64_t accept_wake_at(const struct reactor* r) {
+    return !r->listening && r->now < r->accept_retry_at ? r->accept_retry_at : INT64_MAX;
+}
 #endif
+
+/* Stop every live connection: its coroutine jumps to cco_finalize, which unlinks it. */
+static void stop_all(struct reactor* r) {
+    for (dlink* L = first_list(r); L; L = next_list(r, L))
+        while (!dlink_empty(L)) {
+            struct conn* c = conn_of(L->next);
+            cco_stop(c);
+            resume(c);
+        }
+}
 
 static void* reactor_run(void* arg) {
     struct reactor* r = arg;
     bool balancing = g_nreactors > 1;
 
     tls_reactor = r;
-    r->now = now_ms();
+    r->now_ns = now_ns();
+#ifdef HAVE_TSC
+    r->tsc_anchor = __rdtsc();
+#endif
+    r->now = r->now_ns / 1000000;
     r->next_tick = r->now + REBALANCE_MS;
     r->tick_wall_ns = now_ns();
     r->tick_cpu_ns = thread_cpu_ns();
@@ -362,10 +510,18 @@ static void* reactor_run(void* arg) {
            Bounded, in case handlers keep publishing to each other. */
         for (int round = 0; round < 4 && ps_drain(r) > 0; ++round) {}
 
-        /* Sleep until the earliest of: an event, the next deadline, the next tick. */
+        accept_resume(r);
+        log_tick(r);                                 /* hand log lines to the writer */
+
+        /* Sleep until the earliest of: an event, the next deadline, the next
+           tick, the time accepting may resume, the next log hand-over. */
         int64_t wake_at = balancing ? r->next_tick : INT64_MAX;
-        if (!dlink_empty(&r->live) && conn_of(r->live.next)->deadline < wake_at)
-            wake_at = conn_of(r->live.next)->deadline;
+        int64_t aw = accept_wake_at(r), lw = log_wake_at(r);
+        if (aw < wake_at) wake_at = aw;
+        if (lw < wake_at) wake_at = lw;
+        for (dlink* L = first_list(r); L; L = next_list(r, L))
+            if (!dlink_empty(L) && conn_of(L->next)->deadline < wake_at)
+                wake_at = conn_of(L->next)->deadline;
         if (r->nheap && r->heap[0]->wake_at < wake_at)
             wake_at = r->heap[0]->wake_at;
         int timeout = -1;
@@ -384,11 +540,12 @@ static void* reactor_run(void* arg) {
             resume_timed(c);
         }
 
-        /* Expire overdue connections; they sit at the front of the list.
+        /* Expire overdue connections; they sit at the front of each list.
            conn_still_wanted() decides who lives on (keep-alive, WebSocket
            pings, sleeping or subscribed handlers). */
-        while (!dlink_empty(&r->live) && conn_of(r->live.next)->deadline <= r->now) {
-            struct conn* c = conn_of(r->live.next);
+        for (dlink* L = first_list(r); L; L = next_list(r, L))
+        while (!dlink_empty(L) && conn_of(L->next)->deadline <= r->now) {
+            struct conn* c = conn_of(L->next);
             if (conn_still_wanted(r, c)) {
                 arm_deadline(c);                     /* moves it to the tail */
                 if (!c->x) in_release_idle(c);       /* idle keep-alive: give back a grown buffer */
@@ -424,23 +581,20 @@ static void* reactor_run(void* arg) {
 #else
     close(r->lfd);
 #endif
-    while (!dlink_empty(&r->live)) {
-        struct conn* c = conn_of(r->live.next);
-        cco_stop(c);                                 /* jump to cco_finalize on resume */
-        resume(c);
-    }
+    stop_all(r);
     bury_dead(r);
+    /* Jobs that finish from now on stay in the done queue (main discards
+       them once the pool has stopped): no more wake-ups to this reactor. */
+    pthread_mutex_lock(&r->jq_lock);
+    r->jq_closed = true;
+    pthread_mutex_unlock(&r->jq_lock);
 #ifdef _WIN32
     /* Closed sockets' operations, the cancelled reads of connections that were
        on their way to another reactor, and cancelled accepts still complete:
        wait for them (bounded), stopping any connection that couldn't leave. */
     for (int64_t end = now_ms() + 2000; (r->ndraining || r->nlimbo || r->naccept) && now_ms() < end; ) {
         reactor_poll(r, 50);
-        while (!dlink_empty(&r->live)) {
-            struct conn* c = conn_of(r->live.next);
-            cco_stop(c);
-            resume(c);
-        }
+        stop_all(r);
         bury_dead(r);
     }
     free(r->acc);
@@ -472,6 +626,14 @@ static int format_stats(char* buf, size_t cap, const struct reactor* self) {
                         atomic_load_explicit(&r->migrated_in, memory_order_relaxed),
                         atomic_load_explicit(&r->migrated_out, memory_order_relaxed));
     }
+    if ((size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "limits");
+    for (int k = 0; k < LIM_N && (size_t)len < cap; ++k) {
+        long sum = 0;
+        for (int i = 0; i < g_nreactors; ++i)
+            sum += atomic_load_explicit(&g_reactors[i].lim[k], memory_order_relaxed);
+        len += snprintf(buf + len, cap - (size_t)len, " %s=%ld", lim_names[k], sum);
+    }
+    if ((size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "\n");
 #ifdef IO_STATS
     if ((size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "io");
     for (int k = 0; k < IO_NSTATS && (size_t)len < cap; ++k) {

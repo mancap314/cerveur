@@ -87,6 +87,7 @@ static void ps_enqueue(struct ps_sub* s, struct ps_msg* m) {
         }
     }
     if (s->qlen == s->qcap) {
+        atomic_fetch_add_explicit(&g_ps_dropped, 1, memory_order_relaxed);
         if (s->qcap == 0) { ps_msg_unref(m); s->lagged++; return; }   /* no memory at all */
         ps_msg_unref(s->q[s->qhead]);               /* full: drop the oldest */
         s->qhead = (s->qhead + 1) % s->qcap;
@@ -173,6 +174,8 @@ int ps_publish(const char* topic, int opcode, const void* data, size_t len) {
     }
     pthread_rwlock_unlock(&g_ps_lock);
     ps_msg_unref(m);
+    atomic_fetch_add_explicit(&g_ps_published, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ps_delivered, (uint64_t)n, memory_order_relaxed);
     return n;
 }
 
@@ -203,7 +206,7 @@ bool ps_subscribe(http_ctx* x, const char* topic) {
     if (!t) {                                       /* first subscriber: create the topic */
         t = calloc(1, sizeof *t);
         if (t && !(t->name = strdup(topic))) { free(t); t = NULL; }
-        if (t) *link = t;
+        if (t) { *link = t; atomic_fetch_add(&g_ps_topics, 1); }
     }
     if (t) {
         if (t->n == t->cap) {
@@ -214,8 +217,10 @@ bool ps_subscribe(http_ctx* x, const char* topic) {
         if (t->n < t->cap) {
             t->subs[t->n++] = s;
             atomic_fetch_add(&s->refs, 1);          /* the registry's reference */
+            atomic_fetch_add(&g_ps_subscriptions, 1);
             ok = true;
         } else if (t->n == 0) {                     /* out of memory: don't leave it empty */
+            atomic_fetch_sub(&g_ps_topics, 1);
             *link = t->next;
             free(t->subs);
             free(t->name);
@@ -237,9 +242,11 @@ static void ps_detach(struct ps_sub* s, const char* topic) {
         if (t->subs[i] != s) continue;
         t->subs[i] = t->subs[--t->n];
         ps_sub_unref(s);                            /* drop the registry's reference */
+        atomic_fetch_sub(&g_ps_subscriptions, 1);
         break;
     }
     if (t->n == 0) {                                /* last subscriber: forget the topic */
+        atomic_fetch_sub(&g_ps_topics, 1);
         *link = t->next;
         free(t->subs);
         free(t->name);

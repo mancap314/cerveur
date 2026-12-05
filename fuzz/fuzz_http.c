@@ -25,7 +25,30 @@ static void fz_handler(http_ctx* x) {
 
 static int fz_stream(void* task) { (void)task; return cco_DONE; }  /* never started here */
 
+static http_hook_result fz_before(http_ctx* x) {
+    http_set_header(x, "X-Before", (const char*)http_hook_arg(x));
+    return http_header_get(x, "x-stop").ptr ? (http_respond(x, 403, "text/plain", "no\n", 3), HTTP_DONE)
+                                            : HTTP_NEXT;
+}
+static void fz_head(http_ctx* x, int status) { (void)status; http_set_header(x, "X-Head", "1"); }
+static const http_hooks fz_hooks = {fz_before, fz_head, NULL, "fz"};
+static const http_hooks* const fz_hook_list[] = {&fz_hooks, NULL};
+
+/* groups inside groups, with parameters in their prefixes */
+static const http_route fz_inner[] = {
+    {"GET",  "/items/:item",  .handle = fz_handler, .hooks = fz_hook_list},
+    {"POST", "/items",        .handle = fz_handler, .body_limit = 4096},
+    {NULL,   "/*rest",        .handle = fz_handler},
+    {0},
+};
+static const http_route fz_group[] = {
+    {"GET",  "/me",           .handle = fz_handler},
+    {.pattern = "/orgs/:id/", .group = fz_inner, .hooks = fz_hook_list},
+    {0},
+};
+
 static const http_route fz_routes[] = {
+    {.pattern = "/api/",      .group = fz_group, .hooks = fz_hook_list},
     {"GET",  "/users/:id",    .handle = fz_handler},
     {"POST", "/upload",       .handle = fz_handler, .body_limit = 8192},
     {"GET",  "/static/*path", .handle = fz_handler},
@@ -55,8 +78,15 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             progress = c->in_len - c->in_off != before;
             if (x->head_done && !routed) {
                 routed = progress = true;
+                hooks_begin(x);
                 dispatch(x);
+                hooks_route(x);
+                if ((!x->err || (x->err == 405 && x->preflight)) && hooks_before(x) == HTTP_DONE) {
+                    x->err = 0;
+                    x->body_mode = BODY_DISCARD;
+                }
                 if (x->err) { respond_error(x); break; }
+                send_continue(x);
                 if (x->ws && ws_handshake(x)) break;
             }
             if (x->body_mode == BODY_STREAM)
@@ -86,6 +116,9 @@ static const fz_seed fuzz_seeds[] FZ_UNUSED = {
     FZ_SEED("\x07" "POST /stream HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n"),
     FZ_SEED("\x3f" "GET /static/a/b/c.txt HTTP/1.1\r\n\r\nGET /users/1 HTTP/1.1\r\n\r\nHEAD /any HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"),
     FZ_SEED("\x01" "PUT /users/9 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc"),
+    FZ_SEED("\x09" "GET /api/orgs/7/items/x%20y HTTP/1.1\r\n\r\nPOST /api/orgs/a/items HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi"),
+    FZ_SEED("\x04" "OPTIONS /api/me HTTP/1.1\r\nOrigin: x\r\nAccess-Control-Request-Method: GET\r\nX-Stop: 1\r\n\r\n"),
+    FZ_SEED("\x02" "DELETE /api/orgs/1/anything/else HTTP/1.1\r\n\r\n"),
     FZ_SEED("\x20" "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
 };
@@ -93,7 +126,8 @@ static const fz_seed fuzz_dict[] FZ_UNUSED = {
     FZ_SEED("GET "), FZ_SEED("POST "), FZ_SEED("HEAD "), FZ_SEED(" HTTP/1.1\r\n"), FZ_SEED(" HTTP/1.0\r\n"),
     FZ_SEED("\r\n"), FZ_SEED("\r\n\r\n"), FZ_SEED(": "), FZ_SEED("?"), FZ_SEED("&"), FZ_SEED("="), FZ_SEED("%"),
     FZ_SEED("%2"), FZ_SEED("+"), FZ_SEED("/users/"), FZ_SEED("/static/"), FZ_SEED("/upload"), FZ_SEED("/stream"),
-    FZ_SEED("/any"), FZ_SEED("/ws"), FZ_SEED("Content-Length: "), FZ_SEED("Transfer-Encoding: chunked\r\n"),
+    FZ_SEED("/any"), FZ_SEED("/ws"), FZ_SEED("/api/"), FZ_SEED("/orgs/"), FZ_SEED("/items/"),
+    FZ_SEED("X-Stop: 1\r\n"), FZ_SEED("OPTIONS "), FZ_SEED("Origin: a\r\n"), FZ_SEED("Content-Length: "), FZ_SEED("Transfer-Encoding: chunked\r\n"),
     FZ_SEED("Connection: close\r\n"), FZ_SEED("Connection: keep-alive\r\n"), FZ_SEED("Expect: 100-continue\r\n"),
     FZ_SEED("X-Forwarded-For: "), FZ_SEED("X-Forwarded-Proto: https\r\n"), FZ_SEED("10.0.0.1"), FZ_SEED("[::1]:80"),
     FZ_SEED("unknown"), FZ_SEED("0\r\n\r\n"), FZ_SEED("ffffffff\r\n"), FZ_SEED(";ext=1"), FZ_SEED("Upgrade: websocket\r\n"),

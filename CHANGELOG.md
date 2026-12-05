@@ -5,6 +5,102 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/) (before 1.0, minor versions may
 change the API).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-05
+
+### Added
+- Worker pool for blocking work: `http_offload()`, `http_job_done()` and
+  `http_blocking()` run a slow call on a pool of threads (`--blocking-threads`,
+  default 16; 0 runs jobs inline) while the reactor keeps serving other
+  connections. A handler that ends while its jobs run hands them its task
+  struct, freed after the last one finishes. Demo route `GET /blocking`.
+- Runtime configuration: `http_server_config`, `http_config_init()`,
+  `http_config_parse_args()` and `http_server_run()`. Timeouts and limits
+  that were compile-time constants are now settings and command-line
+  options: `--header-timeout`, `--idle-timeout`, `--body-limit`,
+  `--ws-max-message`, `--ws-ping`, `--ws-pong`, `--ws-stall`,
+  `--sse-keepalive`, `--linger`. `--print-config` prints the settings in use.
+- `test_config.py`: command-line checks, and timeouts set at run time.
+- Limits against resource exhaustion, each a setting and an option, all on
+  by default except the rate limit: `--max-connections` (accepting pauses;
+  clients wait in the backlog), `--max-conns-per-ip`, `--max-requests-per-conn`,
+  `--body-min-rate`, `--response-min-rate`, `--body-timeout`,
+  `--max-buffered-total`, `--rate-limit` / `--rate-burst` and a per-route
+  `http_route.rate_limit`. Every refusal is counted (`limits` in `/stats`).
+  See "Limits and abuse protection" in the README.
+- `test_limits.py` and `fuzz/fuzz_limits.c`.
+- Hooks (middleware): `before`, `on_response_head` and `after` hooks for the
+  server, a route group or a route; route groups (`http_route.group`,
+  nested up to 4 deep); `http_app()`, `http_route_data()`, per-request slots
+  (`http_local_*`); custom error pages (`http_server_config.error_page`);
+  built-in hooks for request IDs, CORS and security headers. See "Hooks,
+  route groups and application state" in the README.
+- Route tables are checked at startup; mistakes stop the server (exit 2).
+- Logging: an access log (`--access-log`) and an error log (`--error-log`),
+  JSON or text, written through per-reactor buffers by a writer thread so
+  that they never block a request (lines are dropped and counted instead);
+  escaping of request data, sampling, rate-limited error messages,
+  `http_log()`, reopening on `SIGHUP`, `log_sink`.
+- Metrics in Prometheus format (requests by route and status, per-route
+  latency histograms, outcomes, limits, connections, WebSockets, pub/sub,
+  jobs, ...), on a separate admin listener (`--admin`) with `/healthz` and
+  `/readyz`; `--drain-ms`; `http_metrics_write()`.
+- `--defer-accept` (Linux): accept connections once their first bytes
+  arrive (TCP_DEFER_ACCEPT); one system call less per connection.
+- `bench/axum/`: the Axum server the benchmarks compare with.
+- `test_observability.py`, `fuzz/fuzz_log.c`; the performance gate prints
+  where instructions go when it fails, and reports the cost of optional
+  features.
+- `test_hooks.py`; the HTTP fuzz target routes through nested groups.
+
+### Fixed
+- Linux: running out of file descriptors made a reactor spin at 100% CPU
+  (the level-triggered listener was reported again at once). The listener
+  now pauses for 100 ms.
+- Windows: an `AcceptEx` that couldn't be posted (out of sockets or memory)
+  was dropped; after 16 such failures the server stopped accepting
+  connections for good. It is now retried.
+- A response header that didn't fit was dropped silently; the response is
+  now a `500` (the buffer also grew from 1 KB to 4 KB).
+- A request body or a response trickling one byte at a time kept a
+  connection and its 44 KB request context busy indefinitely; the minimum
+  rates now cut them off.
+
+### Changed
+- Streamed output: `http_sendf` formats straight into the output buffer;
+  the formatter copies literal text while it scans it and writes decimal
+  numbers straight into the output; the streaming loop doesn't flush while
+  more request body is already buffered; a streamed response that keeps
+  filling its 32 KB buffer gets a 128 KB one for the rest of the request.
+  On Linux, `/stream` (2,000 formatted lines) went from 24–31% behind Axum
+  to 24% ahead, and `/echo` (64 KB) from 20–25% behind to level (9–12%
+  ahead when the load generator isn't the limit).
+- Response heads are written without the printf-like formatter, and request
+  contexts no longer zero arrays they only use up to a count: with every
+  feature above at its default, a keep-alive request costs 31% fewer
+  instructions than in 0.1.0 (3,836 against 5,547) and a new connection 18%
+  fewer (7,619 against 9,283).
+- Optional features cost less on the request path (instructions per
+  keep-alive request, CI): the rate limit 1.1–1.5% (the connection's own
+  client needs no lookup, its table entry is cached), the access log 4.6%
+  on the reactor (binary records there, lines formatted on the writer
+  thread), metrics 1.1% (request durations from the CPU's time-stamp counter
+  on x86, anchored to the monotonic clock at every poll).
+- The rate limiter counts in microseconds: with a millisecond clock, only
+  `rate_burst` requests got through per millisecond, whatever the rate.
+- The header timeout and the idle timeout are separate settings (both still
+  default to 10 s).
+- Every setting is checked at startup and a bad value stops the server with
+  a message (exit status 2). `--keepalive` below the header timeout used to
+  be raised silently; it is now an error. Numbers must be whole numbers
+  (`--keepalive=abc` used to mean 0).
+- `100 Continue` is sent after the route's checks (rate limits, `before`
+  hooks) rather than as soon as the route is found.
+- 204 and 304 responses no longer carry `Content-Length`.
+- `deploy/fetch_deps.sh` pins STC (by commit and SHA-256) and llhttp (by
+  release tag) instead of taking the latest versions.
+
 ## [0.1.0] - 2026-09-29
 
 First release.
@@ -57,4 +153,6 @@ First release.
   UndefinedBehaviorSanitizer, ThreadSanitizer, fuzzing, proxy tests) and
   Windows.
 
+[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mancap314/cerveur/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mancap314/cerveur/releases/tag/v0.1.0

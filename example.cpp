@@ -1,20 +1,54 @@
 // example.cpp - using the server from C++.
 // Copyright (c) 2026 Manuel Capel. SPDX-License-Identifier: MIT
 //
+// The server is written in C; this is the only C++ file in the project. It is
+// here only to show, and check, that server.h can be used from a C++
+// program: CI compiles it with g++ and clang++ on every push, so a change
+// that breaks C++ compatibility (e.g. in the coroutine macros, see the
+// __cplusplus part of server.h) fails the build. It is not part of the server.
+//
 // Build (Linux; on Windows add -lws2_32, e.g. from Git Bash with MinGW-w64):
 //   gcc -c -O2 -pthread -Illhttp/include -DSERVER_NO_MAIN server.c llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c
 //   g++ -std=c++17 -O2 -pthread -Illhttp/include example.cpp server.o api.o http.o llhttp.o -o example
 // Run:   ./example 8080     then: curl localhost:8080/hello/you
 //                                  curl -N 'localhost:8080/count?n=5'
+//                                  curl -H 'X-Token: s3cret' localhost:8080/admin/stats
 #include "server.h"
 
+#include <atomic>
 #include <string>
+
+// Application state, reached from handlers with http_app(x) instead of globals.
+struct app_state {
+    std::string greeting;
+    std::atomic<long> hellos{0};
+};
 
 // Buffered handler: a plain function, or a lambda without captures.
 static void hello(http_ctx* x) {
+    app_state* app = static_cast<app_state*>(http_app(x));
+    app->hellos++;
     http_str name = http_param(x, "name");
-    std::string body = "Hello, " + std::string(name.ptr, name.len) + "!\n";
+    std::string body = app->greeting + ", " + std::string(name.ptr, name.len) + "!\n";
     http_respond(x, 200, "text/plain", body.data(), body.size());
+}
+
+// A hook guarding a group of routes: it answers instead of the handler when
+// the token is missing. Its configuration comes through http_hooks.arg.
+static http_hook_result require_token(http_ctx* x) {
+    const char* token = static_cast<const char*>(http_hook_arg(x));
+    if (!http_str_eq(http_header_get(x, "x-token"), token)) {
+        http_respond(x, 403, "text/plain", "forbidden\n", 10);
+        return HTTP_DONE;
+    }
+    return HTTP_NEXT;
+}
+
+// GET /admin/stats: in the group; its route data names the section.
+static void admin_stats(http_ctx* x) {
+    app_state* app = static_cast<app_state*>(http_app(x));
+    http_respondf(x, 200, "text/plain", "%s: %ld greetings\n",
+                  static_cast<const char*>(http_route_data(x)), app->hellos.load());
 }
 
 // Streaming handler: an STC coroutine. State that must survive a cco_await
@@ -56,15 +90,35 @@ static int ws_echo(void* p) {
     return cco_DONE;
 }
 
+// Fields in order: method, pattern, handle, stream, websocket, task_size,
+// body_limit, rate_limit, rate_burst, hooks, data, group (C++17 has no
+// designated initializers, so routes list them in order).
+static const http_hooks token_check = {require_token, nullptr, nullptr, "s3cret"};
+static const http_hooks* const admin_hooks[] = {&token_check, nullptr};
+
+static const http_route admin_routes[] = {
+    {"GET", "/stats", admin_stats, nullptr, nullptr, 0, 0, 0, 0, nullptr, const_cast<char*>("greetings")},
+    {},
+};
+
 static const http_route routes[] = {
-    // method, pattern, handle, stream, websocket, task_size, body_limit
     {"GET", "/hello/:name", hello},
     {"GET", "/", [](http_ctx* x) { http_respondf(x, 200, "text/plain", "try /hello/you\n"); }},
     {"GET", "/count", nullptr, count, nullptr, sizeof(count_task)},
     {"GET", "/ws/echo", nullptr, nullptr, ws_echo, sizeof(echo_task)},
+    {nullptr, "/admin/", nullptr, nullptr, nullptr, 0, 0, 0, 0, admin_hooks, nullptr, admin_routes},
     {},
 };
 
 int main(int argc, char* argv[]) {
-    return http_server_main(argc, argv, routes);
+    static app_state app;
+    app.greeting = "Hello";
+
+    // Settings: defaults, then the command line (--help lists the options).
+    http_server_config cfg;
+    http_config_init(&cfg);
+    int rc = http_config_parse_args(&cfg, argc, argv);
+    if (rc >= 0) return rc;                     // --help, --print-config, or a bad option
+    cfg.app = &app;
+    return http_server_run(&cfg, routes);
 }

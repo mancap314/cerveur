@@ -92,34 +92,95 @@ static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr
     c->fd = fd;
     c->settled_at = r->now - COOLDOWN_MS;       /* cooldown only applies after a migration */
     c->heap_idx = -1;
+    c->ipt = IPT_UNTRACKED;
     c->last_io = c->last_rx = c->last_tx = c->kq_moved_at = r->now;
     ip_from_sockaddr(sa, &c->peer);
     c->client = c->peer;
+    c->client_trusted = ip_trusted(&c->client);
     ip_to_str(&c->client, c->client_str, sizeof c->client_str);
     dlink_init(&c->link);
     llhttp_init(&c->parser, HTTP_REQUEST, &g_parser_settings);
     c->parser.data = c;
-    /* Wait for the first EPOLLIN rather than reading right away: accept
-       returns once the handshake completes, before the client's request
-       has arrived, so an immediate recv() nearly always comes back empty. */
     c->interest = EPOLLIN | EPOLLRDHUP;     /* see set_interest() */
+#ifndef _WIN32
+    /* With --defer-accept the request is here already: read it at once
+       rather than after another trip through epoll. Without it, accept
+       returns as soon as the handshake completes, before the request has
+       arrived, so an immediate read would nearly always come back empty. */
+    if (g_cfg.defer_accept) c->ready = EPOLLIN;
+#endif
 #ifdef _WIN32
     c->rd.c = c->wr.c = c;
 #endif
     return c;
 }
 
+/* A just-accepted connection: count it against max_connections_per_ip.
+   False if its address is at the limit (the caller resets and frees it).
+   Proxies' connections aren't counted here: with the PROXY protocol the
+   client is counted once its header arrives (conn_run). */
+static bool conn_admit(struct reactor* r, struct conn* c) {
+    if (g_cfg.proxy_protocol || ip_trusted(&c->peer)) return true;
+    int idx = ipt_conn_acquire(r, &c->peer);
+    if (idx == IPT_REFUSED) return false;
+    c->ipt = idx;
+    return true;
+}
+
+#ifdef _WIN32
+/* Total open connections, across reactors (Windows: one acceptor for all). */
+static int conns_total(void) {
+    int n = 0;
+    for (int i = 0; i < g_nreactors; ++i) n += atomic_load_explicit(&g_reactors[i].active, memory_order_relaxed);
+    return n;
+}
+#endif
+
+#define ACCEPT_RETRY_MS 100    /* accepting paused this long when out of descriptors */
+
 #ifndef _WIN32
+static void listener_set(struct reactor* r, bool on);
+
+/* Accept everything waiting, up to this reactor's share of max_connections.
+   Beyond it, or when out of file descriptors, the listener leaves the epoll
+   set (it is level-triggered: left in, it would be reported again at once,
+   spinning the reactor), and accept_resume() brings it back. */
 static void accept_all(struct reactor* r) {
     struct sockaddr_storage sa;
     socklen_t salen = sizeof sa;
     for (;;) {
+        if (atomic_load_explicit(&r->active, memory_order_relaxed) >= r->conn_share) {
+            r->accept_full = true;              /* the rest waits in the kernel's backlog */
+            LIMSTAT(r, LIM_ACCEPT_FULL);
+            listener_set(r, false);
+            break;
+        }
         sock_t fd = sock_accept(r->lfd, (struct sockaddr*)&sa, &salen);
         salen = sizeof sa;
         IOSTAT(r, IO_ACCEPT, 1);
-        if (fd == BAD_SOCK) { IOSTAT(r, IO_ACCEPT_EMPTY, 1); break; }
+        if (fd == BAD_SOCK) {
+            int e = errno;
+            if (e == EAGAIN || e == EWOULDBLOCK) { IOSTAT(r, IO_ACCEPT_EMPTY, 1); break; }
+            if (e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM) {
+                r->accept_retry_at = r->now + ACCEPT_RETRY_MS;
+                LIMSTAT(r, LIM_ACCEPT_ERROR);
+                listener_set(r, false);
+                break;
+            }
+            continue;                           /* that connection failed (ECONNABORTED, ...) */
+        }
         struct conn* c = conn_new(r, fd, (struct sockaddr*)&sa);
-        if (!c) { sock_close(fd); continue; }
+        if (!c) {
+            log_event(r, HTTP_LOG_ERROR, "oom-conn", "out of memory for a new connection: closed");
+            sock_close(fd);
+            continue;
+        }
+        if (!conn_admit(r, c)) {
+            sock_set_reset(fd);
+            sock_close(fd);
+            free(c);
+            continue;
+        }
         conn_start(r, c);
     }
 }
@@ -129,17 +190,17 @@ static void accept_all(struct reactor* r) {
 /* Deadlines: keep-alive, pings and keepalive comments                 */
 /* ------------------------------------------------------------------ */
 
-/* A connection's deadline (TIMEOUT_MS after its last activity) has passed.
+/* A connection's deadline (its list's timeout after its last activity) has passed.
    Return true to keep it: its deadline is re-armed, and if a WebSocket ping
    or SSE keepalive was requested here it is resumed to send it. */
 static bool conn_still_wanted(struct reactor* r, struct conn* c) {
     http_ctx* x = c->x;
     if (!x)                     /* between requests: keep-alive, but a fresh connection
                                    gets only the header timeout to start its first one */
-        return c->served && r->now - c->last_io < g_keepalive_ms;
+        return c->served && r->now - c->last_io < g_cfg.keepalive_ms;
     bool out_pending = x->out_off < x->out_len || x->ext_off < x->ext_len;
-    if (!x->ws && out_pending && r->now - c->last_tx >= TIMEOUT_MS)
-        return false;                                       /* client stopped reading */
+    if (!x->ws && out_pending && !response_still_moving(r, c, x))
+        return false;                                       /* client stopped or reads too slowly */
     if (x->ws) {
         /* Backlog includes what the kernel still holds for the peer: a ping
            queued behind megabytes can't be answered until they're read.
@@ -154,26 +215,27 @@ static bool conn_still_wanted(struct reactor* r, struct conn* c) {
             c->kq_moved_at = r->now;
         }
         if (out_pending || kq > 0) {
-            if (r->now - c->kq_moved_at >= WS_STALL_MS) return false;   /* stopped reading */
+            if (r->now - c->kq_moved_at >= g_cfg.ws_stall_ms) return false;   /* stopped reading */
             if (x->ws_ping_out) x->ws_ping_at = r->now;     /* its answer can't be due yet */
             return true;
         }
         if (x->ws_ping_out) {                               /* heard anything since the ping? */
             if (c->last_rx >= x->ws_ping_at) x->ws_ping_out = false;
-            else return r->now - x->ws_ping_at < WS_PONG_MS;
+            else return r->now - x->ws_ping_at < g_cfg.ws_pong_ms;
         }
-        if (r->now - c->last_rx >= WS_PING_MS) {            /* quiet: ping it */
+        if (r->now - c->last_rx >= g_cfg.ws_ping_ms) {            /* quiet: ping it */
             x->ws_ping_due = x->ws_ping_out = true;
             x->ws_ping_at = r->now;
         }
         return true;
     }
-    if (c->heap_idx >= 0 || ps_listening(c)) {              /* handler sleeping / subscribed */
-        if (x->sse && !out_pending && r->now - c->last_tx >= SSE_KEEPALIVE_MS)
+    if (c->heap_idx >= 0 || ps_listening(c) || c->jobs) {   /* handler sleeping / subscribed /
+                                                               waiting for a blocking job */
+        if (x->sse && !out_pending && r->now - c->last_tx >= g_cfg.sse_keepalive_ms)
             x->sse_keepalive_due = true;
         return true;
     }
-    return false;
+    return out_pending;                     /* a response still moving fast enough */
 }
 
 /* ------------------------------------------------------------------ */
@@ -224,6 +286,8 @@ static bool ps_pending(struct reactor* r) {
    waits (which arms its deadline). */
 static void conn_start(struct reactor* r, struct conn* c) {
     c->r = r;
+    c->id = (uint64_t)r->id << 48 | ++r->conn_seq;
+    MADD(r->accepted, 1);
 #ifdef _WIN32
     if (!CreateIoCompletionPort((HANDLE)c->fd, r->ep, KEY_IO, 0)) {
         closesocket(c->fd);
@@ -255,7 +319,10 @@ static void adopt_one(struct reactor* r, struct conn* c, bool moved) {
         heap_push(r, c);
     }
     atomic_fetch_add_explicit(&r->active, 1, memory_order_relaxed);
-    if (moved) atomic_fetch_add_explicit(&r->migrated_in, 1, memory_order_relaxed);
+    if (moved) {
+        atomic_fetch_add_explicit(&r->migrated_in, 1, memory_order_relaxed);
+        c->nmig++;
+    }
 #ifdef _WIN32
     if (c->sub) atomic_store(&c->sub->owner, r);        /* (it may be coming back) */
     if (c->rd.state == IO_DONE) c->ready |= rd_bits(c);  /* input that arrived in transit */
@@ -338,9 +405,11 @@ static void migrate_finish(struct reactor* from, struct conn* c) {
 }
 
 /* Can this connection move now? Not with a send in flight (its buffers must
-   stay put), nor while it's already waiting for a cancelled read. */
+   stay put), nor while it's already waiting for a cancelled read, nor while
+   its handler waits for blocking jobs (they report back to this reactor). */
 static bool can_migrate(const struct conn* c) {
-    return c->wr.state != IO_PENDING && !c->kick_pending && !c->migrating && !c->shrink_wanted;
+    return c->wr.state != IO_PENDING && !c->kick_pending && !c->migrating && !c->shrink_wanted
+        && !c->jobs;
 }
 
 /* Hand a suspended connection to another reactor. Returns false (and leaves
@@ -367,7 +436,8 @@ static bool migrate(struct reactor* from, struct conn* c, struct reactor* to) {
     return true;
 }
 #else
-static bool can_migrate(const struct conn* c) { (void)c; return true; }
+/* Not while its handler waits for blocking jobs: they report back to this reactor. */
+static bool can_migrate(const struct conn* c) { return !c->jobs; }
 
 /* Hand a suspended connection to another reactor. Returns false (and leaves the
    connection untouched and still ours) if the target is shutting down. */
@@ -436,7 +506,8 @@ static void rebalance_tick(struct reactor* r) {
     struct conn* cand[MAX_MIGRATE];
     int64_t weight[MAX_MIGRATE];
     int ncand = 0;
-    for (dlink* p = r->live.next; p != &r->live; p = p->next) {
+    for (dlink* L = first_list(r); L; L = next_list(r, L))
+    for (dlink* p = L->next; p != L; p = p->next) {
         struct conn* c = conn_of(p);
         int64_t w = c->win_ns;
         c->win_ns = 0;

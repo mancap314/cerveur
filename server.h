@@ -75,21 +75,152 @@ typedef struct http_ctx http_ctx;
 typedef void (*http_handler_fn)(http_ctx* x);
 typedef int  (*http_stream_fn)(void* task);
 
+/* Hooks (middleware): code that runs around handlers, for the whole server
+   (http_server_config.hooks), a group of routes, or one route. Each level
+   takes a NULL-terminated list of hook sets, e.g.
+       static const http_hooks auth = {.before = check_token};
+       static const http_hooks* const api_hooks[] = {&auth, NULL};
+   They run in this order: server, outer groups to inner ones, the route
+   (and `after` in the reverse order). They run on the reactor, so they must
+   not block. */
+typedef enum { HTTP_NEXT, HTTP_DONE } http_hook_result;
 typedef struct {
+    int status;                /* status of the response sent (0: none was) */
+    uint64_t bytes_in;         /* bytes received for this request (head and body) */
+    uint64_t bytes_out;        /* bytes of the response handed to the kernel */
+    int64_t duration_us;       /* from the request's first byte to now */
+    const char* outcome;       /* "ok"; "rejected" (an error status we sent: 4xx/5xx);
+                                  or how it ended early: "timeout", "client_gone",
+                                  "too_slow", "limit", "shutdown" */
+} http_request_info;
+typedef struct http_hooks {
+    /* Once the route is known, before the request body is read (so an auth
+       check can refuse an upload before it starts; Expect: 100-continue is
+       answered only after every `before` said HTTP_NEXT). Return HTTP_DONE
+       after responding (http_respond) to skip the handler. Also called for
+       a CORS preflight (OPTIONS with Origin and Access-Control-Request-
+       Method) to a path that has routes for other methods only: a hook that
+       answers it replaces the 405. */
+    http_hook_result (*before)(http_ctx* x);
+    /* Just before the response head is written: add headers here. */
+    void (*on_response_head)(http_ctx* x, int status);
+    /* Exactly once per request (one whose head arrived), whatever happened:
+       after the response is sent, or when the request ended early. For a
+       WebSocket, once when it closes (status 101). Hooks of the matched
+       route and groups run only if one matched; the server's always run. */
+    void (*after)(http_ctx* x, const http_request_info* info);
+    const void* arg;           /* for the functions above: http_hook_arg(x) */
+} http_hooks;
+
+typedef struct http_route {
     const char* method;        /* "GET", "POST", ... or NULL for any method */
-    const char* pattern;       /* e.g. "/users/:id", or "/static/" followed by "*path" */
+    const char* pattern;       /* e.g. "/users/:id", or "/static/" followed by "*path";
+                                  for a group, a prefix ending in "/" (e.g. "/api/") */
     http_handler_fn handle;    /* buffered handler, or ... */
     http_stream_fn  stream;    /* ... streaming handler coroutine, or ... */
     http_stream_fn  websocket; /* ... WebSocket handler coroutine */
     size_t task_size;          /* streaming/WebSocket: sizeof the task struct */
     size_t body_limit;         /* buffered: max request body (0 = default) */
+    int rate_limit;            /* requests per second per client address on this route,
+                                  counted separately from the server-wide limit (0 = none) */
+    int rate_burst;            /* ... and its burst (0 = the server's rate_burst) */
+    const http_hooks* const* hooks;  /* this route's (or group's) hooks, NULL-terminated */
+    void* data;                /* for its handler: http_route_data(x) */
+    const struct http_route* group;  /* a group: routes matched against the rest of the
+                                  path (they start with "/"), up to 4 levels deep */
 } http_route;
 
+/* An error response (404, 405, 408, 413, 429, 431, 503, 500, 400) is about
+   to be sent: respond with http_respond(x, status, ...) to replace the
+   built-in text (e.g. with JSON). The status can't be changed; if nothing is
+   sent, the built-in response is. */
+typedef void (*http_error_fn)(http_ctx* x, int status);
+
+/* Server settings. Start from http_config_init() (safe defaults), change what
+   you need, then http_server_run(). Every value is checked when the server
+   starts: a bad one stops it with a message instead of being adjusted
+   silently. Durations are in milliseconds; timeouts and keepalives are
+   checked at the granularity of idle_timeout_ms (and header_timeout_ms for
+   connections between requests). */
+typedef struct http_server_config {
+    uint32_t size;             /* sizeof(http_server_config), set by http_config_init */
+    const char* bind;          /* listen address: "0.0.0.0" (default), "::", "127.0.0.1" */
+    int port;                  /* default 8080 */
+    int threads;               /* reactor threads; 0 (default) = one per CPU */
+    int blocking_threads;      /* worker pool for http_offload; 0 runs jobs inline (default 16) */
+    int header_timeout_ms;     /* a request head must arrive within this (default 10000) */
+    int idle_timeout_ms;       /* no byte moving in either direction (default 10000) */
+    int keepalive_ms;          /* idle time allowed between requests (default 75000) */
+    size_t body_limit;         /* buffered request bodies, unless the route sets one (1 MiB) */
+    size_t ws_max_message;     /* largest incoming WebSocket message, else close 1009 (1 MiB) */
+    int ws_ping_ms;            /* ping a quiet WebSocket after this long (default 20000) */
+    int ws_pong_ms;            /* ... and close it if nothing comes back within this (10000) */
+    int ws_stall_ms;           /* a WebSocket peer may take none of our data this long (60000) */
+    int sse_keepalive_ms;      /* comment line on a quiet server-sent-event stream (20000) */
+    int linger_ms;             /* lingering close: max time to discard unread input (2000) */
+    const char* trust_proxy;   /* proxies allowed to set X-Forwarded-* / send PROXY headers:
+                                  comma-separated addresses or CIDRs, or NULL (default) */
+    bool proxy_protocol;       /* every connection starts with a PROXY v1/v2 header */
+
+    /* Limits against resource exhaustion (0 turns one off, except where noted). */
+    int max_connections;       /* open connections; 0 (default) = from the file
+                                  descriptor limit (Linux) or 65536 (Windows). Over it,
+                                  new clients wait in the kernel's backlog */
+    int max_connections_per_ip;/* per client address (default 256); behind a trusted
+                                  proxy, counted per PROXY-protocol address */
+    int ipv6_prefix;           /* IPv6 clients are grouped by this prefix (default 64) */
+    int max_requests_per_connection; /* then Connection: close (default 10000) */
+    int body_min_rate;         /* bytes/s a client must keep up while we wait for its
+                                  request body, after min_rate_grace_ms (default 1024) */
+    int response_min_rate;     /* bytes/s a client must read a response at (default 1024) */
+    int min_rate_grace_ms;     /* waiting time before the minimum rates apply (10000) */
+    int body_timeout_ms;       /* longest a buffered request body may take (60000) */
+    size_t max_buffered_total; /* memory held by all buffered request bodies (256 MiB);
+                                  over it, new uploads get 503 */
+    int rate_limit;            /* requests per second per client address (default 0 = off) */
+    int rate_burst;            /* requests allowed at once before rate_limit applies (20) */
+
+    const http_hooks* const* hooks;  /* hooks for every request, NULL-terminated (or NULL) */
+    void* app;                 /* application state, for handlers and hooks: http_app(x) */
+    http_error_fn error_page;  /* custom error responses (or NULL) */
+
+    /* Logs and metrics. Writing a log never blocks a reactor: lines go through
+       per-reactor buffers to a writer thread, and are dropped (and counted)
+       if it falls behind. */
+    const char* access_log;    /* "stderr", "stdout", a file path, or NULL / "off" (default) */
+    const char* error_log;     /* "stderr" (default), "stdout", a file path, or "off" */
+    int log_format;            /* HTTP_LOG_JSON (default: one JSON object per line) or HTTP_LOG_TEXT */
+    int log_level;             /* error log: HTTP_LOG_ERROR .. HTTP_LOG_DEBUG (default HTTP_LOG_INFO) */
+    int access_log_sample;     /* log 1 in N requests that succeeded; errors always (default 1) */
+    bool log_query;            /* include query strings in the access log (they often hold tokens) */
+    /* Receives log lines instead of the files (on the writer thread): channel
+       is HTTP_LOG_ACCESS or HTTP_LOG_ERRORS; lines is whole lines, len bytes. */
+    void (*log_sink)(int channel, const char* lines, size_t len);
+    const char* admin;         /* "127.0.0.1:9090": a separate listener for /metrics
+                                  (Prometheus), /healthz and /readyz; NULL (default): none */
+    int drain_ms;              /* on shutdown, /readyz answers 503 this long before
+                                  connections are closed (default 0) */
+    bool defer_accept;         /* Linux: accept connections once their first bytes arrive
+                                  (TCP_DEFER_ACCEPT): cheaper, but a silent client waits in
+                                  the kernel before timeouts and limits see it (default off) */
+} http_server_config;
+
+enum { HTTP_LOG_ERROR, HTTP_LOG_WARN, HTTP_LOG_INFO, HTTP_LOG_DEBUG };   /* log levels */
+enum { HTTP_LOG_JSON, HTTP_LOG_TEXT };                                   /* log formats */
+enum { HTTP_LOG_ACCESS, HTTP_LOG_ERRORS };                               /* log_sink channels */
+
+void http_config_init(http_server_config* cfg);
+/* Apply command-line options (see --help) to cfg. Returns -1 to go on and run
+   the server, or an exit code: 0 after --help or --print-config, 2 for a bad
+   argument (with a message on stderr). */
+int  http_config_parse_args(http_server_config* cfg, int argc, char* argv[]);
 /* Run the server with these routes (a table ended by an all-zero entry) until
-   SIGINT/SIGTERM (Windows: Ctrl+C / Ctrl+Break). argv takes the usual
-   options: [--bind=ADDR] [--keepalive=MS] [--trust-proxy=LIST]
-   [--proxy-protocol] [port] [threads]. Returns the process exit code. */
-int http_server_main(int argc, char* argv[], const http_route* routes);
+   SIGINT/SIGTERM (Windows: Ctrl+C / Ctrl+Break). Returns the process exit
+   code (2 if a setting is invalid). */
+int  http_server_run(const http_server_config* cfg, const http_route* routes);
+/* The same from the command line: http_config_init, http_config_parse_args,
+   then http_server_run. */
+int  http_server_main(int argc, char* argv[], const http_route* routes);
 
 /* Every streaming task struct starts with these two fields. The connection
    allocates the struct zeroed, sets x, and resumes it until it's done.
@@ -128,6 +259,63 @@ bool        http_send(http_ctx* x, const void* data, size_t len);      /* await:
 bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
 #define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
+
+/* Logging, metrics. http_log writes to the error log, rate-limited (the same
+   format string at most 10 times a second per reactor), with the request
+   ID. Reactor threads only (handlers, hooks). */
+void        http_log(http_ctx* x, int level, const char* fmt, ...) HTTP_PRINTF(3, 4);
+int         http_log_reopen(void);              /* reopen log files (after rotation; SIGHUP does it) */
+/* The metrics in Prometheus text format, for exposing them yourself (the
+   admin listener serves them at /metrics). Writes at most cap bytes and
+   returns the full length, like snprintf. Any thread. */
+size_t      http_metrics_write(char* buf, size_t cap);
+
+/* Application state, route data, and values passed from hooks to handlers. */
+void*       http_app(const http_ctx* x);           /* http_server_config.app */
+void*       http_route_data(const http_ctx* x);    /* the route's data, or its group's */
+const void* http_hook_arg(const http_ctx* x);      /* in a hook: its http_hooks.arg */
+/* Per-request slots: get a key once at startup (up to 8 in all; -1 when none
+   is left), then set a value in a hook and read it in the handler. Cleared
+   for every request. */
+int         http_local_key(void);
+void        http_local_set(http_ctx* x, int key, void* value);
+void*       http_local_get(const http_ctx* x, int key);
+
+/* Built-in hooks (each optional), e.g.
+       static const http_hooks req_id = HTTP_REQUEST_ID_HOOKS;
+   Request ID: takes X-Request-Id from a --trust-proxy peer (1 to 64
+   characters of [A-Za-z0-9._-]), otherwise makes one up; sends it back in
+   X-Request-Id, and http_request_id(x) returns it. */
+http_hook_result http_request_id_before(http_ctx* x);
+void        http_request_id_head(http_ctx* x, int status);
+#define HTTP_REQUEST_ID_HOOKS {http_request_id_before, http_request_id_head, NULL, NULL}
+const char* http_request_id(const http_ctx* x);    /* "" before the hook ran */
+/* CORS: allows the listed origins (exact match; "*" for any, never with
+   credentials). Answers preflight OPTIONS requests (403 for other origins),
+   and adds Access-Control-Allow-Origin to responses for allowed ones. */
+typedef struct {
+    const char* const* origins;    /* NULL-terminated list, e.g. "https://app.example.com" */
+    const char* methods;           /* preflight: allowed methods (default "GET, POST, PUT,
+                                      PATCH, DELETE") */
+    const char* headers;           /* preflight: allowed request headers (default: none) */
+    int max_age;                   /* preflight: seconds browsers may cache it (default 0) */
+    bool credentials;              /* Access-Control-Allow-Credentials: true */
+} http_cors_options;
+http_hook_result http_cors_before(http_ctx* x);
+void        http_cors_head(http_ctx* x, int status);
+#define HTTP_CORS_HOOKS(opts) {http_cors_before, http_cors_head, NULL, (opts)}
+/* Security headers: X-Content-Type-Options: nosniff, Referrer-Policy,
+   X-Frame-Options, and if set Content-Security-Policy and (only when
+   http_scheme() is "https") Strict-Transport-Security. opts may be NULL. */
+typedef struct {
+    const char* content_security_policy;   /* default: none */
+    const char* referrer_policy;           /* default "strict-origin-when-cross-origin" */
+    const char* frame_options;             /* default "DENY" */
+    int hsts_max_age;                      /* seconds; 0 (default): no HSTS */
+    bool hsts_include_subdomains;
+} http_security_options;
+void        http_security_head(http_ctx* x, int status);
+#define HTTP_SECURITY_HEADERS_HOOKS(opts) {NULL, http_security_head, NULL, (opts)}
 
 /* Timers, for streaming and WebSocket handlers. A handler can wait for a
    timer and other events at once:
@@ -174,6 +362,30 @@ void       ps_unsubscribe(http_ctx* x, const char* topic);
 bool       ps_ready(http_ctx* x);          /* await: a message is waiting */
 ps_message ps_recv(http_ctx* x);           /* valid until the next ps_ready() */
 unsigned   ps_lagged(http_ctx* x);         /* messages dropped since the last call */
+
+/* Blocking work on the worker pool (--blocking-threads, default 16), so a
+   slow call (a database client, file I/O, a CPU-heavy computation) doesn't
+   stall the reactor and every other connection on it. From a streaming or
+   WebSocket handler:
+       http_blocking(x, &t->job, lookup, t);     // runs lookup(t) on a worker, resumes here
+   or start it and wait for it together with other events:
+       http_offload(x, &t->job, lookup, t);
+       cco_await(http_job_done(x, &t->job) || http_timer_done(x, &t->deadline));
+   fn runs on another thread: it may use arg and ps_publish(), but no other
+   function of this API. Keep what it uses in the task struct (or the heap).
+   If the handler ends before the job does (the client left, shutdown), the
+   job still runs to completion and the task struct is freed only after it;
+   the handler's cco_finalize block runs right away, so it must not free what
+   a running job uses. With j == NULL (or from a buffered handler) the job is
+   detached: nothing waits for it and arg must outlive it. Jobs that have not
+   started when the server shuts down are dropped. While a handler has jobs
+   running, its connection stays on its reactor (no rebalancing). */
+typedef void (*http_job_fn)(void* arg);
+typedef struct { int state; } http_job;       /* zero-initialized: no job */
+void http_offload(http_ctx* x, http_job* j, http_job_fn fn, void* arg);
+bool http_job_done(http_ctx* x, const http_job* j);               /* await */
+#define http_blocking(x, j, fn, arg) \
+    do { http_offload(x, j, fn, arg); cco_await(http_job_done(x, j)); } while (0)
 
 static inline bool http_str_eq(http_str s, const char* lit) {
     size_t n = strlen(lit);

@@ -46,6 +46,8 @@ static int on_header_value(llhttp_t* p, const char* at, size_t n) {
     if (x->hstate != 2) {
         h->value = (http_str){x->arena + x->arena_len, 0};
         x->hstate = 2;
+        if (h->name.len == 10 && strncasecmp(h->name.ptr, "user-agent", 10) == 0)
+            x->ua_hdr = x->nheaders;            /* (for the access log: no search later) */
     }
     if (arena_append(x, at, n) < 0) return -1;
     h->value.len += n;
@@ -72,6 +74,20 @@ static int on_headers_complete(llhttp_t* p) {
     return HPE_PAUSED;          /* stop here: route before touching the body */
 }
 
+static void hooks_head(http_ctx* x, int status);      /* src/hooks.c */
+
+/* Reserve `more` bytes of buffered body against max_buffered_total. */
+static bool body_reserve(http_ctx* x, size_t more) {
+    size_t total = atomic_fetch_add_explicit(&g_buffered_total, more, memory_order_relaxed) + more;
+    if (g_cfg.max_buffered_total && total > g_cfg.max_buffered_total) {
+        atomic_fetch_sub_explicit(&g_buffered_total, more, memory_order_relaxed);
+        LIMSTAT(x->c->r, LIM_BODY_MEMORY);
+        return false;
+    }
+    x->body_counted += more;
+    return true;
+}
+
 static int on_body(llhttp_t* p, const char* at, size_t n) {
     http_ctx* x = parser_ctx(p);
     if (n == 0) return 0;       /* llhttp reports empty spans when resumed without input */
@@ -85,6 +101,7 @@ static int on_body(llhttp_t* p, const char* at, size_t n) {
             size_t cap = x->body_cap ? x->body_cap * 2 : 4096;
             while (cap < x->body_len + n) cap *= 2;
             if (cap > x->body_limit) cap = x->body_limit;
+            if (!body_reserve(x, cap - x->body_cap)) { x->err = 503; return -1; }
             char* b = realloc(x->body, cap);
             if (!b) { x->err = 500; return -1; }
             x->body = b;
@@ -120,7 +137,11 @@ static int feed(struct conn* c) {
         llhttp_resume(&c->parser);
         c->paused = true;       /* a zero-byte feed may still make progress */
     } else {
-        if (!x->err) x->err = 400;              /* HPE_USER keeps our own status */
+        if (!x->err) {                          /* HPE_USER keeps our own status */
+            x->err = 400;
+            log_event(c->r, HTTP_LOG_DEBUG, "bad-request", "malformed request (%s): %s",
+                      llhttp_errno_name(e), llhttp_get_error_reason(&c->parser));
+        }
         x->close = true;
         return -1;
     }
@@ -190,6 +211,7 @@ static int rd_take(struct conn* c) {
     op->state = IO_IDLE;
     if (op->failed || op->bytes == 0) return -1;
     c->in_len += (int)op->bytes;
+    c->rx_total += op->bytes;
     c->last_rx = c->r->now;
     if (c->in_len == c->in_cap && c->in == c->in_small) in_grow(c);
     return (int)op->bytes;
@@ -241,6 +263,7 @@ static int fill(struct conn* c) {
     IOSTAT(c->r, IO_RECV, 1);
     if (n > 0) {
         c->in_len += (int)n;
+        c->rx_total += (uint64_t)n;
         c->last_rx = c->r->now;
         if (c->in_len == c->in_cap && c->in == c->in_small) in_grow(c);
         return (int)n;
@@ -361,15 +384,39 @@ static const char* reason_phrase(int s) {
     }
 }
 
+/* The Date header's value, rebuilt when the wall-clock second changes. That
+   moment is computed once per second from the reactor's cached monotonic
+   time, so responses don't read the clock. */
 static const char* cached_date(struct reactor* r) {
-    time_t t = time(NULL);
-    if (t != r->date_sec) {
+    if (r->now >= r->date_until) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        time_t t = ts.tv_sec;
         struct tm tm;
         gmtime_r(&t, &tm);
-        strftime(r->date, sizeof r->date, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-        r->date_sec = t;
+        r->date_len = (int)strftime(r->date, sizeof r->date, "%a, %d %b %Y %H:%M:%S GMT", &tm);
+        r->date_until = r->now + 1000 - ts.tv_nsec / 1000000;
+        r->wall_base_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;   /* (for the logs) */
+        r->mono_base_ms = r->now;
     }
     return r->date;
+}
+
+/* Appending to a response head without printf (the general formatter cost
+   ~2000 instructions per response, a third of a small request's). */
+typedef struct { char* p; size_t n, cap; } head_buf;
+static void hb_put(head_buf* b, const char* s, size_t len) {
+    if (len > b->cap - b->n) len = b->cap - b->n;
+    memcpy(b->p + b->n, s, len);
+    b->n += len;
+}
+#define hb_lit(b, lit) hb_put(b, lit, sizeof lit - 1)
+static void hb_str(head_buf* b, const char* s) { hb_put(b, s, strlen(s)); }
+static void hb_uint(head_buf* b, uint64_t v) {
+    char t[24];
+    int i = (int)sizeof t;
+    do t[--i] = (char)('0' + v % 10); while ((v /= 10));
+    hb_put(b, t + i, sizeof t - (size_t)i);
 }
 
 /* ---- Formatting ----
@@ -396,6 +443,7 @@ static void fmt_put(fmt_out* o, const char* s, size_t len) {
 }
 
 static void fmt_pad(fmt_out* o, char c, size_t len) {
+    if (!len) return;                           /* (the usual case: no width) */
     if (o->n < o->room) {
         size_t k = o->room - o->n;
         memset(o->p + o->n, c, len < k ? len : k);
@@ -403,16 +451,46 @@ static void fmt_pad(fmt_out* o, char c, size_t len) {
     o->n += len;
 }
 
+/* Decimal digits of w, written backwards so that the last one lands just
+   before `end`; returns where the first one is. Two digits per division. */
+static char* dec32_back(char* end, uint32_t w) {
+    static const char pairs[] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char* d = end;
+    while (w >= 100) {
+        uint32_t p = (w % 100) * 2;
+        w /= 100;
+        *--d = pairs[p + 1];
+        *--d = pairs[p];
+    }
+    if (w >= 10) { *--d = pairs[w * 2 + 1]; *--d = pairs[w * 2]; }
+    else *--d = (char)('0' + w);
+    return d;
+}
+
+static size_t dec32_len(uint32_t w) {
+    return w < 10 ? 1 : w < 100 ? 2 : w < 1000 ? 3 : w < 10000 ? 4 : w < 100000 ? 5
+         : w < 1000000 ? 6 : w < 10000000 ? 7 : w < 100000000 ? 8 : w < 1000000000 ? 9 : 10;
+}
+
 static int fmt_v(char* buf, size_t cap, const char* f, va_list ap) {
     const char* start = f;
     va_list ap0;
     va_copy(ap0, ap);
     fmt_out o = {buf, cap ? cap - 1 : 0, 0};
-    while (*f) {
-        const char* lit = f;
-        while (*f && *f != '%') ++f;
-        if (f > lit) fmt_put(&o, lit, (size_t)(f - lit));
-        if (!*f) break;
+    for (;;) {
+        /* Literal text, copied while it is scanned for the next '%'. */
+        char ch;
+        size_t at = o.n;
+        while ((ch = *f) && ch != '%') {
+            if (at < o.room) o.p[at] = ch;
+            ++at;
+            ++f;
+        }
+        o.n = at;
+        if (!ch) break;
         if (*++f == '%') { fmt_put(&o, "%", 1); ++f; continue; }
         bool left = false, zero = false;
         for (;; ++f) {
@@ -465,14 +543,24 @@ static int fmt_v(char* buf, size_t cap, const char* f, va_list ap) {
                 v = size == 0 ? va_arg(ap, unsigned) : size == 1 ? va_arg(ap, unsigned long)
                   : size == 2 ? va_arg(ap, unsigned long long) : va_arg(ap, size_t);
             }
+            bool hex = conv == 'x' || conv == 'X';
+            if (!hex && v <= UINT32_MAX && width == 0) {    /* the usual case: straight into the output */
+                size_t nd = dec32_len((uint32_t)v), len = nd + neg;
+                if (o.n <= o.room && o.room - o.n >= len) {
+                    char* q = o.p + o.n;
+                    if (neg) *q = '-';
+                    dec32_back(q + len, (uint32_t)v);
+                    o.n += len;
+                    continue;
+                }
+            }
             char* e = tmp + sizeof tmp;
             char* d = e;
-            if (conv == 'x' || conv == 'X') {       /* constant bases: shifts and multiplies */
+            if (hex) {                              /* constant bases: shifts and multiplies */
                 const char* digits = conv == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
                 do *--d = digits[v & 15]; while ((v >>= 4));
-            } else if (v <= UINT32_MAX) {           /* 32-bit division is cheaper still */
-                uint32_t w = (uint32_t)v;
-                do *--d = (char)('0' + w % 10); while ((w /= 10));
+            } else if (v <= UINT32_MAX) {           /* 32-bit division, two digits at a time */
+                d = dec32_back(e, (uint32_t)v);
             } else {
                 do *--d = (char)('0' + v % 10); while ((v /= 10));
             }
@@ -513,50 +601,113 @@ static void out_compact(http_ctx* x) {
     x->out_off = 0;
 }
 
-void http_set_header(http_ctx* x, const char* name, const char* value) {
+/* A streamed response produces data faster than the buffer empties: give it
+   OUT_BIG_CAP for the rest of the request, so that bulk output goes out in
+   fewer, larger writes (an echo of 64 KB took 4 writes with 32 KB, 2 with
+   128 KB). Not while the kernel may still be reading the buffer (Windows). */
+static bool out_grow(http_ctx* x) {
+    if (x->out_cap != OUT_CAP || out_busy(x->c)) return false;
+    char* big = malloc(OUT_BIG_CAP);
+    if (!big) return false;
+    memcpy(big, x->out, (size_t)x->out_len);   /* offsets (out_off, open_chunk) stay valid */
+    x->out = big;
+    x->out_cap = OUT_BIG_CAP;
+    return true;
+}
+
+static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* value, size_t vl) {
     if (x->head_sent) return;
-    int n = fmt_to(x->xhdr + x->xhdr_len, sizeof x->xhdr - (size_t)x->xhdr_len,
-                   "%s: %s\r\n", name, value);
-    if (n > 0 && x->xhdr_len + n < (int)sizeof x->xhdr) x->xhdr_len += n;
+    size_t need = nl + vl + 4;                  /* "name: value\r\n" */
+    if ((size_t)x->xhdr_len + need >= sizeof x->xhdr) {
+        x->xhdr_overflow = true;                /* never send a response missing a header */
+        return;
+    }
+    char* p = x->xhdr + x->xhdr_len;
+    memcpy(p, name, nl);
+    p[nl] = ':';
+    p[nl + 1] = ' ';
+    memcpy(p + nl + 2, value, vl);
+    p[nl + 2 + vl] = '\r';
+    p[nl + 3 + vl] = '\n';
+    x->xhdr_len += (int)need;
+}
+/* With a literal name (and value): lengths known when compiling. */
+#define set_header_lit(x, name, value) set_header_n(x, name, sizeof name - 1, value, strlen(value))
+#define set_header_lits(x, name, value) set_header_n(x, name, sizeof name - 1, value, sizeof value - 1)
+
+void http_set_header(http_ctx* x, const char* name, const char* value) {
+    set_header_n(x, name, strlen(name), value, strlen(value));
+}
+
+/* A header didn't fit (http_set_header): answer 500 instead of the response
+   the handler meant to send. True if that happened (the response is done). */
+static bool headers_overflowed(http_ctx* x) {
+    if (!x->xhdr_overflow || x->head_sent) return false;
+    x->xhdr_overflow = false;
+    x->xhdr_len = 0;
+    x->close = true;
+    LIMSTAT(x->c->r, LIM_HEADERS_OVERFLOW);
+    static const char msg[] = "internal server error: response headers too large\n";
+    http_respond(x, 500, "text/plain", msg, sizeof msg - 1);
+    return true;
 }
 
 /* Status line + headers. content_length < 0 means a streamed body. */
 static void write_head(http_ctx* x, int status, const char* ctype, int64_t content_length) {
     if (x->head_sent) return;
+    if (x->forced_status) status = x->forced_status;     /* an error page */
+    x->status = status;
     bool streamed = content_length < 0;
     x->chunked_out = streamed && (x->version_major > 1 || x->version_minor >= 1);
     if (streamed && !x->chunked_out) x->close = true;   /* HTTP/1.0: body ends at close */
     bool keep = x->keep_alive && !x->close;
 
+    struct conn* c = x->c;
+    x->resp_at = c->r->now;                    /* response_min_rate: its window starts */
+    c->rate_acked = c->tx_total;
+    c->rate_at = c->r->now;
     out_compact(x);
-    char* p = x->out + x->out_len;
-    size_t cap = OUT_CAP - (size_t)x->out_len;
-    int n = fmt_to(p, cap, "HTTP/1.1 %d %s\r\nDate: %s\r\n", status, reason_phrase(status),
-                   cached_date(x->c->r));
-    if (ctype) n += fmt_to(p + n, cap - (size_t)n, "Content-Type: %s\r\n", ctype);
+    head_buf b = {x->out + x->out_len, 0, (size_t)(x->out_cap - x->out_len)};
+    const char* date = cached_date(c->r);
+    hb_lit(&b, "HTTP/1.1 ");
+    hb_uint(&b, (uint64_t)(status < 100 || status > 999 ? 500 : status));
+    hb_lit(&b, " ");
+    hb_str(&b, reason_phrase(status));
+    hb_lit(&b, "\r\nDate: ");
+    hb_put(&b, date, (size_t)c->r->date_len);
+    hb_lit(&b, "\r\n");
+    if (ctype) {
+        hb_lit(&b, "Content-Type: ");
+        hb_str(&b, ctype);
+        hb_lit(&b, "\r\n");
+    }
     if (streamed && ctype && strncmp(ctype, "text/event-stream", 17) == 0) {
         x->sse = true;          /* eligible for keepalive comments */
-        n += fmt_to(p + n, cap - (size_t)n, "X-Accel-Buffering: no\r\n");   /* nginx: don't buffer */
+        hb_lit(&b, "X-Accel-Buffering: no\r\n");   /* nginx: don't buffer */
     }
-    if (!streamed)
-        n += fmt_to(p + n, cap - (size_t)n, "Content-Length: %lld\r\n", (long long)content_length);
-    else if (x->chunked_out)
-        n += fmt_to(p + n, cap - (size_t)n, "Transfer-Encoding: chunked\r\n");
-    if (!keep)
-        n += fmt_to(p + n, cap - (size_t)n, "Connection: close\r\n");
-    else if (x->version_minor == 0)
-        n += fmt_to(p + n, cap - (size_t)n, "Connection: keep-alive\r\n");
-    n += fmt_to(p + n, cap - (size_t)n, "%.*s\r\n", x->xhdr_len, x->xhdr);
-    x->out_len += n;
+    if (!streamed && status != 204 && status != 304) {  /* (those never have one) */
+        hb_lit(&b, "Content-Length: ");
+        hb_uint(&b, (uint64_t)content_length);
+        hb_lit(&b, "\r\n");
+    } else if (x->chunked_out) {
+        hb_lit(&b, "Transfer-Encoding: chunked\r\n");
+    }
+    if (!keep) hb_lit(&b, "Connection: close\r\n");
+    else if (x->version_minor == 0) hb_lit(&b, "Connection: keep-alive\r\n");
+    hb_put(&b, x->xhdr, (size_t)x->xhdr_len);
+    hb_lit(&b, "\r\n");
+    x->out_len += (int)b.n;
     x->head_sent = true;
 }
 
 void http_respond(http_ctx* x, int status, const char* ctype, const void* body, size_t len) {
     if (x->head_sent) return;
+    hooks_head(x, status);
+    if (headers_overflowed(x)) return;
     write_head(x, status, ctype, (int64_t)len);
     x->ended = true;
     if (x->is_head || len == 0) return;
-    if (len <= OUT_CAP - (size_t)x->out_len) {
+    if (len <= (size_t)(x->out_cap - x->out_len)) {
         memcpy(x->out + x->out_len, body, len);
         x->out_len += (int)len;
     } else {                                    /* too big for the buffer: keep a copy */
@@ -580,6 +731,9 @@ void http_respondf(http_ctx* x, int status, const char* ctype, const char* fmt, 
 }
 
 void http_start(http_ctx* x, int status, const char* ctype) {
+    if (x->head_sent) return;
+    hooks_head(x, status);
+    if (headers_overflowed(x)) return;          /* (ended: later sends are dropped) */
     write_head(x, status, ctype, -1);
 }
 
@@ -590,7 +744,7 @@ static void close_chunk(http_ctx* x) {
     if (size == 0) {
         x->out_len = x->open_chunk;             /* nothing was written: drop the header */
     } else {
-        char hdr[24];           /* size < OUT_CAP, so it always fits in 8 hex digits */
+        char hdr[24];           /* size < OUT_BIG_CAP, so it always fits in 8 hex digits */
         fmt_to(hdr, sizeof hdr, "%08x\r\n", (unsigned)size);     /* leading zeros are valid */
         memcpy(x->out + x->open_chunk, hdr, 10);
         memcpy(x->out + x->out_len, "\r\n", 2);
@@ -608,8 +762,9 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
     if (len > HTTP_SEND_MAX) len = HTTP_SEND_MAX;   /* contract violation: truncate */
     size_t need = len;
     if (x->chunked_out) need += (x->open_chunk < 0 ? 10 : 0) + 2 + 5;  /* size, CRLF, room for end */
-    if (need > OUT_CAP - (size_t)x->out_len) out_compact(x);
-    if (need > OUT_CAP - (size_t)x->out_len) {
+    if (need > (size_t)(x->out_cap - x->out_len)) out_compact(x);
+    if (need > (size_t)(x->out_cap - x->out_len)
+        && !(len >= 4096 && x->out_len > x->out_off && out_grow(x))) {    /* bulk: grow */
         x->want_write = true;
         return false;
     }
@@ -623,6 +778,34 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
 }
 
 bool http_sendf(http_ctx* x, const char* fmt, ...) {
+    if (!x->head_sent) http_start(x, 200, "application/octet-stream");
+    if (x->ended || x->is_head) return true;
+    /* Formatted straight into the output buffer when it fits (the usual
+       case): no copy, and no limit on the length. The chunk framing is
+       reserved as http_send() does. */
+    bool open = x->chunked_out && x->open_chunk < 0;
+    size_t frame = x->chunked_out ? (open ? 10 : 0) + 2 + 5 : 0;
+    if ((size_t)(x->out_cap - x->out_len) < frame + 256) out_compact(x);
+    size_t free_ = (size_t)(x->out_cap - x->out_len);
+    if (free_ > frame) {
+        size_t room = free_ - frame;            /* (fmt_v's NUL included: it stays inside) */
+        char* dst = x->out + x->out_len + (open ? 10 : 0);
+        va_list ap;
+        va_start(ap, fmt);
+        int n = fmt_v(dst, room, fmt, ap);
+        va_end(ap);
+        if (n < 0) return true;
+        if ((size_t)n < room) {
+            if (n == 0) return true;
+            if (open) {
+                x->open_chunk = x->out_len;
+                x->out_len += 10;
+            }
+            x->out_len += n;
+            return true;
+        }
+    }
+    /* Doesn't fit now: as before, through a buffer (http_send asks for a flush). */
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -630,7 +813,7 @@ bool http_sendf(http_ctx* x, const char* fmt, ...) {
     va_end(ap);
     if (n < 0) return true;
     if (n >= (int)sizeof buf) n = sizeof buf - 1;
-return http_send(x, buf, (size_t)n);
+    return http_send(x, buf, (size_t)n);
 }
 
 void http_end(http_ctx* x) {
@@ -639,7 +822,7 @@ void http_end(http_ctx* x) {
     x->ended = true;
     if (!x->chunked_out || x->is_head) return;
     close_chunk(x);
-    if (5 > OUT_CAP - x->out_len) out_compact(x);
+    if (5 > x->out_cap - x->out_len) out_compact(x);
     memcpy(x->out + x->out_len, "0\r\n\r\n", 5);   /* space was reserved by http_send */
     x->out_len += 5;
 }
@@ -765,6 +948,9 @@ static void respond_error(http_ctx* x) {
     switch (x->err) {
     case 404: msg = "not found\n"; break;
     case 405: msg = "method not allowed\n"; break;
+    case 408: msg = "request timeout: the request body came in too slowly\n"; break;
+    case 429: msg = "too many requests\n"; break;
+    case 503: msg = "service unavailable: too many uploads in progress, try again\n"; break;
     case 413: msg = "request body too large\n"; break;
     case 431: msg = "request headers too large\n"; break;
     case 426: msg = "this endpoint requires a WebSocket upgrade\n"; break;
@@ -772,8 +958,17 @@ static void respond_error(http_ctx* x) {
     default:  msg = "bad request\n"; break;
     }
     if (!x->head_sent) {
-        if (x->err != 405 && x->err != 426) x->xhdr_len = 0;  /* keep Allow / Upgrade headers */
-        http_respond(x, x->err, "text/plain", msg, strlen(msg));
+        if (x->err == 503) http_set_header(x, "Retry-After", "1");
+        else if (x->err != 426 && x->err != 429)
+            x->xhdr_len = 0;    /* keep only Upgrade / Retry-After headers */
+        if (x->err == 405 && x->allow.len) http_set_header(x, "Allow", x->allow.ptr);
+        if (g_cfg.error_page && !x->in_error_page) {
+            x->in_error_page = true;
+            x->forced_status = x->err;          /* it may replace the body, not the status */
+            g_cfg.error_page(x, x->err);
+            x->forced_status = 0;
+        }
+        http_respond(x, x->err, "text/plain", msg, strlen(msg));    /* (if it didn't) */
     } else {
         x->close = true;        /* a response was already under way: cut it off */
     }
@@ -786,11 +981,10 @@ static void respond_error(http_ctx* x) {
 /* Match a pattern against x->path. ":name" matches one non-empty segment,
    "*name" (only at the end) matches the rest of the path. Parameters are
    percent-decoded into the arena. */
-static bool match_pattern(http_ctx* x, const char* pat) {
-    const char* p = x->path.ptr;
-    const char* pend = p + x->path.len;
-    x->nparams = 0;
-    int arena_mark = x->arena_len;
+static bool match_pattern(http_ctx* x, const char* pat, size_t off, bool prefix, size_t* next) {
+    const char* p = x->path.ptr + off;
+    const char* pend = x->path.ptr + x->path.len;
+    int param_mark = x->nparams, arena_mark = x->arena_len;
     while (*pat) {
         if (*pat == ':' || *pat == '*') {
             bool rest = *pat == '*';
@@ -814,9 +1008,13 @@ static bool match_pattern(http_ctx* x, const char* pat) {
         if (p == pend || *p != *pat) goto fail;
         ++p, ++pat;
     }
+    if (prefix) {               /* a group: the rest of the path, from its last "/" */
+        *next = (size_t)(p - x->path.ptr) - 1;
+        return true;
+    }
     if (p == pend) return true;
 fail:
-    x->nparams = 0;
+    x->nparams = param_mark;
     x->arena_len = arena_mark;
     return false;
 }
@@ -827,22 +1025,73 @@ static bool method_matches(const http_route* rt, const http_ctx* x) {
     return x->is_head && strcmp(rt->method, "GET") == 0;
 }
 
+/* What a route search found besides the route: the methods the path allows
+   (for 405), and the first route whose path matched, with its groups (an
+   OPTIONS request there may be a CORS preflight for the hooks to answer). */
+struct route_search {
+    char allow[128];
+    size_t alen;
+    const http_route* path_match;
+    const http_route* path_chain[MAX_GROUP_DEPTH];
+    int path_depth;
+};
+
+/* Search a route table (and the groups in it) for the request, matching from
+   path offset `off`. The groups it went through are x->chain[0 .. depth). */
+static const http_route* find_route(http_ctx* x, const http_route* table, size_t off, int depth,
+                                    struct route_search* s) {
+    for (const http_route* rt = table; rt->pattern; ++rt) {
+        int param_mark = x->nparams, arena_mark = x->arena_len;
+        if (rt->group) {
+            size_t next;
+            if (depth == MAX_GROUP_DEPTH || !match_pattern(x, rt->pattern, off, true, &next)) continue;
+            x->chain[depth] = rt;
+            const http_route* found = find_route(x, rt->group, next, depth + 1, s);
+            if (found) return found;
+            x->nparams = param_mark;
+            x->arena_len = arena_mark;
+            continue;
+        }
+        if (!match_pattern(x, rt->pattern, off, false, NULL)) continue;
+        if (method_matches(rt, x)) {
+            x->nchain = depth;
+            return rt;
+        }
+        if (!s->path_match) {
+            s->path_match = rt;
+            s->path_depth = depth;
+            memcpy(s->path_chain, x->chain, (size_t)depth * sizeof x->chain[0]);
+        }
+        if (rt->method && s->alen + strlen(rt->method) + 3 < sizeof s->allow)
+            s->alen += (size_t)snprintf(s->allow + s->alen, sizeof s->allow - s->alen, "%s%s",
+                                        s->alen ? ", " : "", rt->method);
+        x->nparams = param_mark;
+        x->arena_len = arena_mark;
+    }
+    return NULL;
+}
+
 /* Pick the route and body mode, or set x->err. */
 static void dispatch(http_ctx* x) {
-    char allow[128] = "";
-    size_t alen = 0;
-    bool path_found = false;
-    for (const http_route* rt = g_routes; rt->pattern; ++rt) {
-        if (!match_pattern(x, rt->pattern)) continue;
-        path_found = true;
-        if (method_matches(rt, x)) { x->route = rt; break; }
-        if (rt->method && alen + strlen(rt->method) + 3 < sizeof allow)
-            alen += (size_t)snprintf(allow + alen, sizeof allow - alen, "%s%s", alen ? ", " : "", rt->method);
-    }
+    struct route_search s;
+    s.allow[0] = 0;
+    s.alen = 0;
+    s.path_match = NULL;
+    x->route = find_route(x, g_routes, 0, 0, &s);
     if (!x->route) {
-        x->err = path_found ? 405 : 404;
-        if (alen) http_set_header(x, "Allow", allow);
+        x->err = s.path_match ? 405 : 404;
+        if (s.alen && (size_t)(HDR_ARENA - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */
+            memcpy(x->arena + x->arena_len, s.allow, s.alen + 1);
+            x->allow = (http_str){x->arena + x->arena_len, s.alen};
+            x->arena_len += (int)s.alen + 1;
+        }
         x->body_mode = BODY_DISCARD;
+        if (s.path_match && http_str_eq(x->method, "OPTIONS") && http_header_get(x, "origin").ptr
+            && http_header_get(x, "access-control-request-method").ptr) {   /* a CORS preflight */
+            x->preflight = s.path_match;
+            x->nchain = s.path_depth;
+            memcpy(x->chain, s.path_chain, (size_t)s.path_depth * sizeof x->chain[0]);
+        }
         return;
     }
     bool has_body = x->content_length > 0 || x->chunked;
@@ -855,20 +1104,34 @@ static void dispatch(http_ctx* x) {
         x->body_mode = BODY_STREAM;
     } else {
         x->body_mode = BODY_BUFFER;
-        x->body_limit = x->route->body_limit ? x->route->body_limit : DEFAULT_BODY_LIMIT;
+        x->body_limit = x->route->body_limit ? x->route->body_limit : g_cfg.body_limit;
         if (x->content_length > (int64_t)x->body_limit) {
             x->err = 413;                       /* reject before reading anything */
             x->close = true;                    /* the body isn't worth draining */
             x->body_mode = BODY_DISCARD;
             return;
         }
+        if (x->content_length > 0 && g_cfg.max_buffered_total
+            && atomic_load_explicit(&g_buffered_total, memory_order_relaxed) + (size_t)x->content_length
+               > g_cfg.max_buffered_total) {
+            LIMSTAT(x->c->r, LIM_BODY_MEMORY);
+            x->err = 503;                       /* too many uploads in memory: come back later */
+            x->close = true;
+            x->body_mode = BODY_DISCARD;
+            return;
+        }
     }
-    if (x->expect_continue && has_body) {       /* client is waiting for our go-ahead */
-        static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        memcpy(x->out + x->out_len, cont, sizeof cont - 1);
-        x->out_len += (int)sizeof cont - 1;
-        x->sent_continue = true;
-    }
+}
+
+/* The request may go ahead (routed, and every `before` hook agreed): a client
+   waiting for our go-ahead before sending its body gets it. */
+static void send_continue(http_ctx* x) {
+    if (!x->expect_continue || !(x->content_length > 0 || x->chunked) || x->body_mode == BODY_DISCARD)
+        return;
+    static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    memcpy(x->out + x->out_len, cont, sizeof cont - 1);
+    x->out_len += (int)sizeof cont - 1;
+    x->sent_continue = true;
 }
 
 /* ======================================================================== */

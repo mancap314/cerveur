@@ -9,7 +9,9 @@ don't compete; each scenario runs several times and the median is reported.
 
 Each scenario also reports the server's CPU time per request, split into user
 and kernel (cpu_user_us, cpu_kern_us), and how busy its CPUs were (cpu_util,
-1.0 = saturated, so the server is the bottleneck). A server built with
+1.0 = saturated, so the server is the bottleneck), and how busy oha's were
+(client_util: near 1.0, the numbers measure oha, not the server; a warning
+says so). A server built with
 -DIO_STATS also reports syscalls per request (read from /stats before and
 after each run).
 
@@ -62,20 +64,34 @@ def wait_port(port, timeout=10):
     raise RuntimeError(f"server didn't start on port {port}")
 
 
+def children_cpu():
+    """CPU seconds used by finished child processes (Linux: oha, once reaped)."""
+    import resource
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return ru.ru_utime + ru.ru_stime
+
+
 def oha(args, url, cpus, extra=()):
     out = tempfile.NamedTemporaryFile(suffix=".json", delete=False).name
     cmd = [args.oha, "-z", f"{args.duration}s", "--no-tui", "--output-format", "json", "-o", out, *extra, url]
+    c0 = 0 if WIN else children_cpu()
+    t0 = time.perf_counter()
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     set_affinity(p, cpus)
     _, err = p.communicate(timeout=args.duration + 60)
+    wall = time.perf_counter() - t0
     if p.returncode != 0:
         raise RuntimeError(f"oha failed: {err.decode(errors='replace')}")
+    # How busy the load generator was (1.0 = all its CPUs): near 1, the
+    # numbers measure oha rather than the server.
+    used = sum(process_cpu(p)) if WIN else children_cpu() - c0
     d = json.load(open(out))
     os.unlink(out)
     s, lat = d["summary"], d["latencyPercentiles"]
     errors = sum(d.get("errorDistribution", {}).values()) - d.get("errorDistribution", {}).get("aborted due to deadline", 0)
     return {"rps": s["requestsPerSec"], "p50_ms": lat["p50"] * 1e3, "p99_ms": lat["p99"] * 1e3,
             "mbps": s["sizePerSec"] / 1e6, "errors": errors,
+            "client_util": used / wall / len(cpus),
             "_requests": sum(d.get("statusCodeDistribution", {}).values())}
 
 
@@ -213,6 +229,10 @@ def main():
 
     for name, r in results.items():
         print(f"  {name:8} " + "  ".join(fmt(name, k, v) for k, v in r.items() if not k.startswith("io_")))
+    busy = [name for name, r in results.items() if r.get("client_util", 0) > 0.9]
+    if busy:
+        print(f"warning: oha kept its CPUs over 90% busy in {', '.join(busy)}: those numbers measure the "
+              f"load generator, not the server. Give it more CPUs (--client-cpus).")
     if any(k.startswith("io_") for r in results.values() for k in r):
         print("syscalls and events per request (-DIO_STATS build):")
         for name, r in results.items():

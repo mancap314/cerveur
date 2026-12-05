@@ -42,6 +42,7 @@ static void fz_init_common(void) {
     WSAStartup(MAKEWORD(2, 2), &wsa);   /* inet_ntop and friends */
 #endif
     dlink_init(&fz_reactor.live);
+    dlink_init(&fz_reactor.live_head);
     llhttp_settings_init(&g_parser_settings);
     g_parser_settings.on_url = on_url;
     g_parser_settings.on_header_field = on_header_field;
@@ -63,6 +64,7 @@ static struct conn* fz_conn(void) {
     c->r = &fz_reactor;
     c->fd = BAD_SOCK;
     c->heap_idx = -1;
+    c->ipt = IPT_UNTRACKED;
     dlink_init(&c->link);
     llhttp_init(&c->parser, HTTP_REQUEST, &g_parser_settings);
     c->parser.data = c;

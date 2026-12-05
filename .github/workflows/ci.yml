@@ -72,6 +72,121 @@ jobs:
       - name: Tests
         run: env ${{ matrix.options }} deploy/run_tests.sh ./server
 
+  perf-gate:
+    # Instructions and system calls per request, compared with bench/reference.json
+    # (recorded with this runner image's gcc: update it with --update when the
+    # compiler changes). Counting work instead of timing it is stable on shared runners.
+    name: Performance gate (instructions per request)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          sudo apt-get update -q && sudo apt-get install -y -q valgrind
+      - name: Build (normal, and with I/O counters)
+        run: |
+          gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -DIO_STATS -o server_io server.c $LLHTTP
+      - name: Compare with the reference
+        run: python3 bench/gate.py --server ./server --iostats-server ./server_io
+      - name: Cost of optional features (for information, never fails)
+        run: |
+          for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000 --rate-burst=1000000" "--defer-accept"; do
+            echo "=== $opts"
+            python3 bench/gate.py --server ./server --server-args="$opts" --port 18330 || true
+          done
+          echo "=== the access log, request path (reactor thread) and all threads, against the defaults"
+          for opts in "" "--access-log=/dev/null" "--access-log=/dev/null --log-format=text"; do
+            echo "--- ${opts:-defaults}"
+            python3 bench/gate.py --server ./server --server-args="$opts" --threads --scenarios keepalive \
+                --port 18370 | grep instructions || true
+          done
+          echo "=== access log: the reactor thread, per line"
+          python3 bench/gate.py --server ./server --server-args="--access-log=/dev/null" --threads --profile               --annotate src/log.c --annotate src/metrics.c --scenarios keepalive --port 18380 2>&1               | sed -n '/self instructions by function/,$p' | grep -vE "^ *$" | head -120 || true
+          echo "=== metrics: the same build without them (-DCERVEUR_NO_METRICS)"
+          gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -DCERVEUR_NO_METRICS -o server_nometrics server.c $LLHTTP
+          python3 bench/gate.py --server ./server_nometrics --scenarios keepalive --port 18390 | grep instructions || true
+          echo "=== built-in hooks on every route (request ID, CORS, security headers)"
+          python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --port 18330 || true
+          # Profiles (keep-alive), to see where each feature's instructions go
+          for opts in "" "--rate-limit=1000000 --rate-burst=1000000" "--access-log=/dev/null"; do
+            echo "=== profile: ${opts:-defaults}"
+            python3 bench/gate.py --server ./server --server-args="$opts" --profile \
+                --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
+          done
+          echo "=== stream and echo: instructions and system calls per request, and profiles"
+          python3 bench/gate.py --server ./server --iostats-server ./server_io --scenarios stream,echo \
+              --profile --port 18350 2>&1 | grep -v "^ *$" | head -120 || true
+          echo "=== rate limit, per line"
+          python3 bench/gate.py --server ./server --server-args="--rate-limit=1000000 --rate-burst=1000000" \
+              --profile --annotate src/limits.c --annotate src/connection.c --annotate src/proxy.c \
+              --scenarios keepalive --port 18360 2>&1 | sed -n '/instructions per request by line/,$p' | head -150 || true
+          echo "=== profile: built-in hooks"
+          python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --profile \
+              --reference /tmp/no-reference.json --port 18340 2>&1 | sed -n '/--- keepalive/,/--- newconn/p' || true
+      - name: Where the instructions go, here and at the reference's commit
+        if: failure()
+        run: |
+          git fetch -q --depth=1 origin "$(cat bench/reference.commit)"
+          git worktree add -q /tmp/ref FETCH_HEAD
+          cp -r stc llhttp /tmp/ref/
+          (cd /tmp/ref && gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP)
+          python3 bench/gate.py --server ./server --profile --reference /tmp/no-reference.json --port 18310 || true
+          python3 bench/gate.py --server /tmp/ref/server --profile --reference /tmp/no-reference.json --port 18320 || true
+
+  axum:
+    # The server bench.py compares cerveur with (bench/axum): it must build
+    # and answer the endpoints the benchmark measures. Not part of cerveur.
+    name: Axum comparison server
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: cargo build --release --manifest-path bench/axum/Cargo.toml
+      - name: Answers like cerveur's demo
+        run: |
+          bench/axum/target/release/cerveur-axum-bench --bind=127.0.0.1 18900 2 &
+          sleep 1
+          test "$(curl -s 127.0.0.1:18900/)" = "Hello from STC coroutines!"
+          test "$(curl -s '127.0.0.1:18900/stream?n=3')" = "$(printf 'line 1\nline 2\nline 3')"
+          test "$(curl -s '127.0.0.1:18900/stream-items?n=2')" = "$(printf 'line 1\nline 2')"
+          head -c 65536 /dev/urandom > body.bin
+          curl -s --data-binary @body.bin -H 'Content-Type: application/octet-stream' 127.0.0.1:18900/echo | cmp - body.bin
+          test "$(curl -s -N '127.0.0.1:18900/events?n=2&ms=10' | grep -c '^data: tick')" = 2
+          kill %1
+
+  load:
+    # For information, never fails: bench.py with oha against cerveur and the
+    # Axum server on the same runner (noisy, but enough to see tail latencies).
+    name: Load test against Axum (information)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build both servers, get oha
+        run: |
+          deploy/fetch_deps.sh
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
+          cargo build -q --release --manifest-path bench/axum/Cargo.toml
+          curl -sSfL -o oha https://github.com/hatoo/oha/releases/latest/download/oha-linux-amd64 && chmod +x oha
+          nproc
+      - name: Alternating runs (newconn, stream, echo)
+        run: |
+          for round in 1 2; do
+            for s in ./server bench/axum/target/release/cerveur-axum-bench; do
+              echo "== round $round: $s"
+              python3 bench.py --oha ./oha --server "$s" --only newconn,stream,echo --runs 3 --duration 4 \
+                  | grep -E "^  (newconn|stream|echo)"
+            done
+          done
+
   fuzz:
     name: Fuzzing (libFuzzer)
     runs-on: ubuntu-24.04
@@ -81,7 +196,7 @@ jobs:
         run: deploy/fetch_deps.sh
       - name: Build the fuzz targets
         run: |
-          for t in http ws proxy fmt; do
+          for t in http ws proxy fmt limits log; do
             # standalone build, only to write the target's seeds as a starting corpus
             gcc -std=gnu11 -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o seeds_$t
             mkdir -p corpus/$t && ./seeds_$t --write-seeds corpus/$t
@@ -91,7 +206,7 @@ jobs:
       - name: Fuzz each target for 60 s
         run: |
           status=0
-          for t in http ws proxy fmt; do
+          for t in http ws proxy fmt limits log; do
             echo "=== fuzz_$t"
             ./fuzz_$t -max_total_time=60 -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
                 -artifact_prefix=crash-$t- corpus/$t || status=1
@@ -160,9 +275,13 @@ jobs:
           g++ -std=c++17 -O2 -Wall -pthread -Illhttp/include example.cpp lib.o api.o http.o llhttp.o -o example.exe -lws2_32
       - name: Tests
         run: PYTHON=python deploy/run_tests.sh ./server.exe
+      - name: Accepting fails (fault injection)
+        run: |
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -DFAULT_ACCEPT -o server_fault.exe server.c $LLHTTP -lws2_32
+          FAULT_SERVER=./server_fault.exe python test_limits.py ./server.exe 18700
       - name: Fuzz each target for 30 s (standalone driver)
         run: |
-          for t in http ws proxy fmt; do
+          for t in http ws proxy fmt limits log; do
             gcc -std=gnu11 -g -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o fuzz_$t.exe -lws2_32
             FUZZ_SECONDS=30 ./fuzz_$t.exe
           done

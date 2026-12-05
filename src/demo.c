@@ -146,6 +146,29 @@ static int s_events(void* p) {
     return cco_DONE;
 }
 
+/* GET /blocking?ms=200 - a blocking call (here a sleep standing in for a
+   database query) run on the worker pool: the reactor keeps serving other
+   connections meanwhile. What the job uses and produces lives in the task. */
+struct blocking_task { HTTP_TASK; http_job job; long ms; long thread_ok; };
+static void slow_lookup(void* arg) {
+    struct blocking_task* t = arg;
+    sleep_ms(t->ms);
+    t->thread_ok = tls_reactor == NULL;     /* ran on a worker, not on a reactor */
+}
+static int s_blocking(void* p) {
+    struct blocking_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        char buf[32];
+        t->ms = http_query(x, "ms", buf, sizeof buf) ? atol(buf) : 200;
+        if (t->ms < 0 || t->ms > 10000) t->ms = 200;
+        http_blocking(x, &t->job, slow_lookup, t);
+        http_respondf(x, 200, "text/plain", "slept %ld ms on a %s thread\n",
+                      t->ms, t->thread_ok ? "worker" : "reactor");
+    }
+    return cco_DONE;
+}
+
 /* WebSocket /ws/echo - every message is sent back as-is (text or binary). */
 struct wsecho_task { HTTP_TASK; ws_message m; };
 static int ws_echo(void* p) {
@@ -312,6 +335,31 @@ static void h_stats(http_ctx* x) {
     http_respond(x, 200, "text/plain", buf, (size_t)n);
 }
 
+/* GET /big?kb=N - a buffered response of N KB (default 1024): for testing
+   clients that read slowly (response_min_rate). */
+static void h_big(http_ctx* x) {
+    char buf[32];
+    long kb = http_query(x, "kb", buf, sizeof buf) ? atol(buf) : 1024;
+    if (kb < 1 || kb > 256 * 1024) kb = 1024;
+    char* body = malloc((size_t)kb * 1024);
+    if (!body) { http_respond(x, 503, "text/plain", "no memory\n", 10); return; }
+    memset(body, 'x', (size_t)kb * 1024);
+    http_respond(x, 200, "application/octet-stream", body, (size_t)kb * 1024);   /* copies it */
+    free(body);
+}
+
+/* GET /headers?n=N - sets N custom headers: past what fits, the response
+   becomes a 500 rather than going out without some of them. */
+static void h_headers(http_ctx* x) {
+    char buf[32], name[32];
+    long n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 10;
+    for (long i = 0; i < n && i < 10000; ++i) {
+        snprintf(name, sizeof name, "X-Demo-%ld", i);
+        http_set_header(x, name, "a value long enough to fill the header buffer fast");
+    }
+    http_respondf(x, 200, "text/plain", "%ld headers\n", n);
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
     int64_t end = now_ns() + WORK_US * 1000;
@@ -319,6 +367,118 @@ static void h_work(http_ctx* x) {
     while (now_ns() < end) v = v * 6364136223846793005UL + 1442695040888963407UL;
     http_respondf(x, 200, "text/plain", "worked %dus on reactor%d (%lx)\n", WORK_US, x->c->r->id, v & 0xff);
 }
+
+/* ---- Hooks: an API group with request IDs, CORS, security headers and a
+        bearer-token check; trace hooks that show the order they run in;
+        `after` hooks that count how requests end ---- */
+
+struct demo_app { const char* name; };
+static struct demo_app g_demo_app = {"cerveur demo"};
+static int g_user_key = -1;                /* http_local_key(): the user the auth hook found */
+
+/* Counted per level ("server", "api"): how requests ended. */
+static const char* const demo_outcomes[] = {"ok", "rejected", "timeout", "client_gone", "too_slow", "limit", "shutdown"};
+#define DEMO_NOUT 7
+static _Atomic long g_demo_after[2][DEMO_NOUT];
+static _Atomic int g_demo_last_status;
+static _Atomic long g_demo_last_in, g_demo_last_out;
+
+static void demo_count(http_ctx* x, const http_request_info* info) {
+    int level = strcmp((const char*)http_hook_arg(x), "server") == 0 ? 0 : 1;
+    for (int i = 0; i < DEMO_NOUT; ++i)
+        if (strcmp(info->outcome, demo_outcomes[i]) == 0) atomic_fetch_add(&g_demo_after[level][i], 1);
+    if (level == 1) {
+        atomic_store(&g_demo_last_status, info->status);
+        atomic_store(&g_demo_last_in, (long)info->bytes_in);
+        atomic_store(&g_demo_last_out, (long)info->bytes_out);
+    }
+}
+/* Each level adds a header, so the response shows the order hooks ran in. */
+static http_hook_result demo_trace_before(http_ctx* x) {
+    http_set_header(x, "X-Before", (const char*)http_hook_arg(x));
+    return HTTP_NEXT;
+}
+static void demo_trace_head(http_ctx* x, int status) {
+    (void)status;
+    http_set_header(x, "X-Head", (const char*)http_hook_arg(x));
+}
+static http_hook_result demo_auth(http_ctx* x) {
+    if (!http_str_eq(http_header_get(x, "authorization"), "Bearer demo")) {
+        static const char msg[] = "{\"error\":\"unauthorized\"}\n";
+        http_set_header(x, "WWW-Authenticate", "Bearer");
+        http_respond(x, 401, "application/json", msg, sizeof msg - 1);
+        return HTTP_DONE;                       /* the handler (and the upload) never run */
+    }
+    http_local_set(x, g_user_key, (void*)"demo-user");
+    return HTTP_NEXT;
+}
+/* JSON errors under /api/, the built-in text elsewhere. */
+static void demo_error_page(http_ctx* x, int status) {
+    http_str p = http_path(x);
+    if (p.len >= 5 && memcmp(p.ptr, "/api/", 5) == 0)
+        http_respondf(x, status, "application/json", "{\"error\":%d}\n", status);
+}
+
+/* GET /api/me - what the hooks and the configuration give a handler. */
+static void h_api_me(http_ctx* x) {
+    const struct demo_app* app = http_app(x);
+    const char* user = http_local_get(x, g_user_key);
+    const char* data = http_route_data(x);
+    http_respondf(x, 200, "application/json",
+                  "{\"user\":\"%s\",\"app\":\"%s\",\"route_data\":\"%s\",\"request_id\":\"%s\"}\n",
+                  user ? user : "", app ? app->name : "", data ? data : "", http_request_id(x));
+}
+/* GET /api/v2/ping - a route in a nested group: its data is its group's. */
+static void h_api_ping(http_ctx* x) {
+    const char* data = http_route_data(x);
+    http_respondf(x, 200, "application/json", "{\"pong\":true,\"route_data\":\"%s\"}\n", data ? data : "");
+}
+/* GET /hooks-stats - the counts kept by the `after` hooks. */
+static void h_hooks_stats(http_ctx* x) {
+    char buf[1024];
+    int n = 0;
+    for (int level = 0; level < 2; ++level) {
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "%s", level ? "api" : "server");
+        for (int i = 0; i < DEMO_NOUT; ++i)
+            n += snprintf(buf + n, sizeof buf - (size_t)n, " %s=%ld", demo_outcomes[i], atomic_load(&g_demo_after[level][i]));
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "\n");
+    }
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "last status=%d in=%ld out=%ld\n", atomic_load(&g_demo_last_status),
+                  atomic_load(&g_demo_last_in), atomic_load(&g_demo_last_out));
+    http_respond(x, 200, "text/plain", buf, (size_t)n);
+}
+
+static const char* const demo_origins[] = {"https://app.example", NULL};
+static const http_cors_options demo_cors = {.origins = demo_origins, .headers = "Authorization, Content-Type",
+                                            .max_age = 600};
+static const http_security_options demo_security = {.hsts_max_age = 31536000,
+                                                    .content_security_policy = "default-src 'none'"};
+static const http_hooks hk_request_id = HTTP_REQUEST_ID_HOOKS;
+static const http_hooks hk_cors = HTTP_CORS_HOOKS(&demo_cors);
+static const http_hooks hk_security = HTTP_SECURITY_HEADERS_HOOKS(&demo_security);
+static const http_hooks hk_auth = {.before = demo_auth};
+static const http_hooks hk_trace_server = {demo_trace_before, demo_trace_head, demo_count, "server"};
+static const http_hooks hk_trace_api = {demo_trace_before, demo_trace_head, demo_count, "api"};
+static const http_hooks hk_trace_v2 = {demo_trace_before, demo_trace_head, NULL, "v2"};
+static const http_hooks hk_trace_route = {demo_trace_before, demo_trace_head, NULL, "route"};
+/* Order matters: CORS answers preflights before the token check refuses them. */
+static const http_hooks* const api_hooks[] = {&hk_request_id, &hk_cors, &hk_security, &hk_trace_api, &hk_auth, NULL};
+static const http_hooks* const v2_hooks[] = {&hk_trace_v2, NULL};
+static const http_hooks* const route_hooks[] = {&hk_trace_route, NULL};
+static const http_hooks* const server_hooks[] = {&hk_trace_server, NULL};
+
+static const http_route api_v2_routes[] = {
+    {"GET",  "/ping",         .handle = h_api_ping, .hooks = route_hooks},
+    {0},
+};
+static const http_route api_routes[] = {
+    {"GET",  "/me",           .handle = h_api_me, .hooks = route_hooks, .data = "me-route"},
+    {"POST", "/upload",       .handle = h_upload, .body_limit = 1u << 20},
+    {"POST", "/count",        .stream = s_count,  .task_size = sizeof(struct count_task)},
+    {"GET",  "/events",       .stream = s_events, .task_size = sizeof(struct events_task)},
+    {.pattern = "/v2/",       .group = api_v2_routes, .hooks = v2_hooks, .data = "v2-group"},
+    {0},
+};
 
 static const http_route app_routes[] = {
     {"GET",  "/",             .handle = h_hello},
@@ -329,6 +489,7 @@ static const http_route app_routes[] = {
     {"POST", "/echo",         .stream = s_echo,    .task_size = sizeof(struct echo_task)},
     {"GET",  "/stream",       .stream = s_numbers, .task_size = sizeof(struct numbers_task)},
     {"GET",  "/events",       .stream = s_events,  .task_size = sizeof(struct events_task)},
+    {"GET",  "/blocking",     .stream = s_blocking, .task_size = sizeof(struct blocking_task)},
     {"GET",  "/ws/echo",      .websocket = ws_echo,  .task_size = sizeof(struct wsecho_task)},
     {"GET",  "/ws/clock",     .websocket = ws_clock, .task_size = sizeof(struct clock_task)},
     {"GET",  "/ws-test",      .handle = h_ws_test},
@@ -339,6 +500,45 @@ static const http_route app_routes[] = {
     {"GET",  "/whoami",       .handle = h_whoami},
     {"GET",  "/stats",        .handle = h_stats},
     {"GET",  "/work",         .handle = h_work},
+    {"GET",  "/big",          .handle = h_big},
+    {"GET",  "/headers",      .handle = h_headers},
+    /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
+    {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
+    {"GET",  "/hooks-stats",  .handle = h_hooks_stats},
+    {.pattern = "/api/",      .group = api_routes, .hooks = api_hooks, .data = "api-group"},
     {0},
 };
+
+/* For testing the checks of route tables at startup (DEMO_BAD_ROUTES=1). */
+static const http_route bad_group[] = {{"GET", "/x", .handle = h_hello}, {0}};
+static const http_route bad_routes[] = {
+    {"GET",  "users/:id",     .handle = h_hello},                    /* no leading '/' */
+    {"GET",  "/a",            .handle = h_hello, .stream = s_count}, /* two handlers */
+    {"GET",  "/a",            .handle = h_hello},                    /* (and twice) */
+    {"GET",  "/files/*p/x",   .handle = h_hello},                    /* '*' not last */
+    {.pattern = "/grp",       .group = bad_group},                   /* no trailing '/' */
+    {"GET",  "/s",            .stream = s_count},                    /* no task_size */
+    {0},
+};
+
+/* The demo: the command line, plus the hooks configuration. DEMO_SERVER_HOOKS=1
+   adds server-wide trace hooks (left out by default, so the benchmarks and
+   the performance gate measure the plain request path). */
+static int demo_main(int argc, char* argv[]) {
+    http_server_config cfg;
+    http_config_init(&cfg);
+    int rc = http_config_parse_args(&cfg, argc, argv);
+    if (rc >= 0) return rc;
+    g_user_key = http_local_key();
+    cfg.app = &g_demo_app;
+    cfg.error_page = demo_error_page;
+    const char* env = getenv("DEMO_SERVER_HOOKS");
+    if (env && *env == '1') cfg.hooks = server_hooks;
+    /* DEMO_BUILTIN_HOOKS=1: the built-in hooks on every route (to measure their cost) */
+    static const http_hooks* const builtin_hooks[] = {&hk_request_id, &hk_cors, &hk_security, NULL};
+    env = getenv("DEMO_BUILTIN_HOOKS");
+    if (env && *env == '1') cfg.hooks = builtin_hooks;
+    env = getenv("DEMO_BAD_ROUTES");
+    return http_server_run(&cfg, env && *env == '1' ? bad_routes : app_routes);
+}
 #endif /* SERVER_NO_MAIN */

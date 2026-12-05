@@ -96,8 +96,10 @@ static bool header_name_is(const http_header* h, const char* name) {
     return h->name.len == n && strncasecmp(h->name.ptr, name, n) == 0;
 }
 
-const char* http_client_ip(http_ctx* x) {
-    if (x->client_ip[0]) return x->client_ip;
+/* The real client's address (see http_client_ip), cached in the request. */
+static const ipaddr* client_addr(http_ctx* x) {
+    if (!x->c->client_trusted) return &x->c->client;   /* no proxy to look behind */
+    if (x->client_known) return &x->client_addr;
     ipaddr who = x->c->client;
     if (ip_trusted(&who)) {
         /* All X-Forwarded-For entries, in order (the header may repeat).
@@ -125,7 +127,14 @@ const char* http_client_ip(http_ctx* x) {
             if (!ip_trusted(&a)) break;
         }
     }
-    ip_to_str(&who, x->client_ip, sizeof x->client_ip);
+    x->client_addr = who;
+    x->client_known = true;
+    return &x->client_addr;
+}
+
+const char* http_client_ip(http_ctx* x) {
+    if (!ip_trusted(&x->c->client)) return x->c->client_str;   /* no proxy to look behind */
+    if (!x->client_ip[0]) ip_to_str(client_addr(x), x->client_ip, sizeof x->client_ip);
     return x->client_ip;
 }
 
@@ -214,6 +223,7 @@ static int proxy_header_parse(struct conn* c) {
         c->in_off += (int)(ll + 2);
     }
     ip_to_str(&c->client, c->client_str, sizeof c->client_str);
+    c->client_trusted = ip_trusted(&c->client);
     if (c->in_off == c->in_len && !in_busy(c)) c->in_off = c->in_len = 0;
     return 1;
 }

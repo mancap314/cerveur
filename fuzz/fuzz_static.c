@@ -89,6 +89,7 @@ static const fz_seed fuzz_seeds[] FZ_UNUSED = {
     FZ_SEED("CON.txt\0bytes=99999999999999999999-\0,,,\0Tue, 30 Feb 2001 25:61:61 GMT\0\xff\xff\xff\xff\xff\xff\xff\xff\x80\x00\x00\x00\x00\x00\x00\x00"),
     FZ_SEED("x\\..\\y\0BYTES = 1-2 \0 \"a\" , \"b\"\0Sun, 06 Nov 1994 08:49:37 UTC\0"),
     FZ_SEED("PROGRA~1/file.\0bytes=-0\0W/\0\0"),
+    FZ_SEED("../etd\0b5-\0W/\"5f3a-c\"\0Fri, 31 Dec 9999 23:59:60 GMT\0"),   /* (found by CI: past the last date) */
 };
 static const fz_seed fuzz_dict[] FZ_UNUSED = {
     FZ_SEED("/"), FZ_SEED(".."), FZ_SEED("."), FZ_SEED("\\"), FZ_SEED(":"), FZ_SEED("~1"),

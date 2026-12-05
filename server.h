@@ -420,7 +420,7 @@ typedef struct {
                                       the trailing "/" is redirected to it) */
 } http_static_options;
 int         http_static_serve(void* task);
-#define HTTP_STATIC_TASK_SIZE (66 * 1024)
+#define HTTP_STATIC_TASK_SIZE ((size_t)2048)
 #define HTTP_STATIC(prefix, opts) \
     {"GET", prefix "*path", NULL, http_static_serve, NULL, HTTP_STATIC_TASK_SIZE, 0, 0, 0, NULL, \
      (void*)(opts), NULL}

@@ -17,7 +17,7 @@
 
 #define STATIC_PATH_MAX 1024           /* longest path below the root */
 #define STATIC_SEG_MAX  255            /* longest name in it */
-#define STATIC_BUF_MAX  (256 * 1024)   /* read buffer, for files at least this big */
+#define STATIC_BUF_MAX  ((size_t)256 * 1024)   /* read buffer, for files at least this big */
 
 /* ======================================================================== */
 /* Paths                                                                    */
@@ -138,9 +138,22 @@ static void http_date_format(int64_t t, char out[30]) {
     int64_t secs = t - days * 86400, y;
     unsigned m, d;
     civil_from_days(days, &y, &m, &d);
-    int w = (int)(((days % 7) + 7) % 7);
-    snprintf(out, 30, "%.3s, %02u %.3s %04d %02d:%02d:%02d GMT", k_wday + 3 * w, d,
-             k_month + 3 * (m - 1), (int)y, (int)(secs / 3600), (int)(secs / 60 % 60), (int)(secs % 60));
+    size_t w = (size_t)(((days % 7) + 7) % 7);
+    /* By hand: every field has a fixed width, and no locale gets a say. */
+    memcpy(out, k_wday + (size_t)3 * w, 3);
+    memcpy(out + 3, ", 00 ", 5);
+    out[5] = (char)('0' + d / 10);
+    out[6] = (char)('0' + d % 10);
+    memcpy(out + 8, k_month + (size_t)3 * (m - 1), 3);
+    out[11] = ' ';
+    for (int i = 15, v = (int)y; i >= 12; --i, v /= 10) out[i] = (char)('0' + v % 10);
+    int hms[3] = {(int)(secs / 3600), (int)(secs / 60 % 60), (int)(secs % 60)};
+    for (int k = 0; k < 3; ++k) {
+        out[16 + 3 * k] = k ? ':' : ' ';
+        out[17 + 3 * k] = (char)('0' + hms[k] / 10);
+        out[18 + 3 * k] = (char)('0' + hms[k] % 10);
+    }
+    memcpy(out + 25, " GMT", 5);                        /* (with the NUL) */
 }
 
 /* Parse an IMF-fixdate; -1 if it isn't one. (The obsolete RFC 850 and asctime
@@ -161,9 +174,11 @@ static int64_t http_date_parse(http_str s) {
     }
     int mon = -1;
     for (int i = 0; i < 12; ++i)
-        if (memcmp(p + 8, k_month + 3 * i, 3) == 0) mon = i + 1;
+        if (memcmp(p + 8, k_month + (size_t)3 * (size_t)i, 3) == 0) mon = i + 1;
     if (mon < 0 || v[0] < 1 || v[0] > 31 || v[2] > 23 || v[3] > 59 || v[4] > 60) return -1;
-    return days_from_civil(v[1], (unsigned)mon, (unsigned)v[0]) * 86400 + v[2] * 3600 + v[3] * 60 + v[4];
+    int64_t t = days_from_civil(v[1], (unsigned)mon, (unsigned)v[0]) * 86400 + (int64_t)v[2] * 3600
+                + (int64_t)v[3] * 60 + v[4];
+    return t > 253402300799 ? -1 : t;                   /* (a leap second past 9999-12-31) */
 }
 
 /* If-None-Match against our entity tag (weak comparison: W/ ignored), or "*". */

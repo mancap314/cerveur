@@ -61,6 +61,27 @@ class Server:
             except subprocess.TimeoutExpired: self.p.kill(); self.p.wait()
 
 
+def stuck(srv):
+    """What a server that should have exited is doing: its output, and each
+    thread's kernel wait (and stacks, if gdb is there)."""
+    out = srv.text()[-1500:]
+    pid = srv.p.pid
+    try:
+        for t in sorted(os.listdir(f"/proc/{pid}/task")):
+            comm = open(f"/proc/{pid}/task/{t}/comm").read().strip()
+            wchan = open(f"/proc/{pid}/task/{t}/wchan").read().strip()
+            out += f"\n  thread {t} {comm}: {wchan}"
+    except OSError as e:
+        out += f"\n  (/proc: {e})"
+    if shutil.which("gdb"):
+        # (attaching to a process that isn't our child needs root under Yama: CI has sudo)
+        sudo = ["sudo", "-n"] if os.geteuid() != 0 and shutil.which("sudo") else []
+        r = subprocess.run([*sudo, "gdb", "-batch", "-p", str(pid), "-ex", "thread apply all bt"],
+                           capture_output=True, text=True, timeout=60)
+        out += "\n" + r.stdout[-6000:]
+    return out
+
+
 class Load:
     """Requests on fresh connections, as fast as they go, until stopped."""
     def __init__(self, port):
@@ -92,14 +113,16 @@ try:
           b.wait_line("handed over by the running server") and b.wait_line("listening on"), b.text())
     try: a.p.wait(timeout=10)
     except subprocess.TimeoutExpired: pass
-    check("the old server drains and exits", a.p.returncode == 0, (a.p.returncode, a.text()[-300:]))
+    check("the old server drains and exits", a.p.returncode == 0,
+          (a.p.returncode, stuck(a) if a.p.returncode is None else a.text()[-300:]))
     check("... saying it handed over", "handed over to the new process" in a.text(), a.text()[-300:])
     time.sleep(0.5)
     c = Server(*args)                                  # and again, from the new one
     check("the next upgrade works too", c.wait_line("handed over by the running server"), c.text())
     try: b.p.wait(timeout=10)
     except subprocess.TimeoutExpired: pass
-    check("... and the second server exits", b.p.returncode == 0, b.p.returncode)
+    check("... and the second server exits", b.p.returncode == 0,
+          (b.p.returncode, stuck(b) if b.p.returncode is None else b.text()[-300:]))
     time.sleep(0.5)
     load.stop()
     check(f"no request failed during the upgrades ({load.ok} served)", not load.errors and load.ok > 50,

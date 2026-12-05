@@ -379,9 +379,11 @@ written to the error log, rate-limited.
   expects; `http_log_reopen()` does the same from code. A program can also
   take the lines itself with `http_server_config.log_sink`.
 
-Cost, measured by the performance gate: the access log adds about 1,300
-(text) to 1,600 (JSON) instructions per request, a third of a minimal
-request's cost; it is off by default.
+Cost, measured by the performance gate (CI step "Cost of optional
+features"): the access log adds about 1,070 (text) to 1,240 (JSON)
+instructions per request, 28 to 32% of a minimal request's cost; it is off
+by default. For comparison, the rate limit adds 6%, and the request-ID, CORS
+and security-header hooks together 25%.
 
 ## Metrics and health checks
 

@@ -41,8 +41,10 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       `bench/baseline-linux.json` and add a Linux table to the README. *Done
       on a Debian 12 laptop following docs/LINUX.md; results in
       docs/LINUX_RESULTS.md.*
-- [ ] The same for the Axum comparison server (its source isn't in the
-      repository yet).
+- [ ] The same for the Axum comparison server. *Its source is now in
+      `bench/axum/` (Axum 0.8, the same endpoints and command line), built
+      and checked in CI; running it is step 11 of docs/LINUX.md, on the
+      Linux machine.*
 - [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
       (The laptop was busy: p99 latencies of 33 ms show the noise.)
 - [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive
@@ -188,8 +190,11 @@ There are also two bugs when the process runs out of file descriptors:
 - [x] Test (Linux): `ulimit -n 64`, open 200 connections, and check that the
       server's CPU time stays low while it is full and that it accepts again
       once clients disconnect (`test_limits.py`, 100 connections).
-- [ ] Test (Windows): the same with a limit on handles via a job object, or
-      a fault-injection hook (`-DFAULT_ACCEPT`).
+- [x] Test (Windows): the same with a limit on handles via a job object, or
+      a fault-injection hook (`-DFAULT_ACCEPT`). *Fault injection:
+      `CERVEUR_FAULT_ACCEPT=N` fails the next N AcceptEx posts;
+      test_limits.py (with `FAULT_SERVER`) checks every connection is still
+      served, without spinning; a CI step on Windows.*
 
 **Tasks: connection limits**
 
@@ -275,7 +280,12 @@ There are also two bugs when the process runs out of file descriptors:
       *Measured (CI step "Cost of optional features"): +6.1% per keep-alive
       request (~235 instructions: the client address, a hash, a spin lock),
       over the target.*
-- [ ] Bring rate limiting under 2%.
+- [ ] Bring rate limiting under 2%. *Tried: each connection remembers its
+      table slot (no hash or probe after the first request). At +6.4%
+      (about 245 instructions), most of it in the table lookup and the
+      address handling around it. That round also found and fixed a real
+      bug: the limiter's millisecond clock let only `rate_burst` requests
+      through per millisecond, whatever the rate.*
 
 **Tasks: documentation**
 
@@ -335,7 +345,9 @@ typedef struct {
 - [x] `void* data` in `http_route` and `void* app` in the configuration, with
       `http_route_data()` / `http_app()`. Port `src/demo.c` to use them
       (its `/api/` routes do).
-- [ ] Port `example.cpp` to them as well.
+- [x] Port `example.cpp` to them as well (app state, a hook on a route
+      group with its configuration in `arg`, route data,
+      `http_server_config`).
 - [x] `before` hooks: run in `conn_run` (`src/connection.c`) right after
       `dispatch()`. Move the `100 Continue` out of `dispatch()` (`src/http.c`)
       so it is only sent once every `before` hook has said `HTTP_NEXT`. A hook
@@ -386,8 +398,11 @@ typedef struct {
       totals, against the reference from before phase 1, to −33.5% per
       keep-alive request (3,691) and −19.9% per new connection (7,435). The
       reference was then updated to these numbers.
-- [ ] Measure the cost of the request ID, CORS and security headers (the
-      gate measures the plain path only).
+- [x] Measure the cost of the request ID, CORS and security headers (the
+      gate measures the plain path only). *`DEMO_BUILTIN_HOOKS=1` and
+      `gate.py --server-env`: first +114% per keep-alive request (setting
+      headers and making request IDs through the printf-like formatter),
+      +24.6% after writing them with plain copies.*
 
 ---
 
@@ -456,9 +471,10 @@ can collect.
       settings, a port in use) stay on stderr: the log isn't up yet.*
 - [x] Log, with rate limiting: accept pauses, connections refused by limits
       (every limit event, at a level of its own).
-- [ ] Also log memory allocation failures, timeouts by type (at `debug`;
-      they are counted as outcomes already), protocol errors (at `debug`),
-      worker pool queue growth.
+- [x] Also log memory allocation failures, timeouts by type (at `debug`;
+      they are counted as outcomes already), protocol errors (at `debug`,
+      with llhttp's reason), worker pool queue growth (`warn` at 64 queued
+      jobs, then each doubling).
 - [x] `--log-level=LEVEL`.
 
 **Tasks: metrics**
@@ -474,9 +490,14 @@ can collect.
       (the 1009 closes left open in phase 2).
 - [x] Gauges: open connections per reactor, requests in progress, buffered
       body bytes, reactor load (already measured for rebalancing).
-- [ ] Gauge: subscribers per topic count.
+- [x] Gauge: subscribers per topic count. *As built: totals
+      (`cerveur_pubsub_topics`, `cerveur_pubsub_subscriptions`). Topics are
+      user strings (chat rooms...), so a label per topic would make the
+      metrics grow without bound.*
 - [x] Histograms: request duration per route.
-- [ ] Histograms: time to first byte of the request head, job queue wait.
+- [x] Histograms: time to first byte of the request head, job queue wait
+      (`cerveur_request_head_seconds`, `cerveur_job_queue_wait_seconds`); also
+      connections closed, jobs finished and jobs queued.
 - [x] Prometheus text output on the admin listener; `http_metrics_write(buf,
       cap)` for applications that want to expose it themselves. *The admin
       listener is a small blocking thread of its own, not a reactor: scrapes
@@ -502,7 +523,11 @@ can collect.
       targets.
 - [ ] Bring the access log closer to its 5% target (fewer small appends,
       two digits at a time for numbers) and metrics under 2% (a cheaper clock
-      for durations).
+      for durations). *Done for the access log: +42% to +32% (JSON) and +34%
+      to +28% (text); a line is a few hundred bytes of escaped, formatted
+      text, so 5% of a ~3,800-instruction request isn't reachable this way.
+      Metrics stay at +3.9%: the clock read is the larger part, and a
+      coarser clock would make the latency histograms useless.*
 
 **Tasks: documentation**
 

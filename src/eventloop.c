@@ -331,6 +331,9 @@ static void reactor_poll(struct reactor* r, int timeout) {
     if (!GetQueuedCompletionStatusEx(r->ep, ev, MAX_EVENTS, &n, timeout < 0 ? INFINITE : (DWORD)timeout, FALSE))
         n = 0;                          /* timed out */
     r->now_ns = now_ns();
+#ifdef HAVE_TSC
+    r->tsc_anchor = __rdtsc();
+#endif
     r->now = r->now_ns / 1000000;
     IOSTAT(r, IO_WAIT, 1);
     for (ULONG i = 0; i < n; ++i) {
@@ -396,6 +399,9 @@ static void reactor_poll(struct reactor* r, int timeout) {
     struct epoll_event evs[MAX_EVENTS];
     int nev = epoll_wait(r->ep, evs, MAX_EVENTS, timeout);
     r->now_ns = now_ns();
+#ifdef HAVE_TSC
+    r->tsc_anchor = __rdtsc();
+#endif
     r->now = r->now_ns / 1000000;
     IOSTAT(r, IO_WAIT, 1);
 
@@ -491,6 +497,9 @@ static void* reactor_run(void* arg) {
 
     tls_reactor = r;
     r->now_ns = now_ns();
+#ifdef HAVE_TSC
+    r->tsc_anchor = __rdtsc();
+#endif
     r->now = r->now_ns / 1000000;
     r->next_tick = r->now + REBALANCE_MS;
     r->tick_wall_ns = now_ns();

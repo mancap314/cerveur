@@ -373,6 +373,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
 #endif
     if (ipt_needed(routes) && !ipt_init()) { fprintf(stderr, "out of memory\n"); return 1; }
     rate_init();
+    tsc_calibrate();
 
     stop_signals_init();        /* before starting threads, so they inherit the signal mask */
 

@@ -14,6 +14,26 @@ static int64_t now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 static int64_t now_ms(void) { return now_ns() / 1000000; }
+
+/* A cheap clock for request durations (metrics, access log): on x86, the
+   CPU's time-stamp counter, converted with a factor measured at startup
+   (tsc_calibrate) and anchored to the monotonic clock every time a reactor
+   polls (tsc_anchor), so it can't drift. Elsewhere, clock_gettime. */
+#if defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+#define HAVE_TSC 1
+#endif
+static double g_ns_per_tick;           /* 0: no TSC clock (or not calibrated): use now_ns() */
+static void tsc_calibrate(void) {
+#ifdef HAVE_TSC
+    int64_t n0 = now_ns();
+    uint64_t t0 = __rdtsc();
+    while (now_ns() - n0 < 2000000) {}  /* 2 ms */
+    int64_t n1 = now_ns();
+    uint64_t t1 = __rdtsc();
+    if (t1 > t0) g_ns_per_tick = (double)(n1 - n0) / (double)(t1 - t0);
+#endif
+}
 static int64_t thread_cpu_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -187,6 +207,9 @@ struct reactor {
     pthread_t thread;
     int64_t now;               /* cached monotonic ms, refreshed after each epoll_wait */
     int64_t now_ns;            /* ... the same in ns (when the batch's events arrived) */
+    uint64_t tsc_anchor;       /* the TSC when now_ns was read (req_clock_ns) */
+    const struct http_route* last_route;   /* metrics: the last request's route... */
+    int last_route_idx;                    /* ... and its stats slot */
     /* Live connections, earliest deadline first, in two lists: deadlines are
        always "now + the list's delay", so appending keeps each list sorted. */
     dlink live;                /* idle timeout: a request or a stream in progress */

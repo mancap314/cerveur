@@ -93,6 +93,16 @@ static void metrics_free(void) {
 
 
 
+/* Now, in ns, for a request's duration: the reactor's poll time plus the TSC
+   ticks since then (a few instructions), or the clock without a TSC. */
+static inline int64_t req_clock_ns(struct reactor* r) {
+#ifdef HAVE_TSC
+    if (g_ns_per_tick > 0) return r->now_ns + (int64_t)((double)(__rdtsc() - r->tsc_anchor) * g_ns_per_tick);
+#endif
+    (void)r;
+    return now_ns();
+}
+
 /* The request is over (it had a head): metrics, access log, `after` hooks.
    Exactly once; outcome OUT_NORMAL means it completed normally. */
 static void request_done(struct conn* c, http_ctx* x, int outcome) {
@@ -100,17 +110,23 @@ static void request_done(struct conn* c, http_ctx* x, int outcome) {
     x->after_done = true;
     int status = x->status;
     if (outcome == OUT_NORMAL) outcome = status && status < 400 ? OUT_OK : OUT_REJECTED;
-    int64_t dur_us = (now_ns() - x->start_ns) / 1000;
-    if (dur_us < 0) dur_us = 0;
     struct reactor* r = c->r;
+    int64_t dur_us = (req_clock_ns(r) - x->start_ns) / 1000;
+    if (dur_us < 0) dur_us = 0;
+#ifndef CERVEUR_NO_METRICS             /* (a build to measure what metrics cost) */
     MADD(r->outcomes[outcome], 1);
     MADD(r->bytes_in, c->rx_total - x->rx_start);
     MADD(r->bytes_out, c->tx_total - x->tx_start);
-    struct route_stats* s = &r->rstats[x->route ? route_index(x->route) : 0];
+    if (x->route != r->last_route) {           /* (usually the same as the last request's) */
+        r->last_route = x->route;
+        r->last_route_idx = x->route ? route_index(x->route) : 0;
+    }
+    struct route_stats* s = &r->rstats[r->last_route_idx];
     unsigned cls = (unsigned)status / 100;
     MADD(s->code[cls <= 5 ? cls : 0], 1);
     MADD(s->hist[hist_bucket(dur_us)], 1);
     MADD(s->sum_us, (uint64_t)dur_us);
+#endif
     if (log_on(LOG_ACCESS)) log_access(c, x, outcome, dur_us);
     if (outcome > OUT_REJECTED && HTTP_LOG_DEBUG <= g_cfg.log_level)
         log_event(r, HTTP_LOG_DEBUG, outcome_names[outcome], "request ended early (%s) after %lld ms: %.*s %.*s",

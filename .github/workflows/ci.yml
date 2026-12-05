@@ -107,6 +107,9 @@ jobs:
           done
           echo "=== access log: the reactor thread, per line"
           python3 bench/gate.py --server ./server --server-args="--access-log=/dev/null" --threads --profile               --annotate src/log.c --annotate src/metrics.c --scenarios keepalive --port 18380 2>&1               | sed -n '/self instructions by function/,$p' | grep -vE "^ *$" | head -120 || true
+          echo "=== metrics: the same build without them (-DCERVEUR_NO_METRICS)"
+          gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -DCERVEUR_NO_METRICS -o server_nometrics server.c $LLHTTP
+          python3 bench/gate.py --server ./server_nometrics --scenarios keepalive --port 18390 | grep instructions || true
           echo "=== built-in hooks on every route (request ID, CORS, security headers)"
           python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --port 18330 || true
           # Profiles (keep-alive), to see where each feature's instructions go

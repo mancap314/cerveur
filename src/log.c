@@ -66,6 +66,14 @@ static void log_emit(int chan, const char* p, size_t n) {
     fflush(f);
 }
 
+#ifndef _WIN32
+/* Give the log files to the user the server is about to become (--user). */
+static void log_chown(uid_t uid, gid_t gid) {
+    for (int ch = 0; ch < LOG_NCHAN; ++ch)
+        if (g_log.own[ch] && fchown(fileno(g_log.f[ch]), uid, gid) != 0) perror(g_log.path[ch]);
+}
+#endif
+
 static void log_reopen_files(void) {
     for (int ch = 0; ch < LOG_NCHAN; ++ch) {
         if (!g_log.own[ch]) continue;

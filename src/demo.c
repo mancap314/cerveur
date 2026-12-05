@@ -370,6 +370,16 @@ static void h_set_header(http_ctx* x) {
     http_respond(x, 200, http_query(x, "ctype", ctype, sizeof ctype) ? ctype : "text/plain", "ok\n", 3);
 }
 
+/* GET /sandbox-probe - tries something the server itself never does once
+   started (opening a socket): --seccomp refuses it (CI checks both ways). */
+static void h_sandbox_probe(http_ctx* x) {
+    sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    int err = s == BAD_SOCK ? errno : 0;
+    if (s != BAD_SOCK) sock_close(s);
+    if (err) http_respondf(x, 200, "text/plain", "socket: refused (errno %d)\n", err);
+    else http_respondf(x, 200, "text/plain", "socket: ok\n");
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
     int64_t end = now_ns() + WORK_US * 1000;
@@ -513,6 +523,7 @@ static const http_route app_routes[] = {
     {"GET",  "/big",          .handle = h_big},
     {"GET",  "/headers",      .handle = h_headers},
     {"GET",  "/set-header",   .handle = h_set_header},
+    {"GET",  "/sandbox-probe", .handle = h_sandbox_probe},
     /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},

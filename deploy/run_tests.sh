@@ -3,7 +3,8 @@
 #   deploy/run_tests.sh ./server [port]          (Windows: ./server.exe)
 # Starts it on [::]:port with 2 reactors, runs the suites, then stops it.
 # Fails if a suite fails, the server dies, a sanitizer reports anything, or
-# (Linux) it doesn't shut down cleanly on SIGTERM. Needs Python 3 with the
+# (Linux) it doesn't shut down cleanly on SIGTERM. $SERVER_ARGS adds options
+# for the server the first suites run against (e.g. --seccomp). Needs Python 3 with the
 # websockets package ($PYTHON, default python3).
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -12,7 +13,8 @@ PORT=${2:-18080}
 PY=${PYTHON:-python3}
 LOG=server-test.log
 
-"$SERVER" --bind=:: "$PORT" 2 > "$LOG" 2>&1 &
+# shellcheck disable=SC2086                # (SERVER_ARGS: more options, split on spaces)
+"$SERVER" --bind=:: ${SERVER_ARGS:-} "$PORT" 2 > "$LOG" 2>&1 &
 PID=$!
 for _ in $(seq 100); do
     (exec 3<>/dev/tcp/127.0.0.1/"$PORT") 2>/dev/null && break

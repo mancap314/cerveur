@@ -48,8 +48,14 @@ static int on_header_value(llhttp_t* p, const char* at, size_t n) {
         x->hstate = 2;
         if (h->name.len == 10 && strncasecmp(h->name.ptr, "user-agent", 10) == 0)
             x->ua_hdr = x->nheaders;            /* (for the access log: no search later) */
-        else if (h->name.len == 4 && strncasecmp(h->name.ptr, "host", 4) == 0 && x->nhost < 255)
-            ++x->nhost;
+        else if (h->name.len == 4 && x->nhost < 255) {
+            uint32_t w, host;                   /* "host" in any case, as one word (the name's
+                                                   bytes are token characters: OR 0x20 only
+                                                   lowercases letters) */
+            memcpy(&w, h->name.ptr, 4);
+            memcpy(&host, "host", 4);
+            if ((w | 0x20202020u) == host) ++x->nhost;
+        }
     }
     if (arena_append(x, at, n) < 0) return -1;
     h->value.len += n;
@@ -430,6 +436,19 @@ static void hb_put(head_buf* b, const char* s, size_t len) {
 }
 #define hb_lit(b, lit) hb_put(b, lit, sizeof lit - 1)
 static void hb_str(head_buf* b, const char* s) { hb_put(b, s, strlen(s)); }
+/* A header value from a handler (the content type): copied as it is checked
+   (one pass instead of strlen, then memcpy). False if it holds a control
+   character other than tab: a CR or LF would end the header or the head. */
+static bool hb_value(head_buf* b, const char* s) {
+    char* p = b->p + b->n;
+    size_t room = b->cap - b->n, i = 0;
+    for (unsigned char ch; (ch = (unsigned char)s[i]); ++i) {
+        if (__builtin_expect(ch < 0x20 || ch == 0x7F, 0) && ch != '\t') return false;
+        if (i < room) p[i] = (char)ch;
+    }
+    b->n += i < room ? i : room;
+    return true;
+}
 static void hb_uint(head_buf* b, uint64_t v) {
     char t[24];
     int i = (int)sizeof t;
@@ -704,8 +723,9 @@ static bool headers_overflowed(http_ctx* x) {
 }
 
 /* Status line + headers. content_length < 0 means a streamed body. */
-static void write_head(http_ctx* x, int status, const char* ctype, int64_t content_length) {
-    if (x->head_sent) return;
+/* Returns false, writing nothing, if ctype isn't a valid header value. */
+static bool write_head(http_ctx* x, int status, const char* ctype, int64_t content_length) {
+    if (x->head_sent) return true;
     if (x->forced_status) status = x->forced_status;     /* an error page */
     x->status = status;
     bool streamed = content_length < 0;
@@ -729,7 +749,7 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     hb_lit(&b, "\r\n");
     if (ctype) {
         hb_lit(&b, "Content-Type: ");
-        hb_str(&b, ctype);
+        if (!hb_value(&b, ctype)) return false;
         hb_lit(&b, "\r\n");
     }
     if (streamed && ctype && strncmp(ctype, "text/event-stream", 17) == 0) {
@@ -749,14 +769,18 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     hb_lit(&b, "\r\n");
     x->out_len += (int)b.n;
     x->head_sent = true;
+    return true;
 }
 
 void http_respond(http_ctx* x, int status, const char* ctype, const void* body, size_t len) {
     if (x->head_sent) return;
-    if (ctype && !hdr_value_ok(ctype, NULL)) x->xhdr_bad = true;
     hooks_head(x, status);
     if (headers_overflowed(x)) return;
-    write_head(x, status, ctype, (int64_t)len);
+    if (!write_head(x, status, ctype, (int64_t)len)) {     /* a bad content type: a 500 */
+        x->xhdr_bad = true;
+        headers_overflowed(x);
+        return;
+    }
     x->ended = true;
     if (x->is_head || len == 0) return;
     if (len <= (size_t)(x->out_cap - x->out_len)) {
@@ -784,10 +808,12 @@ void http_respondf(http_ctx* x, int status, const char* ctype, const char* fmt, 
 
 void http_start(http_ctx* x, int status, const char* ctype) {
     if (x->head_sent) return;
-    if (ctype && !hdr_value_ok(ctype, NULL)) x->xhdr_bad = true;
     hooks_head(x, status);
     if (headers_overflowed(x)) return;          /* (ended: later sends are dropped) */
-    write_head(x, status, ctype, -1);
+    if (!write_head(x, status, ctype, -1)) {    /* a bad content type: a 500 */
+        x->xhdr_bad = true;
+        headers_overflowed(x);
+    }
 }
 
 /* Close the open chunk: fill in its reserved size field and add the CRLF. */

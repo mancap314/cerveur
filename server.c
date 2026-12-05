@@ -27,6 +27,7 @@
  *   src/connection.c  the connection coroutine
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
  *   src/eventloop.c   listener, IOCP (Windows) / epoll (Linux) event loops
+ *   src/sandbox.c     Linux hardening: --user/--group, no_new_privs, seccomp
  *   src/demo.c        the demo routes
  *   src/main.c        command line, http_server_main()
  *
@@ -280,5 +281,6 @@ struct http_task { HTTP_TASK; };
 #include "src/connection.c"
 #include "src/reactor.c"
 #include "src/eventloop.c"
+#include "src/sandbox.c"
 #include "src/demo.c"
 #include "src/main.c"

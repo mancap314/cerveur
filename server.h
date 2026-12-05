@@ -203,8 +203,18 @@ typedef struct http_server_config {
     bool defer_accept;         /* Linux: accept connections once their first bytes arrive
                                   (TCP_DEFER_ACCEPT): cheaper, but a silent client waits in
                                   the kernel before timeouts and limits see it (default off) */
+
+    /* Linux hardening (docs/THREAT_MODEL.md). */
+    const char* user;          /* after binding, run as this user (start as root, e.g. for
+                                  port 80); also sets no_new_privs. NULL (default): stay */
+    const char* group;         /* ... and this group (default: the user's own) */
+    int seccomp;               /* HTTP_SECCOMP_ON: once started, only the system calls the
+                                  server makes are allowed (others fail with EPERM; handlers
+                                  can't open sockets or files); HTTP_SECCOMP_LOG: allowed but
+                                  logged by the kernel; HTTP_SECCOMP_OFF (default) */
 } http_server_config;
 
+enum { HTTP_SECCOMP_OFF, HTTP_SECCOMP_ON, HTTP_SECCOMP_LOG };            /* seccomp */
 enum { HTTP_LOG_ERROR, HTTP_LOG_WARN, HTTP_LOG_INFO, HTTP_LOG_DEBUG };   /* log levels */
 enum { HTTP_LOG_JSON, HTTP_LOG_TEXT };                                   /* log formats */
 enum { HTTP_LOG_ACCESS, HTTP_LOG_ERRORS };                               /* log_sink channels */

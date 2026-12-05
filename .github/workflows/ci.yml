@@ -72,6 +72,84 @@ jobs:
       - name: Tests
         run: env ${{ matrix.options }} deploy/run_tests.sh ./server
 
+  hardening:
+    # The hardened build (the flags release builds use), and the Linux
+    # sandboxing: --seccomp under the whole test suite, --user from root, and
+    # the systemd unit with its sandbox (deploy/cerveur.service).
+    name: Linux (hardened build, seccomp, systemd)
+    runs-on: ubuntu-24.04
+    env:
+      HARDEN: -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection -fcf-protection -fPIE
+      HARDEN_LD: -pie -Wl,-z,relro,-z,now,-z,noexecstack
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          pip install websockets
+      - name: Hardened build
+        run: |
+          gcc -std=gnu11 -O2 $WARN -Werror $HARDEN -pthread -Illhttp/include -c server.c -o server.o
+          gcc -std=gnu11 -O2 $HARDEN -pthread -Illhttp/include -c $LLHTTP
+          gcc $HARDEN_LD -pthread -o server server.o api.o http.o llhttp.o
+      - name: The binary is hardened (PIE, full RELRO, stack protector, fortified calls, no executable stack)
+        run: |
+          readelf -h server | grep -q "Type:.*DYN"
+          readelf -l server | grep -q GNU_RELRO
+          readelf -d server | grep -q "BIND_NOW"
+          readelf -lW server | grep GNU_STACK | grep -qv RWE
+          nm -D server | grep -q __stack_chk_fail
+          nm -D server | grep -q "_chk@"
+          echo "PIE, RELRO + BIND_NOW, non-executable stack, stack protector, _FORTIFY_SOURCE: ok"
+      - name: Tests, with --seccomp
+        run: SERVER_ARGS=--seccomp deploy/run_tests.sh ./server
+      - name: seccomp refuses what the server doesn't do, and --user drops root
+        run: |
+          sudo ./server --bind=127.0.0.1 --user=nobody --seccomp --admin=127.0.0.1:18991 18990 2 > user.log 2>&1 &
+          for _ in $(seq 50); do curl -sf 127.0.0.1:18990/ > /dev/null && break; sleep 0.1; done
+          curl -sf 127.0.0.1:18990/ | grep -q Hello
+          curl -sf 127.0.0.1:18991/healthz > /dev/null
+          pid=$(pgrep -x server)
+          grep -E "^(Uid|Gid|Groups|NoNewPrivs|Seccomp|Seccomp_filters):" /proc/$pid/status
+          grep -qE "^Uid:\s+65534\s+65534\s+65534\s+65534" /proc/$pid/status
+          grep -qE "^Groups:\s*$" /proc/$pid/status
+          grep -qE "^NoNewPrivs:\s+1" /proc/$pid/status
+          grep -qE "^Seccomp:\s+2" /proc/$pid/status
+          for t in /proc/$pid/task/*; do grep -qE "^Seccomp:\s+2" $t/status; done   # every thread
+          curl -s 127.0.0.1:18990/sandbox-probe | tee probe.txt; grep -q "socket: refused (errno 1)" probe.txt
+          sudo kill -TERM $pid; sleep 1; cat user.log
+          grep -q "running as nobody, seccomp on" user.log
+          grep -q "^bye" user.log                          # (shut down cleanly under the filter)
+          # without the filter, the same probe opens its socket
+          ./server --bind=127.0.0.1 18993 1 > plain.log 2>&1 &
+          plain=$!
+          for _ in $(seq 50); do curl -sf 127.0.0.1:18993/ > /dev/null && break; sleep 0.1; done
+          curl -s 127.0.0.1:18993/sandbox-probe | grep -q "socket: ok"
+          kill $plain
+          # --user without root, and an unknown user: refused at startup
+          if ./server --user=nobody 18992 > e1.log 2>&1; then exit 1; fi
+          grep -q "must start as root" e1.log
+          if sudo ./server --user=no-such-user-here 18992 > e2.log 2>&1; then exit 1; fi
+          grep -q "no such user" e2.log
+      - name: The systemd unit starts, serves, reloads and stops
+        run: |
+          sudo install -m 755 server /usr/local/bin/cerveur
+          sudo install -m 644 deploy/cerveur.service /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start cerveur
+          for _ in $(seq 50); do curl -sf 127.0.0.1:8080/ > /dev/null && break; sleep 0.1; done
+          curl -sf 127.0.0.1:8080/ | grep -q Hello
+          curl -sf 127.0.0.1:9090/readyz
+          sudo systemctl reload cerveur
+          curl -sf 127.0.0.1:8080/users/1 > /dev/null
+          sleep 0.5; sudo test -s /var/log/cerveur/access.log
+          sudo systemctl stop cerveur
+          systemd-analyze security cerveur.service | tail -1
+          sudo journalctl -u cerveur --no-pager | tail -20
+
   perf-gate:
     # Instructions and system calls per request, compared with bench/reference.json
     # (recorded with this runner image's gcc: update it with --update when the
@@ -112,6 +190,9 @@ jobs:
           python3 bench/gate.py --server ./server_nometrics --scenarios keepalive --port 18390 | grep instructions || true
           echo "=== built-in hooks on every route (request ID, CORS, security headers)"
           python3 bench/gate.py --server ./server --server-env DEMO_BUILTIN_HOOKS=1 --port 18330 || true
+          echo "=== hardened build (the release flags: FORTIFY_SOURCE=3, stack protector, PIE, RELRO, CET)"
+          gcc -std=gnu11 -O2 -g -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection               -fcf-protection -fPIE -pie -Wl,-z,relro,-z,now -pthread -Illhttp/include -o server_hardened server.c $LLHTTP
+          python3 bench/gate.py --server ./server_hardened --port 18395 || true
           # Profiles (keep-alive), to see where each feature's instructions go
           for opts in "" "--rate-limit=1000000 --rate-burst=1000000" "--access-log=/dev/null"; do
             echo "=== profile: ${opts:-defaults}"

@@ -182,6 +182,20 @@ static bool config_check(const http_server_config* cfg) {
         fprintf(stderr, "invalid setting: log_level = %d\n", cfg->log_level);
         ok = false;
     }
+#ifdef _WIN32
+    if (cfg->user || cfg->group || cfg->seccomp) {
+        fprintf(stderr, "invalid settings: user, group and seccomp are Linux only\n");
+        ok = false;
+    }
+#endif
+    if (cfg->group && !cfg->user) {
+        fprintf(stderr, "invalid settings: group needs user\n");
+        ok = false;
+    }
+    if (cfg->seccomp < HTTP_SECCOMP_OFF || cfg->seccomp > HTTP_SECCOMP_LOG) {
+        fprintf(stderr, "invalid setting: seccomp = %d\n", cfg->seccomp);
+        ok = false;
+    }
     struct sockaddr_storage ss;
     socklen_t sl;
     if (cfg->admin && !admin_parse(cfg->admin, &ss, &sl)) {
@@ -205,6 +219,10 @@ static void print_config(const http_server_config* cfg) {
            cfg->log_format == HTTP_LOG_TEXT ? "text" : "json", log_level_names[cfg->log_level],
            cfg->log_query ? "true" : "false", cfg->admin ? cfg->admin : "(none)");
     printf("defer_accept = %s\n", cfg->defer_accept ? "true" : "false");
+    static const char* const seccomp_names[] = {"off", "on", "log"};
+    printf("user = %s\ngroup = %s\nseccomp = %s\n", cfg->user ? cfg->user : "(unchanged)",
+           cfg->group ? cfg->group : cfg->user ? "(the user's)" : "(unchanged)",
+           cfg->seccomp >= 0 && cfg->seccomp <= 2 ? seccomp_names[cfg->seccomp] : "?");
 }
 
 static void usage(const char* prog) {
@@ -231,14 +249,19 @@ static void usage(const char* prog) {
         "  --log-query            include query strings in the access log\n"
         "  --defer-accept         Linux: accept connections once their first bytes arrive\n"
         "  --admin=ADDR:PORT      admin listener: /metrics, /healthz, /readyz (e.g. 127.0.0.1:9090)\n"
+        "  --user=NAME            Linux: run as this user once the ports are open (start as root)\n"
+        "  --group=NAME           Linux: ... and this group (default: the user's own)\n"
+        "  --seccomp[=on|log]     Linux: allow only the system calls the server makes (log: the\n"
+        "                         kernel logs the others instead of refusing them)\n"
         "  --print-config         print the settings that would be used, and exit\n"
         "  --help                 this text\n");
 }
 
 int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
     enum { OPT_BIND = 1000, OPT_TRUST, OPT_PROXYPROTO, OPT_PRINT, OPT_HELP, OPT_ACCESS, OPT_ERRLOG,
-           OPT_FORMAT, OPT_LEVEL, OPT_QUERY, OPT_ADMIN, OPT_DEFER, OPT_NUM = 2000 };
-    struct option opts[NNUM + 13];
+           OPT_FORMAT, OPT_LEVEL, OPT_QUERY, OPT_ADMIN, OPT_DEFER, OPT_USER, OPT_GROUP, OPT_SECCOMP,
+           OPT_NUM = 2000 };
+    struct option opts[NNUM + 16];
     int n = 0;
     opts[n++] = (struct option){"bind", required_argument, 0, OPT_BIND};
     opts[n++] = (struct option){"trust-proxy", required_argument, 0, OPT_TRUST};
@@ -252,6 +275,9 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
     opts[n++] = (struct option){"log-query", no_argument, 0, OPT_QUERY};
     opts[n++] = (struct option){"admin", required_argument, 0, OPT_ADMIN};
     opts[n++] = (struct option){"defer-accept", no_argument, 0, OPT_DEFER};
+    opts[n++] = (struct option){"user", required_argument, 0, OPT_USER};
+    opts[n++] = (struct option){"group", required_argument, 0, OPT_GROUP};
+    opts[n++] = (struct option){"seccomp", optional_argument, 0, OPT_SECCOMP};
     for (int i = 0; i < NNUM; ++i)
         opts[n++] = (struct option){num_settings[i].opt, required_argument, 0, OPT_NUM + i};
     opts[n] = (struct option){0, 0, 0, 0};
@@ -282,6 +308,14 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
         case OPT_QUERY:      cfg->log_query = true; break;
         case OPT_ADMIN:      cfg->admin = optarg; break;
         case OPT_DEFER:      cfg->defer_accept = true; break;
+        case OPT_USER:       cfg->user = optarg; break;
+        case OPT_GROUP:      cfg->group = optarg; break;
+        case OPT_SECCOMP:
+            if (!optarg || strcmp(optarg, "on") == 0) cfg->seccomp = HTTP_SECCOMP_ON;
+            else if (strcmp(optarg, "log") == 0) cfg->seccomp = HTTP_SECCOMP_LOG;
+            else if (strcmp(optarg, "off") == 0) cfg->seccomp = HTTP_SECCOMP_OFF;
+            else { fprintf(stderr, "%s: --seccomp: on, log or off, got '%s'\n", argv[0], optarg); return 2; }
+            break;
         case OPT_FORMAT:
             if (strcmp(optarg, "json") == 0) cfg->log_format = HTTP_LOG_JSON;
             else if (strcmp(optarg, "text") == 0) cfg->log_format = HTTP_LOG_TEXT;
@@ -410,6 +444,10 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
         if (reactor_open(r) < 0) { net_error("reactor setup (socket/bind/listen)"); return 1; }
     }
     if (!metrics_init(routes) || !log_start()) { fprintf(stderr, "could not set up logs and metrics\n"); return 1; }
+    if (!admin_start()) return 1;              /* (its port is opened before dropping privileges) */
+    /* Everything that needs privileges is open: drop them before any server
+       thread runs (the log writer and admin threads change user with us). */
+    if (!drop_privileges(g_cfg.user, g_cfg.group)) return 1;
 
     /* Workers first: reactors may hand them jobs as soon as they run. */
     if (g_cfg.blocking_threads > 0 && pool_start(g_cfg.blocking_threads) < g_cfg.blocking_threads) {
@@ -425,14 +463,21 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
         }
         if (nthreads <= ncpu) pin_thread(r->thread, i);   /* reactor i on CPU i */
     }
-    if (!admin_start()) return 1;
+    /* Every thread is running: the filter goes on all of them at once, so it
+       can forbid starting new ones. */
+    if (!seccomp_install(g_cfg.seccomp)) {
+        fflush(stdout);
+        _exit(1);                              /* (threads are running: no clean return) */
+    }
     atomic_store(&g_ready, true);
 
     printf("listening on %s port %d with %d reactor thread(s)%s%s, %d trusted prox%s, "
-           "%d blocking-job thread(s), up to %d connections\n",
+           "%d blocking-job thread(s), up to %d connections%s%s%s\n",
            g_cfg.bind, port, nthreads, nthreads > 1 ? ", rebalancing on" : "",
            g_cfg.proxy_protocol ? ", PROXY protocol" : "", g_ntrusted, g_ntrusted == 1 ? "y" : "ies",
-           g_pool.nthreads, g_cfg.max_connections);
+           g_pool.nthreads, g_cfg.max_connections, g_cfg.user ? ", running as " : "",
+           g_cfg.user ? g_cfg.user : "", g_cfg.seccomp == HTTP_SECCOMP_ON ? ", seccomp on"
+           : g_cfg.seccomp == HTTP_SECCOMP_LOG ? ", seccomp logging" : "");
     fflush(stdout);
 
     stop_signals_wait(log_reopen_on_hup);

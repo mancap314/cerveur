@@ -128,7 +128,7 @@ static int ws_handshake(http_ctx* x) {
     hooks_head(x, 101);
     if (x->xhdr_overflow) return 500;
     out_compact(x);
-    x->out_len += fmt_to(x->out + x->out_len, OUT_CAP - (size_t)x->out_len,
+    x->out_len += fmt_to(x->out + x->out_len, (size_t)(x->out_cap - x->out_len),
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
         "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n%.*s\r\n", accept, x->xhdr_len, x->xhdr);
     x->status = 101;
@@ -157,14 +157,14 @@ static bool ws_put_frame(http_ctx* x, int op, const void* data, size_t len) {
     if (x->ext_off < x->ext_len) return false;          /* a large frame is still going out */
     uint8_t h[10];
     size_t hl = ws_frame_header(h, op, len);
-    if (hl + len > OUT_CAP - (size_t)x->out_len) out_compact(x);
-    if (hl + len <= OUT_CAP - (size_t)x->out_len) {
+    if (hl + len > (size_t)(x->out_cap - x->out_len)) out_compact(x);
+    if (hl + len <= (size_t)(x->out_cap - x->out_len)) {
         memcpy(x->out + x->out_len, h, hl);
         if (len) memcpy(x->out + x->out_len + hl, data, len);
         x->out_len += (int)(hl + len);
         return true;
     }
-    if (hl + len <= OUT_CAP || x->out_len > x->out_off) return false;   /* wait for room */
+    if (hl + len <= (size_t)x->out_cap || x->out_len > x->out_off) return false;   /* wait for room */
     char* copy = malloc(len);
     if (!copy) { x->ws_failed = true; x->close = true; return true; }
     memcpy(copy, data, len);

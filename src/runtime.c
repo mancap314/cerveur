@@ -366,7 +366,9 @@ struct http_ctx {
     int arena_len;
     char arena[HDR_ARENA];
     int out_off, out_len;
-    char out[OUT_CAP];
+    int out_cap;               /* size of out: OUT_CAP, or OUT_BIG_CAP once grown (out_grow) */
+    char* out;                 /* out_small, or a heap buffer for the rest of this request */
+    char out_small[OUT_CAP];
 };
 
 /* Connection task. Everything that must survive a suspension point lives
@@ -595,6 +597,8 @@ static http_ctx* ctx_acquire(struct conn* c) {
     x->content_length = -1;
     x->open_chunk = -1;
     x->arena_len = x->out_off = x->out_len = 0;
+    x->out = x->out_small;
+    x->out_cap = OUT_CAP;
     x->request_id[0] = 0;
     x->rx_start = c->rx_total - (uint64_t)(c->in_len - c->in_off);  /* already buffered: ours */
     x->mig_start = c->nmig;
@@ -612,6 +616,7 @@ static void ctx_release(struct conn* c) {
     free(x->body);
     free(x->ext);
     free(x->ws_msg);
+    if (x->out != x->out_small) free(x->out);
     struct reactor* r = c->r;
     if (r->nctx_cache < CTX_CACHE) r->ctx_cache[r->nctx_cache++] = x;
     else free(x);

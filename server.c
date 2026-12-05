@@ -188,6 +188,8 @@
 /* ---- Limits fixed at compile time (they size structures) ---- */
 #define IN_CAP        16384    /* socket read buffer per connection */
 #define IN_BIG_CAP    65536    /* ... grown to this while it receives bulk data */
+#define OUT_BIG_CAP   131072   /* response buffer (OUT_CAP) grown to this while a
+                                  streamed response produces bulk data */
 #define HDR_ARENA     8192     /* request line + headers; beyond this -> 431 */
 #define MAX_HEADERS   64
 #define MAX_PARAMS    8

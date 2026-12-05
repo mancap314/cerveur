@@ -570,6 +570,20 @@ static void out_compact(http_ctx* x) {
     x->out_off = 0;
 }
 
+/* A streamed response produces data faster than the buffer empties: give it
+   OUT_BIG_CAP for the rest of the request, so that bulk output goes out in
+   fewer, larger writes (an echo of 64 KB took 4 writes with 32 KB, 2 with
+   128 KB). Not while the kernel may still be reading the buffer (Windows). */
+static bool out_grow(http_ctx* x) {
+    if (x->out_cap != OUT_CAP || out_busy(x->c)) return false;
+    char* big = malloc(OUT_BIG_CAP);
+    if (!big) return false;
+    memcpy(big, x->out, (size_t)x->out_len);   /* offsets (out_off, open_chunk) stay valid */
+    x->out = big;
+    x->out_cap = OUT_BIG_CAP;
+    return true;
+}
+
 static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* value, size_t vl) {
     if (x->head_sent) return;
     size_t need = nl + vl + 4;                  /* "name: value\r\n" */
@@ -622,7 +636,7 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     c->rate_acked = c->tx_total;
     c->rate_at = c->r->now;
     out_compact(x);
-    head_buf b = {x->out + x->out_len, 0, OUT_CAP - (size_t)x->out_len};
+    head_buf b = {x->out + x->out_len, 0, (size_t)(x->out_cap - x->out_len)};
     const char* date = cached_date(c->r);
     hb_lit(&b, "HTTP/1.1 ");
     hb_uint(&b, (uint64_t)(status < 100 || status > 999 ? 500 : status));
@@ -662,7 +676,7 @@ void http_respond(http_ctx* x, int status, const char* ctype, const void* body, 
     write_head(x, status, ctype, (int64_t)len);
     x->ended = true;
     if (x->is_head || len == 0) return;
-    if (len <= OUT_CAP - (size_t)x->out_len) {
+    if (len <= (size_t)(x->out_cap - x->out_len)) {
         memcpy(x->out + x->out_len, body, len);
         x->out_len += (int)len;
     } else {                                    /* too big for the buffer: keep a copy */
@@ -699,7 +713,7 @@ static void close_chunk(http_ctx* x) {
     if (size == 0) {
         x->out_len = x->open_chunk;             /* nothing was written: drop the header */
     } else {
-        char hdr[24];           /* size < OUT_CAP, so it always fits in 8 hex digits */
+        char hdr[24];           /* size < OUT_BIG_CAP, so it always fits in 8 hex digits */
         fmt_to(hdr, sizeof hdr, "%08x\r\n", (unsigned)size);     /* leading zeros are valid */
         memcpy(x->out + x->open_chunk, hdr, 10);
         memcpy(x->out + x->out_len, "\r\n", 2);
@@ -717,8 +731,9 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
     if (len > HTTP_SEND_MAX) len = HTTP_SEND_MAX;   /* contract violation: truncate */
     size_t need = len;
     if (x->chunked_out) need += (x->open_chunk < 0 ? 10 : 0) + 2 + 5;  /* size, CRLF, room for end */
-    if (need > OUT_CAP - (size_t)x->out_len) out_compact(x);
-    if (need > OUT_CAP - (size_t)x->out_len) {
+    if (need > (size_t)(x->out_cap - x->out_len)) out_compact(x);
+    if (need > (size_t)(x->out_cap - x->out_len)
+        && !(len >= 4096 && x->out_len > x->out_off && out_grow(x))) {    /* bulk: grow */
         x->want_write = true;
         return false;
     }
@@ -739,8 +754,8 @@ bool http_sendf(http_ctx* x, const char* fmt, ...) {
        reserved as http_send() does. */
     bool open = x->chunked_out && x->open_chunk < 0;
     size_t frame = x->chunked_out ? (open ? 10 : 0) + 2 + 5 : 0;
-    if (OUT_CAP - (size_t)x->out_len < frame + 256) out_compact(x);
-    size_t free_ = OUT_CAP - (size_t)x->out_len;
+    if ((size_t)(x->out_cap - x->out_len) < frame + 256) out_compact(x);
+    size_t free_ = (size_t)(x->out_cap - x->out_len);
     if (free_ > frame) {
         size_t room = free_ - frame;            /* (fmt_v's NUL included: it stays inside) */
         char* dst = x->out + x->out_len + (open ? 10 : 0);
@@ -776,7 +791,7 @@ void http_end(http_ctx* x) {
     x->ended = true;
     if (!x->chunked_out || x->is_head) return;
     close_chunk(x);
-    if (5 > OUT_CAP - x->out_len) out_compact(x);
+    if (5 > x->out_cap - x->out_len) out_compact(x);
     memcpy(x->out + x->out_len, "0\r\n\r\n", 5);   /* space was reserved by http_send */
     x->out_len += 5;
 }

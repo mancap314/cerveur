@@ -111,5 +111,87 @@ try:
 finally:
     srv.kill(); srv.wait()
 
+import http.client, signal, tempfile
+
+def get(port, path="/users/1"):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request("GET", path)
+    r = c.getresponse(); r.read()
+    c.close()
+    return r.status, r.getheader("Connection")
+
+print("--config file")
+cfgdir = tempfile.mkdtemp()
+conf = os.path.join(cfgdir, "cerveur.conf")
+with open(conf, "w") as f:
+    f.write("# settings\n--header-timeout=5000\n\n  --body-limit=4M  \n")
+rc, out, err = run(f"--config={conf}", "--print-config")
+check("options read from the file", rc == 0 and "header_timeout_ms = 5000" in out and "body_limit = 4194304" in out,
+      out + err)
+rc, out, err = run("--config", conf, "--header-timeout=7000", "--print-config")
+check("the command line wins over the file", rc == 0 and "header_timeout_ms = 7000" in out, out + err)
+bad = os.path.join(cfgdir, "bad.conf")
+with open(bad, "w") as f:
+    f.write("--header-timeout=5000\nbody-limit=4M\n")
+rc, out, err = run(f"--config={bad}", "--print-config")
+check("a line that isn't an option is refused, with its number", rc == 2 and "line 2" in err, err)
+rc, out, err = run(f"--config={os.path.join(cfgdir, 'missing.conf')}", "--print-config")
+check("a missing file is refused", rc == 2 and "--config=" in err, err)
+
+if os.name != "nt":
+    print("reload on SIGHUP (Linux)")
+    with open(conf, "w") as f:
+        f.write("--header-timeout=5000\n")
+    log = os.path.join(cfgdir, "err.log")
+    stderr_path = os.path.join(cfgdir, "stderr.txt")
+    stderr_file = open(stderr_path, "w")
+    srv = subprocess.Popen([SERVER, "--bind=127.0.0.1", f"--config={conf}", f"--error-log={log}",
+                            str(PORT + 2), "2"], stdout=subprocess.DEVNULL, stderr=stderr_file)
+    try:
+        wait_port(PORT + 2)
+        check("served before the reload", [get(PORT + 2)[0] for _ in range(3)] == [200] * 3)
+        with open(conf, "w") as f:
+            f.write("--header-timeout=5000\n--rate-limit=1\n--rate-burst=1\n--log-format=text\n")
+        srv.send_signal(signal.SIGHUP)
+        time.sleep(0.5)
+        codes = [get(PORT + 2)[0] for _ in range(3)]
+        check("the new rate limit applies after SIGHUP", codes[0] == 200 and 429 in codes, codes)
+        text = open(log).read()
+        check("a setting that needs a restart is reported", "log_format changed" in text
+              and "settings reloaded" in text, text[-500:])
+        with open(conf, "w") as f:
+            f.write("--keepalive=50\n")
+        srv.send_signal(signal.SIGHUP)
+        time.sleep(0.5)
+        check("invalid settings on SIGHUP change nothing", "nothing changed" in open(log).read()
+              and srv.poll() is None)
+    finally:
+        died = srv.poll()
+        srv.kill(); srv.wait()
+        stderr_file.close()
+        if died is not None:                    # (a sanitizer report, for instance)
+            print(f"  the server exited with {died}; its stderr:")
+            print(open(stderr_path).read()[-6000:])
+
+    print("graceful shutdown (Linux)")
+    srv = subprocess.Popen([SERVER, "--bind=127.0.0.1", "--drain-ms=1500", str(PORT + 3), "1"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_port(PORT + 3)
+        s = socket.create_connection(("127.0.0.1", PORT + 3))       # an idle keep-alive client
+        srv.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        status, conn = get(PORT + 3)
+        check("during the drain: served, with Connection: close", status == 200 and conn == "close",
+              (status, conn))
+        s.sendall(b"GET /users/2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        reply = s.recv(4096)
+        check("an open keep-alive connection is served and told to close",
+              b" 200 " in reply and b"Connection: close" in reply, reply[:200])
+        t0 = time.time(); srv.wait(timeout=10)
+        check("then it exits (after drain-ms)", srv.returncode == 0 and time.time() - t0 < 5, srv.returncode)
+    finally:
+        if srv.poll() is None: srv.kill(); srv.wait()
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

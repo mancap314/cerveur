@@ -7,6 +7,70 @@ change the API).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+Usability: testing without sockets, request and response helpers, safer
+streaming handlers, static files, reloading and upgrading without downtime,
+and an HTTP client.
+
+### Added
+- Testing without sockets: `http_test_start()`, `http_test_request()`,
+  `http_test_connect()` and `http_test_advance()` run the real connection
+  loop on in-memory buffers with a fake clock (handlers, hooks, timeouts,
+  limits, WebSocket, pub/sub). The server's own C tests (`tests/test_unit.c`)
+  use it, in CI, `ctest` and `meson test`.
+- Request and response helpers: `http_query_int()`, `http_query_next()`,
+  `http_url_decode()`; form bodies (`http_form()`, `http_form_int()`);
+  cookies (`http_cookie()`, `http_set_cookie()` with `HttpOnly`,
+  `SameSite=Lax` and, over HTTPS, `Secure` by default); a JSON writer
+  (`http_json`); `http_redirect()`, `http_accepts()`. Fuzz target
+  `fuzz_helpers`.
+- JSON reader: `http_json_body()` (yyjson 0.13.0, pinned and checksummed, on
+  by default in CMake and Meson, `-DHTTP_YYJSON` otherwise).
+- `http_send_all()` (a buffer of any size) and `http_send_from()` (a callback
+  writes straight into the output buffer, and can abort the response).
+- Static files: `HTTP_STATIC(prefix, &options)` routes serve a directory
+  (`GET`/`HEAD`, content types, `ETag`/`Last-Modified` and `304`, one
+  `Range` with `206`/`416` and `If-Range`, `Cache-Control`, optional
+  `index.html`, no listings). Paths are checked (no `..`, hidden names,
+  backslashes, device names, ...) and opened beneath the root (`openat2`
+  with `RESOLVE_BENEATH` on Linux, the final path on Windows); files are read
+  on the worker pool. Fuzz target `fuzz_static`. `--seccomp` allows
+  `openat2` and `pread64` for them.
+- `http_start_length()`: a streamed body with `Content-Length` instead of
+  chunked encoding; sending more than declared is refused.
+- Reloading settings: `--config=FILE` (options, one per line), read again
+  with the command line on `SIGHUP`; `http_server_reload()` from code. Limits,
+  timeouts, rates, trusted proxies and log level change while running; other
+  changes are logged as needing a restart.
+- Graceful shutdown: during `--drain-ms` every response says
+  `Connection: close`.
+- Upgrades without refusing a connection (Linux): `--handoff=PATH` passes the
+  listening sockets to a new server, the old one drains and exits; systemd
+  socket activation (`LISTEN_FDS`). New suite `test_upgrade.py`.
+- HTTP client: `http_client_request()` and `cco_await(http_client_done())`
+  from handlers, for `http://` servers. The exchange runs on the worker pool
+  with connect and overall timeouts; llhttp parses the response (strict);
+  limits on the head (16 KB, 64 headers) and body (`max_body`, 8 MiB by
+  default); the body whole or in pieces (`.stream`); idle connections kept
+  per host and port and reused, with one retry for idempotent methods on a
+  connection the server had closed. `--seccomp=client` allows outgoing
+  connections. Fuzz target `fuzz_client`.
+- Handler debug mode, `-DHTTP_DEBUG` (CMake `CERVEUR_DEBUG`, Meson
+  `handler_debug`): the stack is poisoned before each resume, so a local
+  variable read after `cco_await` reads `0xA5A5A5A5` instead of a plausible
+  stale value.
+
+### Changed
+- Query keys are compared decoded (`?a%62=1` matches `ab`).
+- `http_send()` of more than `HTTP_SEND_MAX` bytes still truncates, and now
+  logs `send-too-big`.
+
+### Fixed
+- Reopening the log files on `SIGHUP` could close a file while another
+  thread (main, a worker) was writing a line to it; the files are now
+  swapped under a lock (found by ThreadSanitizer).
+
 ## [0.3.0] - 2026-12-05
 
 ### Security
@@ -191,7 +255,8 @@ First release.
   UndefinedBehaviorSanitizer, ThreadSanitizer, fuzzing, proxy tests) and
   Windows.
 
-[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/mancap314/cerveur/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mancap314/cerveur/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mancap314/cerveur/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mancap314/cerveur/releases/tag/v0.1.0

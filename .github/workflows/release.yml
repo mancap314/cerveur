@@ -1,6 +1,6 @@
 name: Release
 
-# On a version tag (v0.3.0, ...): build the library and the demo for Linux
+# On a version tag (v0.4.0, ...): build the library and the demo for Linux
 # (x86-64, ARM64) and Windows (x86-64) with the hardened flags, test them,
 # and publish them on the tag's GitHub release with SHA256SUMS, an SBOM and
 # Sigstore signatures (keyless, from this workflow's identity):

@@ -162,6 +162,17 @@ static _Atomic uint64_t g_ps_published, g_ps_delivered, g_ps_dropped, g_jobs_sub
 static _Atomic int64_t g_ps_topics, g_ps_subscriptions;                  /* gauges, any thread */
 
 static _Atomic bool g_ready;                /* /readyz: serving, and not shutting down */
+static _Atomic bool g_draining;             /* shutting down: responses say Connection: close */
+static _Atomic bool g_stop_accepting;       /* handed over to a new process: close the listeners */
+
+/* Stopping the world for a settings reload (http_server_reload). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    _Atomic bool want;          /* reactors should park */
+    int count;                  /* ... how many have */
+    unsigned gen;               /* ... until this changes */
+} g_park = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
 /* "2026-12-04T16:57:02" for one second, so log lines in it don't format it again. */
 struct iso_cache { time_t sec; char s[20]; };
@@ -355,6 +366,10 @@ struct http_ctx {
     size_t ext_len, ext_off;
     int64_t resp_at;           /* ms the response head was written */
     int status;                /* status of the response head written, 0 until then */
+    const void* send_ptr;      /* http_send_all(): the buffer being sent... */
+    size_t send_len, send_off; /* ... its length, and how much is queued */
+    bool sized;                /* http_start_length(): the body has a declared length ... */
+    uint64_t body_left;        /* ... of which this much is still to be queued */
 
     /* routing and hooks (the arrays below are valid up to their counts) */
     int nchain;                /* groups the route was found in: chain[0 .. nchain) */
@@ -374,6 +389,7 @@ struct http_ctx {
     uint32_t chunk_ext;        /* bytes of chunk extensions so far (MAX_CHUNK_EXT) */
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
+    void* json_doc;            /* http_json_body()'s document (yyjson), freed with the request */
     bool xhdr_bad;             /* a header or content type with CR, LF or another control
                                   character (it would split the response): a 500 too */
 
@@ -484,6 +500,7 @@ cco_task_struct (conn) {
     bool buried;               /* dead: freed when its last operation completes */
     struct reactor* migrate_to;
 #endif
+    struct http_test_conn* mem;/* in-memory transport (http_test_*, src/testing.c): no socket */
     http_ctx* x;               /* current request, or NULL between requests */
     struct http_task* task;    /* current streaming/WebSocket handler, or NULL */
     http_stream_fn task_fn;    /* ... and its function */
@@ -499,6 +516,13 @@ cco_task_struct (conn) {
 #define conn_of(lnk) c_container_of(lnk, struct conn, link)
 
 enum { IO_IDLE, IO_PENDING, IO_DONE };
+
+/* The in-memory transport of http_test connections (src/testing.c). */
+static int  mem_fill(struct conn* c);
+static int  mem_flush(struct conn* c);
+static void mem_closed(struct conn* c);
+static void mem_shutdown(struct conn* c);
+static void mem_write(struct conn* c, const void* p, size_t n);
 
 /* Windows: the kernel owns part of `in` while a read is posted or its result
    hasn't been taken, and part of the output buffers while a write is. */
@@ -665,6 +689,9 @@ static void ctx_release(struct conn* c) {
     free(x->body);
     free(x->ext);
     free(x->ws_msg);
+#ifdef HTTP_YYJSON
+    if (x->json_doc) yyjson_doc_free(x->json_doc);
+#endif
     if (x->out != x->out_small) free(x->out);
     struct reactor* r = c->r;
     if (r->nctx_cache < CTX_CACHE) r->ctx_cache[r->nctx_cache++] = x;

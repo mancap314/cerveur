@@ -299,6 +299,15 @@ void http_offload(http_ctx* x, http_job* hj, http_job_fn fn, void* arg) {
     if (hj) hj->state = HJ_DONE;
 }
 
+/* The handler frees the memory holding hj while its job may still be
+   running or waiting in the done queue: don't mark it done later. */
+static void job_forget_user(struct conn* c, http_job* hj) {
+    if (hj->state != HJ_RUNNING) return;
+    for (struct job* j = c->jobs; j; j = j->cnext)
+        if (j->user == hj) j->user = NULL;
+    hj->state = HJ_DONE;
+}
+
 bool http_job_done(http_ctx* x, const http_job* j) {
     (void)x;
     return j->state != HJ_RUNNING;

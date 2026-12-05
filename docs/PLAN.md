@@ -115,12 +115,14 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       p99 1.1 against 1.5–1.6 ms, 28 against 43 µs of CPU per connection.
       `--defer-accept`: 8% less kernel time per connection, the same
       latency.*
-- [ ] `bench.py`: with oha on 2 CPUs, `newconn` and `echo` measure oha, not
+- [x] `bench.py`: with oha on 2 CPUs, `newconn` and `echo` measure oha, not
       the server (step 11, second run, in docs/LINUX_RESULTS.md). Give the
       client more CPUs for these two (e.g. `--client-cpus 2,3,6,7` on a
       4-core machine, as LINUX.md step 11 now does), or report the client's
       CPU use next to the server's so a saturated client shows. Changing
       the default makes new results incomparable with the saved baselines.
+      *Done the second way: `client_util` (oha's CPU use, 1.0 = all its
+      CPUs) in every result, and a warning above 0.9. The defaults stay.*
 - [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
       (The laptop was busy: p99 latencies of 33 ms show the noise.)
 - [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive

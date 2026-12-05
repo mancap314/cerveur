@@ -68,6 +68,9 @@ typedef struct { ipaddr net; int bits; } cidr;
     .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0 }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
 static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
+#ifndef _WIN32
+static bool    g_shared_listener;          /* Linux: one listener for all reactors (experiment) */
+#endif
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
 

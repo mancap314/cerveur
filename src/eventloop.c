@@ -424,8 +424,17 @@ static int reactor_open(struct reactor* r) {
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
     pthread_mutex_init(&r->jq_lock, NULL);
-    r->lfd = listen_open(r->port);
+    /* Experiment (CERVEUR_SHARED_LISTENER=1): one listener for all reactors,
+       in every epoll set with EPOLLEXCLUSIVE, so the kernel wakes one waiting
+       (idle) reactor per connection, instead of SO_REUSEPORT hashing each
+       connection to a fixed reactor, busy or not. */
+    static sock_t shared = BAD_SOCK;
+    const char* sl = getenv("CERVEUR_SHARED_LISTENER");
+    g_shared_listener = sl && *sl == '1';
+    if (g_shared_listener && r->id > 0) r->lfd = shared;
+    else r->lfd = listen_open(r->port);
     if (r->lfd == BAD_SOCK) return -1;
+    if (g_shared_listener) shared = r->lfd;
 
     r->ep = epoll_create1(0);
     r->wakefd = notify_open();
@@ -450,7 +459,8 @@ static int reactor_open(struct reactor* r) {
 /* Put the listener in the epoll set, or take it out (accepting paused). */
 static void listener_set(struct reactor* r, bool on) {
     if (r->listening == on) return;
-    struct epoll_event ev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
+    struct epoll_event ev = {.events = EPOLLIN | (g_shared_listener ? EPOLLEXCLUSIVE : 0),
+                             .data.ptr = &LISTENER_TAG};
     epoll_ctl(r->ep, on ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, r->lfd, &ev);
     r->listening = on;
 }
@@ -568,7 +578,8 @@ static void* reactor_run(void* arg) {
         r->lfd = BAD_SOCK;
     }
 #else
-    close(r->lfd);
+    if (!g_shared_listener || r->id == 0) close(r->lfd);   /* (shared: reactor 0's) */
+    else listener_set(r, false);
 #endif
     stop_all(r);
     bury_dead(r);

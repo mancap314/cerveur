@@ -165,10 +165,15 @@ jobs:
       - name: Alternating runs (newconn, stream, echo)
         run: |
           for round in 1 2; do
-            for s in ./server bench/axum/target/release/cerveur-axum-bench; do
+            for s in ./server shared bench/axum/target/release/cerveur-axum-bench; do
               echo "== round $round: $s"
-              python3 bench.py --oha ./oha --server "$s" --only newconn,stream,echo --runs 3 --duration 4 \
-                  | grep -E "^  (newconn|stream|echo)"
+              if [ "$s" = shared ]; then
+                CERVEUR_SHARED_LISTENER=1 python3 bench.py --oha ./oha --server ./server --only newconn,stream,echo \
+                    --runs 3 --duration 4 | grep -E "^  (newconn|stream|echo)"
+              else
+                python3 bench.py --oha ./oha --server "$s" --only newconn,stream,echo --runs 3 --duration 4 \
+                    | grep -E "^  (newconn|stream|echo)"
+              fi
             done
           done
 

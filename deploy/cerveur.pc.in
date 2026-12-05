@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/@CERVEUR_PC_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: cerveur
+Description: Multi-core HTTP/1.1 server library on stackless coroutines
+URL: https://github.com/mancap314/cerveur
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lcerveur
+Libs.private: @CERVEUR_PC_LIBS_PRIVATE@

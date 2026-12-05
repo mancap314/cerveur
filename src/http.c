@@ -46,8 +46,24 @@ static int on_header_value(llhttp_t* p, const char* at, size_t n) {
     if (x->hstate != 2) {
         h->value = (http_str){x->arena + x->arena_len, 0};
         x->hstate = 2;
-        if (h->name.len == 10 && strncasecmp(h->name.ptr, "user-agent", 10) == 0)
-            x->ua_hdr = x->nheaders;            /* (for the access log: no search later) */
+        /* Headers the server itself reads, noted as they arrive (no search later) */
+        switch (h->name.len) {
+        case 4: {                               /* Host: counted (exactly one in HTTP/1.1) */
+            uint32_t w, host;                   /* compared as one word in any case: the name's
+                                                   bytes are token characters, so OR 0x20 only
+                                                   lowercases letters */
+            memcpy(&w, h->name.ptr, 4);
+            memcpy(&host, "host", 4);
+            if ((w | 0x20202020u) == host && x->nhost < 255) ++x->nhost;
+            break;
+        }
+        case 6:                                 /* Expect (100-continue) */
+            if (!x->expect_hdr && strncasecmp(h->name.ptr, "expect", 6) == 0) x->expect_hdr = x->nheaders;
+            break;
+        case 10:                                /* User-Agent (the access log) */
+            if (strncasecmp(h->name.ptr, "user-agent", 10) == 0) x->ua_hdr = x->nheaders;
+            break;
+        }
     }
     if (arena_append(x, at, n) < 0) return -1;
     h->value.len += n;
@@ -60,6 +76,13 @@ static int on_headers_complete(llhttp_t* p) {
     x->method = (http_str){m, strlen(m)};
     x->version_major = llhttp_get_http_major(p);
     x->version_minor = llhttp_get_http_minor(p);
+    /* RFC 9112 3.2: an HTTP/1.1 request has exactly one Host, and none has
+       two (a proxy and the server could each pick a different one). */
+    if (__builtin_expect(x->nhost != 1, 0) &&
+        (x->nhost > 1 || x->version_major > 1 || x->version_minor >= 1)) {
+        x->err = 400;
+        return -1;
+    }
     if (!x->target.ptr) x->target = (http_str){"/", 1};
     const char* q = memchr(x->target.ptr, '?', x->target.len);
     x->path = (http_str){x->target.ptr, q ? (size_t)(q - x->target.ptr) : x->target.len};
@@ -68,8 +91,10 @@ static int on_headers_complete(llhttp_t* p) {
     x->chunked = (p->flags & F_CHUNKED) != 0;
     x->keep_alive = llhttp_should_keep_alive(p);
     x->is_head = http_str_eq(x->method, "HEAD");
-    http_str ex = http_header_get(x, "expect");
-    x->expect_continue = ex.len == 12 && strncasecmp(ex.ptr, "100-continue", 12) == 0;
+    if (x->expect_hdr) {
+        http_str ex = x->headers[x->expect_hdr - 1].value;
+        x->expect_continue = ex.len == 12 && strncasecmp(ex.ptr, "100-continue", 12) == 0;
+    }
     x->head_done = true;
     return HPE_PAUSED;          /* stop here: route before touching the body */
 }
@@ -115,6 +140,16 @@ static int on_body(llhttp_t* p, const char* at, size_t n) {
         if (x->discarded > MAX_DRAIN) { x->close = true; return -1; }
         return 0;
     }
+}
+
+/* Chunk extensions are parsed and ignored, but they count against a small
+   limit (MAX_CHUNK_EXT bytes per request). */
+static int on_chunk_ext(llhttp_t* p, const char* at, size_t n) {
+    http_ctx* x = parser_ctx(p);
+    (void)at;
+    x->chunk_ext += (uint32_t)(n < MAX_CHUNK_EXT ? n : MAX_CHUNK_EXT);
+    if (x->chunk_ext > MAX_CHUNK_EXT) { x->err = 400; return -1; }
+    return 0;
 }
 
 static int on_message_complete(llhttp_t* p) {
@@ -412,6 +447,38 @@ static void hb_put(head_buf* b, const char* s, size_t len) {
 }
 #define hb_lit(b, lit) hb_put(b, lit, sizeof lit - 1)
 static void hb_str(head_buf* b, const char* s) { hb_put(b, s, strlen(s)); }
+/* A header value from a handler (the content type). False if it holds a
+   control character other than tab: a CR or LF would end the header or the
+   head. Checked 8 bytes at a time (a byte below 0x20 sets its top bit in
+   (w - 0x20..) & ~w, and DEL in the same test on w ^ 0x7F..), the last word
+   overlapping the one before; only if one may hold such a byte, byte by byte
+   (tab is allowed). */
+static inline bool word_has_ctl(uint64_t w) {
+    uint64_t del = w ^ 0x7F7F7F7F7F7F7F7Full;                    /* (DEL bytes become 0) */
+    return ((((w - 0x2020202020202020ull) & ~w) | ((del - 0x0101010101010101ull) & ~del))
+            & 0x8080808080808080ull) != 0;
+}
+static bool hb_value(head_buf* b, const char* s) {
+    size_t n = strlen(s);
+    bool maybe = false;
+    uint64_t w;
+    if (n >= 8) {
+        for (size_t i = 0; i + 8 < n; i += 8) { memcpy(&w, s + i, 8); maybe |= word_has_ctl(w); }
+        memcpy(&w, s + n - 8, 8);
+        maybe |= word_has_ctl(w);
+    } else {
+        w = 0x4141414141414141ull;              /* ('A' where there are no bytes) */
+        memcpy(&w, s, n);
+        maybe = word_has_ctl(w);
+    }
+    if (__builtin_expect(maybe, 0))
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char ch = (unsigned char)s[i];
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return false;
+        }
+    hb_put(b, s, n);
+    return true;
+}
 static void hb_uint(head_buf* b, uint64_t v) {
     char t[24];
     int i = (int)sizeof t;
@@ -465,7 +532,7 @@ static char* dec32_back(char* end, uint32_t w) {
         *--d = pairs[p + 1];
         *--d = pairs[p];
     }
-    if (w >= 10) { *--d = pairs[w * 2 + 1]; *--d = pairs[w * 2]; }
+    if (w >= 10) { *--d = pairs[(size_t)w * 2 + 1]; *--d = pairs[(size_t)w * 2]; }
     else *--d = (char)('0' + w);
     return d;
 }
@@ -635,17 +702,50 @@ static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* v
 #define set_header_lit(x, name, value) set_header_n(x, name, sizeof name - 1, value, strlen(value))
 #define set_header_lits(x, name, value) set_header_n(x, name, sizeof name - 1, value, sizeof value - 1)
 
+/* What may go into a response head (RFC 9110 5.1, 5.5): a header name is a
+   token; a value has no control characters except tab, so a value taken from
+   a request (a decoded %0d%0a) can't end the header or the head. */
+static bool hdr_name_ok(const char* s, size_t n) {
+    if (!n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+              (ch && strchr("!#$%&'*+-.^_`|~", ch)))) return false;
+    }
+    return true;
+}
+static bool hdr_value_ok(const char* s, size_t* len) {
+    size_t i = 0;
+    for (unsigned char ch; (ch = (unsigned char)s[i]); ++i)
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return false;
+    if (len) *len = i;
+    return true;
+}
+
 void http_set_header(http_ctx* x, const char* name, const char* value) {
-    set_header_n(x, name, strlen(name), value, strlen(value));
+    size_t nl = strlen(name), vl;
+    if (!hdr_name_ok(name, nl) || !hdr_value_ok(value, &vl)) {
+        if (!x->head_sent) x->xhdr_bad = true;
+        return;
+    }
+    set_header_n(x, name, nl, value, vl);
 }
 
 /* A header didn't fit (http_set_header): answer 500 instead of the response
    the handler meant to send. True if that happened (the response is done). */
 static bool headers_overflowed(http_ctx* x) {
-    if (!x->xhdr_overflow || x->head_sent) return false;
-    x->xhdr_overflow = false;
+    if (!(x->xhdr_overflow | x->xhdr_bad) || x->head_sent) return false;
     x->xhdr_len = 0;
     x->close = true;
+    if (x->xhdr_bad) {
+        x->xhdr_bad = false;
+        log_event(x->c->r, HTTP_LOG_ERROR, "bad-header", "a handler set a response header or content type with "
+                  "a control character (CR, LF, ...) or an invalid name: answered 500 instead");
+        static const char msg[] = "internal server error: invalid response header\n";
+        http_respond(x, 500, "text/plain", msg, sizeof msg - 1);
+        return true;
+    }
+    x->xhdr_overflow = false;
     LIMSTAT(x->c->r, LIM_HEADERS_OVERFLOW);
     static const char msg[] = "internal server error: response headers too large\n";
     http_respond(x, 500, "text/plain", msg, sizeof msg - 1);
@@ -653,8 +753,9 @@ static bool headers_overflowed(http_ctx* x) {
 }
 
 /* Status line + headers. content_length < 0 means a streamed body. */
-static void write_head(http_ctx* x, int status, const char* ctype, int64_t content_length) {
-    if (x->head_sent) return;
+/* Returns false, writing nothing, if ctype isn't a valid header value. */
+static bool write_head(http_ctx* x, int status, const char* ctype, int64_t content_length) {
+    if (x->head_sent) return true;
     if (x->forced_status) status = x->forced_status;     /* an error page */
     x->status = status;
     bool streamed = content_length < 0;
@@ -678,7 +779,7 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     hb_lit(&b, "\r\n");
     if (ctype) {
         hb_lit(&b, "Content-Type: ");
-        hb_str(&b, ctype);
+        if (!hb_value(&b, ctype)) return false;
         hb_lit(&b, "\r\n");
     }
     if (streamed && ctype && strncmp(ctype, "text/event-stream", 17) == 0) {
@@ -698,13 +799,18 @@ static void write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     hb_lit(&b, "\r\n");
     x->out_len += (int)b.n;
     x->head_sent = true;
+    return true;
 }
 
 void http_respond(http_ctx* x, int status, const char* ctype, const void* body, size_t len) {
     if (x->head_sent) return;
     hooks_head(x, status);
     if (headers_overflowed(x)) return;
-    write_head(x, status, ctype, (int64_t)len);
+    if (!write_head(x, status, ctype, (int64_t)len)) {     /* a bad content type: a 500 */
+        x->xhdr_bad = true;
+        headers_overflowed(x);
+        return;
+    }
     x->ended = true;
     if (x->is_head || len == 0) return;
     if (len <= (size_t)(x->out_cap - x->out_len)) {
@@ -734,7 +840,10 @@ void http_start(http_ctx* x, int status, const char* ctype) {
     if (x->head_sent) return;
     hooks_head(x, status);
     if (headers_overflowed(x)) return;          /* (ended: later sends are dropped) */
-    write_head(x, status, ctype, -1);
+    if (!write_head(x, status, ctype, -1)) {    /* a bad content type: a 500 */
+        x->xhdr_bad = true;
+        headers_overflowed(x);
+    }
 }
 
 /* Close the open chunk: fill in its reserved size field and add the CRLF. */

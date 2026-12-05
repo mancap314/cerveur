@@ -1,0 +1,72 @@
+# systemd unit for a cerveur server behind a reverse proxy on the same machine,
+# with systemd's sandboxing. Install:
+#   sudo install -m 755 server /usr/local/bin/cerveur
+#   sudo install -m 644 deploy/cerveur.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cerveur
+# Check how much it is sandboxed: systemd-analyze security cerveur
+# Rotate the access log with logrotate and `systemctl reload cerveur` (SIGHUP).
+#
+# Your own program built on cerveur takes the same options (http_server_main);
+# change ExecStart. If a handler needs to open files or connections, remove
+# --seccomp, and widen ReadWritePaths= or RestrictAddressFamilies= as needed.
+
+[Unit]
+Description=cerveur HTTP server
+Documentation=https://github.com/mancap314/cerveur
+After=network.target
+
+[Service]
+Type=simple
+# Behind a proxy on this machine: loopback only, the proxy is trusted for
+# X-Forwarded-For, metrics on a separate local port, 5 s of drain on stop.
+ExecStart=/usr/local/bin/cerveur --bind=127.0.0.1 --trust-proxy=127.0.0.1 \
+    --admin=127.0.0.1:9090 --access-log=/var/log/cerveur/access.log \
+    --drain-ms=5000 --seccomp 8080
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=1
+LimitNOFILE=1048576
+
+# A user created for this service only, with nothing else it may touch.
+DynamicUser=yes
+LogsDirectory=cerveur
+UMask=0077
+# To listen on port 80 or 443 without a proxy, let it bind there (the
+# server never runs as root; --user is not needed with DynamicUser):
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+#CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# (cerveur's --seccomp installs its own, narrower filter on top of this one)
+SystemCallFilter=seccomp
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

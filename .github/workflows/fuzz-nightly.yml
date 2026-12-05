@@ -1,0 +1,130 @@
+name: Nightly fuzzing
+
+# Every night: each libFuzzer target runs for an hour (ASan + UBSan) on a
+# corpus kept from night to night (the Actions cache, minimised after each
+# run), then a coverage report of the corpora over the server's own code
+# (src/) shows what the fuzzers reach.
+# The 60 s per target in CI catches regressions on every push; this is the
+# long run. Run by hand with another duration, or on a branch that changes
+# this file (5 minutes per target, to try it).
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        default: "3600"
+  push:
+    branches: ["**"]
+    paths: [".github/workflows/fuzz-nightly.yml"]
+
+permissions:
+  contents: read
+
+env:
+  LLHTTP: llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c
+  SECONDS_PER_TARGET: ${{ github.event_name == 'push' && '300' || inputs.seconds || '3600' }}
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http, ws, proxy, fmt, limits, log]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies
+        run: deploy/fetch_deps.sh
+      - name: The kept corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: corpus
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Build
+        run: |
+          t=${{ matrix.target }}
+          gcc -std=gnu11 -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o seeds
+          mkdir -p corpus new && ./seeds --write-seeds corpus && ./seeds --write-dict fuzz.dict
+          clang -std=gnu11 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+              -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o fuzzer
+          echo "corpus: $(ls corpus | wc -l) inputs"
+      - name: Fuzz for ${{ env.SECONDS_PER_TARGET }} s
+        run: |
+          # new inputs go to new/; the kept corpus is read
+          ./fuzzer -max_total_time=$SECONDS_PER_TARGET -timeout=10 -rss_limit_mb=2048 -dict=fuzz.dict \
+              -print_final_stats=1 -artifact_prefix=crash-${{ matrix.target }}- new corpus
+      - name: Minimise the corpus
+        if: always()
+        run: |
+          mkdir -p min
+          ./fuzzer -merge=1 -timeout=10 -rss_limit_mb=2048 min corpus new 2>&1 | tail -3
+          rm -rf corpus && mv min corpus
+          echo "corpus: $(ls corpus | wc -l) inputs, $(du -sh corpus | cut -f1)"
+      - name: Keep the corpus
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: corpus
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: corpus-${{ matrix.target }}
+          path: corpus
+          retention-days: 7
+      - name: Keep failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crashes-${{ matrix.target }}
+          path: crash-*
+
+  coverage:
+    name: Coverage of the corpora
+    needs: fuzz
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies
+        run: deploy/fetch_deps.sh
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: corpus-*
+          path: corpora
+      - name: Replay the corpora with coverage
+        run: |
+          v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
+          profdata=$(command -v llvm-profdata || command -v llvm-profdata-$v)
+          cov=$(command -v llvm-cov || command -v llvm-cov-$v)
+          objects=()
+          for t in http ws proxy fmt limits log; do
+            clang -std=gnu11 -O1 -fsanitize=fuzzer -fprofile-instr-generate -fcoverage-mapping \
+                -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o cov_$t
+            mkdir -p corpora/corpus-$t
+            LLVM_PROFILE_FILE=cov_$t.profraw ./cov_$t -runs=0 corpora/corpus-$t 2>&1 | tail -1
+            objects+=(-object ./cov_$t)
+          done
+          "$profdata" merge -sparse cov_*.profraw -o fuzz.profdata
+          ignore='llhttp/|fuzz/|stc/|/usr/'
+          first=${objects[1]}; rest=("${objects[@]:2}")
+          "$cov" report "$first" "${rest[@]}" -instr-profile=fuzz.profdata -ignore-filename-regex="$ignore" | tee coverage.txt
+          "$cov" show "$first" "${rest[@]}" -instr-profile=fuzz.profdata -ignore-filename-regex="$ignore" \
+              -format=html -output-dir=coverage-html
+          {
+            echo "## Fuzzing coverage of src/ (all targets' corpora)"
+            echo '```'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-coverage
+          path: |
+            coverage.txt
+            coverage-html

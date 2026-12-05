@@ -112,16 +112,28 @@ static const fz_seed fuzz_seeds[] FZ_UNUSED = {
     FZ_SEED("\x05" "GET /users/42?verbose=1&q=a%20b+c HTTP/1.1\r\nHost: x\r\nUser-Agent: fz\r\n\r\n"),
     FZ_SEED("\x45" "GET /any HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 1.2.3.4, 10.0.0.5\r\nX-Forwarded-Proto: https\r\n\r\n"),
     FZ_SEED("\x10" "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world"),
-    FZ_SEED("\x03" "POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
-    FZ_SEED("\x07" "POST /stream HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n"),
-    FZ_SEED("\x3f" "GET /static/a/b/c.txt HTTP/1.1\r\n\r\nGET /users/1 HTTP/1.1\r\n\r\nHEAD /any HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"),
-    FZ_SEED("\x01" "PUT /users/9 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc"),
-    FZ_SEED("\x09" "GET /api/orgs/7/items/x%20y HTTP/1.1\r\n\r\nPOST /api/orgs/a/items HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi"),
-    FZ_SEED("\x04" "OPTIONS /api/me HTTP/1.1\r\nOrigin: x\r\nAccess-Control-Request-Method: GET\r\nX-Stop: 1\r\n\r\n"),
-    FZ_SEED("\x02" "DELETE /api/orgs/1/anything/else HTTP/1.1\r\n\r\n"),
-    FZ_SEED("\x20" "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+    FZ_SEED("\x03" "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+    FZ_SEED("\x07" "POST /stream HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n"),
+    FZ_SEED("\x3f" "GET /static/a/b/c.txt HTTP/1.1\r\nHost: x\r\n\r\nGET /users/1 HTTP/1.1\r\nHost: x\r\n\r\nHEAD /any HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"),
+    FZ_SEED("\x01" "PUT /users/9 HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc"),
+    FZ_SEED("\x09" "GET /api/orgs/7/items/x%20y HTTP/1.1\r\nHost: x\r\n\r\nPOST /api/orgs/a/items HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi"),
+    FZ_SEED("\x04" "OPTIONS /api/me HTTP/1.1\r\nHost: x\r\nOrigin: x\r\nAccess-Control-Request-Method: GET\r\nX-Stop: 1\r\n\r\n"),
+    FZ_SEED("\x02" "DELETE /api/orgs/1/anything/else HTTP/1.1\r\nHost: x\r\n\r\n"),
+    FZ_SEED("\x20" "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
+    /* request smuggling and framing (test_smuggling.py has the same cases) */
+    FZ_SEED("\x05" "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /x HTTP/1.1\r\nHost: x\r\n\r\n"),
+    FZ_SEED("\x05" "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n8\r\nSMUGGLED\r\n0\r\n\r\n"),
+    FZ_SEED("\x06" "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\nhello"),
+    FZ_SEED("\x07" "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n"),
+    FZ_SEED("\x08" "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:\r\n chunked\r\nContent-Length: 0\r\n\r\n"),
+    FZ_SEED("\x09" "POST /upload HTTP/1.1\nHost: x\nContent-Length: 0\n\n"),
+    FZ_SEED("\x0a" "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
+    FZ_SEED("\x0b" "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;a=b;c\r\nhello\r\n0\r\nX-T: 1\r\n\r\n"),
+    FZ_SEED("\x0c" "POST /stream HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nhello\r\n0\r\n\r\n"),
+    FZ_SEED("\x0d" "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 34\r\n\r\nGET /x HTTP/1.1\r\nHost: x\r\n\r\nGET /users/2 HTTP/1.1\r\nHost: x\r\n\r\n"),
 };
+
 static const fz_seed fuzz_dict[] FZ_UNUSED = {
     FZ_SEED("GET "), FZ_SEED("POST "), FZ_SEED("HEAD "), FZ_SEED(" HTTP/1.1\r\n"), FZ_SEED(" HTTP/1.0\r\n"),
     FZ_SEED("\r\n"), FZ_SEED("\r\n\r\n"), FZ_SEED(": "), FZ_SEED("?"), FZ_SEED("&"), FZ_SEED("="), FZ_SEED("%"),
@@ -131,6 +143,7 @@ static const fz_seed fuzz_dict[] FZ_UNUSED = {
     FZ_SEED("Connection: close\r\n"), FZ_SEED("Connection: keep-alive\r\n"), FZ_SEED("Expect: 100-continue\r\n"),
     FZ_SEED("X-Forwarded-For: "), FZ_SEED("X-Forwarded-Proto: https\r\n"), FZ_SEED("10.0.0.1"), FZ_SEED("[::1]:80"),
     FZ_SEED("unknown"), FZ_SEED("0\r\n\r\n"), FZ_SEED("ffffffff\r\n"), FZ_SEED(";ext=1"), FZ_SEED("Upgrade: websocket\r\n"),
-    FZ_SEED("\0"),
+    FZ_SEED("\0"), FZ_SEED("Host: x\r\n"), FZ_SEED("Transfer-Encoding: chunked, identity\r\n"),
+    FZ_SEED("Content-Length: 0, 5\r\n"), FZ_SEED("\r\n "), FZ_SEED("\n"), FZ_SEED("\r"), FZ_SEED(" : "),
 };
 #include "fuzz_main.h"

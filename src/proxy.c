@@ -152,6 +152,32 @@ const char* http_scheme(http_ctx* x) {
     return "http";
 }
 
+/* PROXY v1: "PROXY TCP4|TCP6 SRC DST SPORT DPORT", exactly six fields one
+   space apart (the spec's grammar), split in place. */
+static bool proxy_v1_fields(char* line, char* f[6]) {
+    int k = 0;
+    for (char* p = line;; ) {
+        if (k == 6 || !*p) return false;               /* too many, or an empty field */
+        f[k++] = p;
+        char* sp = strchr(p, ' ');
+        if (!sp) break;
+        *sp = '\0';
+        p = sp + 1;
+    }
+    return k == 6;
+}
+/* A port: 1 to 5 digits, at most 65535. */
+static bool proxy_v1_port(const char* s) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 5) return false;
+    unsigned v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (unsigned)(s[i] - '0');
+    }
+    return v <= 65535;
+}
+
 /* Parse a PROXY protocol (v1 or v2) header at the start of the input.
    Returns 1 once parsed and consumed, 0 if more input is needed, -1 if invalid. */
 static int proxy_header_parse(struct conn* c) {
@@ -205,17 +231,18 @@ static int proxy_header_parse(struct conn* c) {
         if (memcmp(p, "PROXY ", 6) != 0) return -1;
         const uint8_t* eol = mem_find(p, n < 107 ? n : 107, "\r\n", 2);
         if (!eol) return n >= 107 ? -1 : 0;                 /* v1 lines are at most 107 bytes */
-        char line[108], proto[8], src[64], dst[64];
+        char line[108];
         size_t ll = (size_t)(eol - p);
         memcpy(line, p, ll);
         line[ll] = '\0';
-        unsigned sport, dport;
         ipaddr a;
+        char* f[6];
         if (strncmp(line, "PROXY UNKNOWN", 13) == 0) {
             /* keep the peer address */
-        } else if (sscanf(line, "PROXY %7s %63s %63s %u %u", proto, src, dst, &sport, &dport) == 5
-                   && (strcmp(proto, "TCP4") == 0 || strcmp(proto, "TCP6") == 0)
-                   && sport <= 65535 && dport <= 65535 && ip_parse(src, strlen(src), &a)) {
+        } else if (proxy_v1_fields(line, f) && proxy_v1_port(f[4]) && proxy_v1_port(f[5])
+                   && ((strcmp(f[1], "TCP4") == 0 && !strchr(f[2], ':') && !strchr(f[3], ':'))
+                       || (strcmp(f[1], "TCP6") == 0 && strchr(f[2], ':') && strchr(f[3], ':')))
+                   && ip_parse(f[2], strlen(f[2]), &a)) {
             c->client = a;
         } else {
             return -1;

@@ -94,7 +94,7 @@ static int s_numbers(void* p) {
     http_ctx* x = t->x;
     cco_async (t) {
         char buf[32];
-        t->n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 10;
+        t->n = http_query(x, "n", buf, sizeof buf) ? strtol(buf, NULL, 10) : 10;
         http_start(x, 200, "text/plain");
         for (t->i = 1; t->i <= t->n; ++t->i)
             cco_await(http_sendf(x, "line %ld\n", t->i));
@@ -132,8 +132,8 @@ static int s_events(void* p) {
     http_ctx* x = t->x;
     cco_async (t) {
         char buf[32];
-        t->n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 5;
-        t->ms = http_query(x, "ms", buf, sizeof buf) ? atol(buf) : 1000;
+        t->n = http_query(x, "n", buf, sizeof buf) ? strtol(buf, NULL, 10) : 5;
+        t->ms = http_query(x, "ms", buf, sizeof buf) ? strtol(buf, NULL, 10) : 1000;
         http_set_header(x, "Cache-Control", "no-cache");
         http_start(x, 200, "text/event-stream");
         for (t->i = 1; t->i <= t->n; ++t->i) {
@@ -160,7 +160,7 @@ static int s_blocking(void* p) {
     http_ctx* x = t->x;
     cco_async (t) {
         char buf[32];
-        t->ms = http_query(x, "ms", buf, sizeof buf) ? atol(buf) : 200;
+        t->ms = http_query(x, "ms", buf, sizeof buf) ? strtol(buf, NULL, 10) : 200;
         if (t->ms < 0 || t->ms > 10000) t->ms = 200;
         http_blocking(x, &t->job, slow_lookup, t);
         http_respondf(x, 200, "text/plain", "slept %ld ms on a %s thread\n",
@@ -339,8 +339,8 @@ static void h_stats(http_ctx* x) {
    clients that read slowly (response_min_rate). */
 static void h_big(http_ctx* x) {
     char buf[32];
-    long kb = http_query(x, "kb", buf, sizeof buf) ? atol(buf) : 1024;
-    if (kb < 1 || kb > 256 * 1024) kb = 1024;
+    long kb = http_query(x, "kb", buf, sizeof buf) ? strtol(buf, NULL, 10) : 1024;
+    if (kb < 1 || kb > 256L * 1024) kb = 1024;
     char* body = malloc((size_t)kb * 1024);
     if (!body) { http_respond(x, 503, "text/plain", "no memory\n", 10); return; }
     memset(body, 'x', (size_t)kb * 1024);
@@ -352,7 +352,7 @@ static void h_big(http_ctx* x) {
    becomes a 500 rather than going out without some of them. */
 static void h_headers(http_ctx* x) {
     char buf[32], name[32];
-    long n = http_query(x, "n", buf, sizeof buf) ? atol(buf) : 10;
+    long n = http_query(x, "n", buf, sizeof buf) ? strtol(buf, NULL, 10) : 10;
     for (long i = 0; i < n && i < 10000; ++i) {
         snprintf(name, sizeof name, "X-Demo-%ld", i);
         http_set_header(x, name, "a value long enough to fill the header buffer fast");
@@ -360,9 +360,29 @@ static void h_headers(http_ctx* x) {
     http_respondf(x, 200, "text/plain", "%ld headers\n", n);
 }
 
+/* GET /set-header?name=N&value=V&ctype=T - a response header (and content
+   type) taken from the query, as a careless handler would: values with CR or
+   LF (%0d%0a) must not split the response (test_http.py). */
+static void h_set_header(http_ctx* x) {
+    char name[64], value[256], ctype[64];
+    if (!http_query(x, "name", name, sizeof name)) strcpy(name, "X-Echo");
+    if (http_query(x, "value", value, sizeof value)) http_set_header(x, name, value);
+    http_respond(x, 200, http_query(x, "ctype", ctype, sizeof ctype) ? ctype : "text/plain", "ok\n", 3);
+}
+
+/* GET /sandbox-probe - tries something the server itself never does once
+   started (opening a socket): --seccomp refuses it (CI checks both ways). */
+static void h_sandbox_probe(http_ctx* x) {
+    sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    int err = s == BAD_SOCK ? errno : 0;
+    if (s != BAD_SOCK) sock_close(s);
+    if (err) http_respondf(x, 200, "text/plain", "socket: refused (errno %d)\n", err);
+    else http_respondf(x, 200, "text/plain", "socket: ok\n");
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
-    int64_t end = now_ns() + WORK_US * 1000;
+    int64_t end = now_ns() + (int64_t)WORK_US * 1000;
     unsigned long v = 0;
     while (now_ns() < end) v = v * 6364136223846793005UL + 1442695040888963407UL;
     http_respondf(x, 200, "text/plain", "worked %dus on reactor%d (%lx)\n", WORK_US, x->c->r->id, v & 0xff);
@@ -436,16 +456,21 @@ static void h_api_ping(http_ctx* x) {
 /* GET /hooks-stats - the counts kept by the `after` hooks. */
 static void h_hooks_stats(http_ctx* x) {
     char buf[1024];
-    int n = 0;
+    size_t n = 0;
+    /* (append while there is room; snprintf returns what it would have written) */
+#define HS_APPEND(...) do { if (n < sizeof buf) { int k_ = snprintf(buf + n, sizeof buf - n, __VA_ARGS__); \
+                                                if (k_ > 0) n += (size_t)k_; } } while (0)
     for (int level = 0; level < 2; ++level) {
-        n += snprintf(buf + n, sizeof buf - (size_t)n, "%s", level ? "api" : "server");
+        HS_APPEND("%s", level ? "api" : "server");
         for (int i = 0; i < DEMO_NOUT; ++i)
-            n += snprintf(buf + n, sizeof buf - (size_t)n, " %s=%ld", demo_outcomes[i], atomic_load(&g_demo_after[level][i]));
-        n += snprintf(buf + n, sizeof buf - (size_t)n, "\n");
+            HS_APPEND(" %s=%ld", demo_outcomes[i], atomic_load(&g_demo_after[level][i]));
+        HS_APPEND("\n");
     }
-    n += snprintf(buf + n, sizeof buf - (size_t)n, "last status=%d in=%ld out=%ld\n", atomic_load(&g_demo_last_status),
-                  atomic_load(&g_demo_last_in), atomic_load(&g_demo_last_out));
-    http_respond(x, 200, "text/plain", buf, (size_t)n);
+    HS_APPEND("last status=%d in=%ld out=%ld\n", atomic_load(&g_demo_last_status),
+              atomic_load(&g_demo_last_in), atomic_load(&g_demo_last_out));
+#undef HS_APPEND
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    http_respond(x, 200, "text/plain", buf, n);
 }
 
 static const char* const demo_origins[] = {"https://app.example", NULL};
@@ -495,13 +520,15 @@ static const http_route app_routes[] = {
     {"GET",  "/ws-test",      .handle = h_ws_test},
     {"GET",  "/ws/chat/:room",       .websocket = ws_chat, .task_size = sizeof(struct chat_task)},
     {"GET",  "/rooms/:room/events",  .stream = s_room_feed, .task_size = sizeof(struct feed_task)},
-    {"POST", "/rooms/:room",         .handle = h_room_post, .body_limit = 64 * 1024},
+    {"POST", "/rooms/:room",         .handle = h_room_post, .body_limit = (size_t)64 * 1024},
     {"GET",  "/chat",                .handle = h_chat_page},
     {"GET",  "/whoami",       .handle = h_whoami},
     {"GET",  "/stats",        .handle = h_stats},
     {"GET",  "/work",         .handle = h_work},
     {"GET",  "/big",          .handle = h_big},
     {"GET",  "/headers",      .handle = h_headers},
+    {"GET",  "/set-header",   .handle = h_set_header},
+    {"GET",  "/sandbox-probe", .handle = h_sandbox_probe},
     /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},

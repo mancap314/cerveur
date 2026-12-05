@@ -27,6 +27,7 @@
  *   src/connection.c  the connection coroutine
  *   src/reactor.c     scheduling, accepting, deadlines, migration, rebalancing
  *   src/eventloop.c   listener, IOCP (Windows) / epoll (Linux) event loops
+ *   src/sandbox.c     Linux hardening: --user/--group, no_new_privs, seccomp
  *   src/demo.c        the demo routes
  *   src/main.c        command line, http_server_main()
  *
@@ -194,6 +195,8 @@
 #define MAX_HEADERS   64
 #define MAX_PARAMS    8
 #define MAX_DRAIN     (1u << 20)        /* unread body we'll discard to keep a connection */
+#define MAX_CHUNK_EXT 4096              /* chunk extensions per request (nobody uses them;
+                                           unbounded, they are a way to send bytes for free) */
 #define CTX_CACHE     64       /* recycled request contexts per reactor */
 #define MAX_TRUSTED   32       /* --trust-proxy entries */
 #define PS_QUEUE      4096     /* per-subscriber mailbox limit (it grows from 16 as needed);
@@ -278,5 +281,6 @@ struct http_task { HTTP_TASK; };
 #include "src/connection.c"
 #include "src/reactor.c"
 #include "src/eventloop.c"
+#include "src/sandbox.c"
 #include "src/demo.c"
 #include "src/main.c"

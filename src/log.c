@@ -25,8 +25,8 @@
  * Threads other than reactors (startup, the admin listener) write directly.
  */
 enum { LOG_ACCESS, LOG_ERROR, LOG_NCHAN };
-#define LOG_BUF       (64 * 1024)
-#define LOG_LINE_MAX  8192         /* room reserved for one line */
+#define LOG_BUF       ((size_t)64 * 1024)
+#define LOG_LINE_MAX  ((size_t)8192)       /* room reserved for one line */
 #define LOG_FLUSH_MS  100
 #define LOG_RL_MAX    10           /* same message, per reactor, per second */
 
@@ -66,10 +66,36 @@ static void log_emit(int chan, const char* p, size_t n) {
     fflush(f);
 }
 
+#ifndef _WIN32
+/* Give the log files to the user the server is about to become (--user). */
+static void log_chown(uid_t uid, gid_t gid) {
+    for (int ch = 0; ch < LOG_NCHAN; ++ch)
+        if (g_log.own[ch] && fchown(fileno(g_log.f[ch]), uid, gid) != 0) perror(g_log.path[ch]);
+}
+#endif
+
+/* Open a log file for appending. A new one is readable by its owner and
+   group only (0640, less with the umask): access logs hold client addresses
+   and paths. */
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+static FILE* log_fopen(const char* path) {
+#ifdef _WIN32
+    return fopen(path, "a");
+#else
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0640);
+    if (fd < 0) return NULL;
+    FILE* f = fdopen(fd, "a");
+    if (!f) close(fd);
+    return f;
+#endif
+}
+
 static void log_reopen_files(void) {
     for (int ch = 0; ch < LOG_NCHAN; ++ch) {
         if (!g_log.own[ch]) continue;
-        FILE* f = fopen(g_log.path[ch], "a");
+        FILE* f = log_fopen(g_log.path[ch]);
         if (!f) continue;                       /* keep writing to the old one */
         fclose(g_log.f[ch]);
         g_log.f[ch] = f;
@@ -119,7 +145,7 @@ static bool log_open_channel(int ch, const char* where) {
     if (!where || strcmp(where, "off") == 0) return true;
     if (strcmp(where, "stderr") == 0) { g_log.f[ch] = stderr; return true; }
     if (strcmp(where, "stdout") == 0) { g_log.f[ch] = stdout; return true; }
-    g_log.f[ch] = fopen(where, "a");
+    g_log.f[ch] = log_fopen(where);
     if (!g_log.f[ch]) { perror(where); return false; }
     g_log.own[ch] = true;
     g_log.path[ch] = where;
@@ -322,9 +348,9 @@ static void lo_esc(log_out* o, const char* s, size_t n, size_t max, bool json) {
         if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; en = 2; }
         else if (c >= 0x20 && c < 0x7F) { e[0] = (char)c; en = 1; }
         else if (json && seq == 1) {            /* control character */
-            memcpy(e, "\\u00", 4); e[4] = hex[c >> 4]; e[5] = hex[c & 15]; en = 6;
+            memcpy(e, "\\u00", 4); e[4] = hex[c >> 4]; e[5] = hex[c & 15]; en = 6;   /* NOLINT(bugprone-not-null-terminated-result): e has a length */
         } else if (json) {                      /* invalid UTF-8 byte */
-            memcpy(e, "\\ufffd", 6); en = 6;
+            memcpy(e, "\\ufffd", 6); en = 6;     /* NOLINT(bugprone-not-null-terminated-result) */
         } else {
             e[0] = '\\'; e[1] = 'x'; e[2] = hex[c >> 4]; e[3] = hex[c & 15]; en = 4;
         }

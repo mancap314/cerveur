@@ -10,8 +10,11 @@ fi
 pkill -9 -x server_t 2>/dev/null || true; pkill -9 -x nginx 2>/dev/null || true
 pkill -9 -x caddy 2>/dev/null || true; pkill -9 -x haproxy 2>/dev/null || true; sleep 0.3
 cd $S
-setsid ./server_t --bind=127.0.0.1 --trust-proxy=127.0.0.1,10.0.0.0/8 --keepalive=6000 8080 2 > $T/a.log 2>&1 < /dev/null &
-setsid ./server_t --bind=127.0.0.1 --proxy-protocol 8081 2 > $T/b.log 2>&1 < /dev/null &
+# the access logs are read by test_smuggling.py, which may run as another user
+# (the server creates new log files 0640; an existing file keeps its mode)
+: > $T/a_access.log; : > $T/b_access.log; chmod 644 $T/a_access.log $T/b_access.log
+setsid ./server_t --bind=127.0.0.1 --trust-proxy=127.0.0.1,10.0.0.0/8 --keepalive=6000 --access-log=$T/a_access.log 8080 2 > $T/a.log 2>&1 < /dev/null &
+setsid ./server_t --bind=127.0.0.1 --proxy-protocol --access-log=$T/b_access.log 8081 2 > $T/b.log 2>&1 < /dev/null &
 setsid ./server_t 8082 1 > $T/c.log 2>&1 < /dev/null &
 # nginx: port 8443, test cert, upstream idle 4s (< server's 6s), and a short
 # proxy_read_timeout to prove that pings/keepalives beat it.

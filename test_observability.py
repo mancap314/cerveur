@@ -133,15 +133,16 @@ with Server("--max-conns-per-ip=1") as srv:
         except OSError: pass
     ls = lines(srv.errors, wait=0.3)
     recs = [json.loads(l) for l in ls]
+    # (counted per second: a burst that straddles a second gets up to 10 on each side)
     check("limit events are logged, rate-limited (at most 10 a second per message)",
-          1 <= len(recs) <= 10 and all(r["level"] == "info" and "per_ip" in r["msg"] for r in recs), ls)
+          1 <= len(recs) <= 20 and all(r["level"] == "info" and "per_ip" in r["msg"] for r in recs), ls)
     time.sleep(1.1)
     try:
         s = socket.create_connection(("127.0.0.1", srv.port)); s.recv(10); s.close()
     except OSError: pass
     recs = [json.loads(l) for l in lines(srv.errors, wait=0.3)]
-    check("... and the next line says how many were suppressed", recs and recs[-1].get("suppressed_before", 0) > 0,
-          recs[-1:] if recs else recs)
+    check("... and a later line says how many were suppressed",
+          sum(r.get("suppressed_before", 0) for r in recs) >= 50 - len(recs) - 1, recs[-3:] if recs else recs)
     held.close()
     _, m = srv.metrics()
     check("refusals appear in the metrics", m.get('cerveur_limit_events_total{event="refused_per_ip"}', 0) >= 50, m.get('cerveur_limit_events_total{event="refused_per_ip"}'))

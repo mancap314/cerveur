@@ -436,17 +436,25 @@ static void hb_put(head_buf* b, const char* s, size_t len) {
 }
 #define hb_lit(b, lit) hb_put(b, lit, sizeof lit - 1)
 static void hb_str(head_buf* b, const char* s) { hb_put(b, s, strlen(s)); }
-/* A header value from a handler (the content type): copied as it is checked
-   (one pass instead of strlen, then memcpy). False if it holds a control
-   character other than tab: a CR or LF would end the header or the head. */
+/* A header value from a handler (the content type). False if it holds a
+   control character other than tab: a CR or LF would end the header or the
+   head. Checked 8 bytes at a time (a byte below 0x20 sets its top bit in
+   (w - 0x20..) & ~w, and DEL in the same test on w ^ 0x7F..); only a word
+   that may hold one is checked byte by byte (tab is allowed). */
 static bool hb_value(head_buf* b, const char* s) {
-    char* p = b->p + b->n;
-    size_t room = b->cap - b->n, i = 0;
-    for (unsigned char ch; (ch = (unsigned char)s[i]); ++i) {
-        if (__builtin_expect(ch < 0x20 || ch == 0x7F, 0) && ch != '\t') return false;
-        if (i < room) p[i] = (char)ch;
+    size_t n = strlen(s), i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, s + i, 8);
+        uint64_t del = w ^ 0x7F7F7F7F7F7F7F7Full;                /* (DEL bytes become 0) */
+        if (__builtin_expect((((w - 0x2020202020202020ull) & ~w) | ((del - 0x0101010101010101ull) & ~del))
+                             & 0x8080808080808080ull, 0)) break;
     }
-    b->n += i < room ? i : room;
+    for (; i < n; ++i) {
+        unsigned char ch = (unsigned char)s[i];
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return false;
+    }
+    hb_put(b, s, n);
     return true;
 }
 static void hb_uint(head_buf* b, uint64_t v) {

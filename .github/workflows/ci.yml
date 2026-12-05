@@ -58,6 +58,11 @@ jobs:
           - name: tsan
             flags: -fsanitize=thread
             options: TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1
+          - name: msan
+            # uninitialized reads (conn_new and ctx_acquire leave buffers
+            # uninitialized on purpose: this checks nothing reads them first)
+            flags: -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer
+            options: MSAN_OPTIONS=halt_on_error=1
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -136,6 +141,7 @@ jobs:
           grep -q "no such user" e2.log
       - name: The systemd unit starts, serves, reloads and stops
         run: |
+          trap 'sudo systemctl status cerveur --no-pager || true; sudo journalctl -u cerveur --no-pager | tail -40' ERR
           sudo install -m 755 server /usr/local/bin/cerveur
           sudo install -m 644 deploy/cerveur.service /etc/systemd/system/
           sudo systemctl daemon-reload
@@ -149,6 +155,36 @@ jobs:
           sudo systemctl stop cerveur
           systemd-analyze security cerveur.service | tail -1
           sudo journalctl -u cerveur --no-pager | tail -20
+
+  static-analysis:
+    name: Static analysis (clang-tidy, clang analyzer)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          sudo apt-get update -q && sudo apt-get install -y -q clang-tidy clang-tools
+          clang-tidy --version | head -2
+      - name: clang-tidy (bugprone, CERT, analyzer checks; .clang-tidy)
+        run: |
+          for def in "" "-DSERVER_NO_MAIN" "-DIO_STATS"; do
+            echo "=== server.c $def"
+            clang-tidy server.c -- -std=gnu11 -pthread -Illhttp/include $def 2>&1 | tee -a tidy.log
+          done
+          grep -E "(warning|error):" tidy.log | sort -u > findings.txt || true
+          echo "--- $(wc -l < findings.txt) finding(s)"; cat findings.txt
+          test ! -s findings.txt
+      - name: clang static analyzer (scan-build)
+        if: always()
+        run: |
+          scan-build --status-bugs -o scan-report --exclude llhttp --exclude stc               clang -std=gnu11 -O1 -pthread -Illhttp/include -c server.c -o /dev/null
+      - name: Keep the analyzer's report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-build-report
+          path: scan-report
 
   perf-gate:
     # Instructions and system calls per request, compared with bench/reference.json
@@ -216,7 +252,8 @@ jobs:
           git worktree add -q /tmp/ref FETCH_HEAD
           cp -r stc llhttp /tmp/ref/
           (cd /tmp/ref && gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP)
-          python3 bench/gate.py --server ./server --profile --reference /tmp/no-reference.json --port 18310 || true
+          python3 bench/gate.py --server ./server --profile --annotate src/http.c --annotate src/connection.c \
+              --scenarios keepalive --reference /tmp/no-reference.json --port 18310 || true
           python3 bench/gate.py --server /tmp/ref/server --profile --reference /tmp/no-reference.json --port 18320 || true
 
   axum:

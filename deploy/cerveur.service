@@ -63,6 +63,8 @@ MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# (cerveur's --seccomp installs its own, narrower filter on top of this one)
+SystemCallFilter=seccomp
 SystemCallFilter=~@privileged
 SystemCallErrorNumber=EPERM
 

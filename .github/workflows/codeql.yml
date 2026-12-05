@@ -1,0 +1,36 @@
+name: CodeQL
+
+# GitHub's code scanning for C: results in the Security tab (code scanning
+# alerts). Weekly as well, since new queries arrive without code changes.
+on:
+  push:
+    branches: [main, production-readiness]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: CodeQL (C)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencies
+        run: deploy/fetch_deps.sh
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+      - name: Build (the server and the library)
+        run: |
+          gcc -std=gnu11 -O1 -pthread -Illhttp/include -c server.c -o server.o
+          gcc -std=gnu11 -O1 -pthread -Illhttp/include -DSERVER_NO_MAIN -c server.c -o lib.o
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: c-cpp

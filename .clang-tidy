@@ -1,0 +1,22 @@
+# clang-tidy for cerveur's own code (CI job "Static analysis"). The server is
+# one translation unit (server.c includes src/*.c), so the src/ files count as
+# headers: HeaderFilterRegex limits the report to them, not llhttp or STC.
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-reserved-identifier,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-macro-parentheses,
+  -bugprone-switch-missing-default-case,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cert-err33-c,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -clang-analyzer-optin.performance.Padding
+HeaderFilterRegex: '(src/|server\.h)'
+FormatStyle: none

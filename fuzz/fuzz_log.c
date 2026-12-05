@@ -54,6 +54,15 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     lo_esc(&o, (const char*)data, size, max, json);
     if (o.n - 1 > max) abort();                          /* past the limit */
     fz_check_output(buf + 1, o.n - 1, json);
+    if (size >= 16) {                                    /* ip_text agrees with ip_to_str */
+        ipaddr a;
+        memcpy(a.b, data, 16);
+        if (data[0] & 1) { memset(a.b, 0, 10); a.b[10] = a.b[11] = 0xFF; }   /* an IPv4 one */
+        char t1[INET6_ADDRSTRLEN], t2[INET6_ADDRSTRLEN];
+        size_t n1 = ip_text(&a, t1);
+        ip_to_str(&a, t2, sizeof t2);
+        if (n1 != strlen(t1) || strcmp(t1, t2) != 0) abort();
+    }
     return 0;
 }
 

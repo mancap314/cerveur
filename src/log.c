@@ -529,6 +529,26 @@ static void log_access(struct conn* c, http_ctx* x, int outcome, int64_t dur_us)
 
 static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache* ic);
 
+/* An address as text (INET6_ADDRSTRLEN bytes of room): IPv4 by hand, which
+   is several times cheaper than inet_ntop; IPv6 through ip_to_str. Returns
+   the length. (fuzz_log checks it against ip_to_str.) */
+static size_t ip_text(const ipaddr* a, char* out) {
+    if (!ip_is_v4(a)) {
+        ip_to_str(a, out, INET6_ADDRSTRLEN);
+        return strlen(out);
+    }
+    char* q = out;
+    for (int i = 12; i < 16; ++i) {
+        unsigned b = a->b[i];
+        if (b >= 100) { *q++ = (char)('0' + b / 100); b %= 100; *q++ = (char)('0' + b / 10); }
+        else if (b >= 10) *q++ = (char)('0' + b / 10);
+        *q++ = (char)('0' + b % 10);
+        if (i < 15) *q++ = '.';
+    }
+    *q = 0;
+    return (size_t)(q - out);
+}
+
 /* The writer thread: the records of a handed-over buffer, as lines. */
 static void alog_write_records(const char* p, size_t n) {
     static char out[LOG_BUF + LOG_LINE_MAX];    /* (one writer at a time) */
@@ -552,9 +572,15 @@ static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache
     const char* outcome = rec->outcome < NOUTCOMES ? outcome_names[rec->outcome] : "?";
     const char* method = rec->method == 255 ? "" : llhttp_method_name((llhttp_method_t)rec->method);
     size_t method_len = strlen(method);
-    char client[INET6_ADDRSTRLEN];
-    ip_to_str(&rec->client, client, sizeof client);
-    size_t client_len = strlen(client);
+    /* The client's address as text: the same as the last line's (usually),
+       IPv4 by hand, IPv6 through inet_ntop. (One writer at a time.) */
+    static ipaddr last;
+    static char client[INET6_ADDRSTRLEN];
+    static size_t client_len;
+    if (!client_len || memcmp(&last, &rec->client, sizeof last) != 0) {
+        last = rec->client;
+        client_len = ip_text(&last, client);
+    }
     if (g_cfg.log_format == HTTP_LOG_JSON) {
         lo_lit(o, "{\"ts\":\""); lo_ts_ms(o, rec->wall_ms, ic);
         lo_lit(o, "\",\"reactor\":"); lo_uint(o, rec->reactor);

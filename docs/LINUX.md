@@ -84,6 +84,10 @@ new terminal) for steps 5 to 9.
 
 The same as CI: warnings are errors in the server's own code.
 
+Run the commands of this guide in bash. In zsh, `$LLHTTP` isn't split
+into three file names (gcc then reports `No such file or directory`);
+write `$=LLHTTP` there instead.
+
 ```sh
 LLHTTP="llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c"
 gcc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Werror \
@@ -321,6 +325,34 @@ srv.kill()
 EOF
 done 2>&1 | tee -a bench-axum.txt
 ```
+
+Then two checks on `newconn` and `echo`. With oha on 2 CPUs, oha is what
+limits these two scenarios: it is 98% busy while the server isn't. Their
+p99 then measures how long oha's threads wait for a CPU (16–20 ms), not
+the server. The first loop compares `--defer-accept` with the default (a
+small wrapper passes the option, since `bench.py` starts the server
+itself). The second gives oha 4 CPUs:
+
+```sh
+printf '#!/bin/sh\nexec "%s/server" --defer-accept "$@"\n' "$PWD" > server-defer
+chmod +x server-defer
+for round in 1 2 3; do
+  for build in ./server ./server-defer; do
+    echo "== round $round: $build"
+    python3 bench.py --oha ./oha --server "$build" --only newconn
+  done
+done 2>&1 | tee -a bench-axum.txt
+for round in 1 2; do
+  for build in ./server bench/axum/target/release/cerveur-axum-bench ./server-defer; do
+    echo "== round $round, oha on 4 CPUs: $build"
+    python3 bench.py --oha ./oha --server "$build" --only newconn,echo --client-cpus 2,3,6,7
+  done
+done 2>&1 | tee -a bench-axum.txt
+```
+
+About 6 minutes. On a 4-core, 8-thread CPU, CPUs 6 and 7 are usually the
+second threads of cores 2 and 3. Check with `lscpu -e`: none of oha's
+CPUs may share a core with CPU 0 or 1, where the server runs.
 
 Send `bench-axum.txt` back as in step 10.
 

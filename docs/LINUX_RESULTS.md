@@ -3,13 +3,14 @@
 Results of running every step of [LINUX.md](LINUX.md) on a Linux machine.
 Steps 1 to 8 ran on 2026-12-04. Step 9 (the benchmark) ran on 2026-12-05
 with the `performance` CPU governor. Step 11 (the comparison with Axum) ran
-on 2026-12-05 too, with the `powersave` governor. Both ran on a laptop, not
+on 2026-12-05 too, with the `powersave` governor, and again later that day
+after the stream and echo work (see [the second run](#11-second-run-after-the-stream-echo-and-newconn-work)). Both ran on a laptop, not
 a dedicated machine (see [step 9](#9-the-linux-benchmark)).
 
 | | |
 |---|---|
 | Date | 2026-12-04 (steps 1 to 8), 2026-12-05 (steps 9 and 11) |
-| Commit | `19bf55c` (steps 1 to 9), `f385b70` (step 11), branch `production-readiness` |
+| Commit | `19bf55c` (steps 1 to 9), `f385b70` (step 11), `3ec61c5` (step 11, second run), branch `production-readiness` |
 | OS | Debian 12 (bookworm), kernel 6.1.0-40-amd64, x86_64, bare metal |
 | CPU | Intel Core i5-10300H (4 cores / 8 threads, max 2.5 GHz), 15 GiB RAM |
 | Compilers | gcc 12.2.0, clang 14.0.6 |
@@ -28,7 +29,7 @@ a dedicated machine (see [step 9](#9-the-linux-benchmark)).
 | 7. Behind nginx, Caddy, HAProxy | ✅ 45 passed, 0 failed |
 | 8. Performance gate | ✅ instructions 1 to 4% below the reference, syscalls equal |
 | 9. Linux benchmark | ✅ `errors=0` everywhere. Against 0.1.0: same throughput and CPU per request, within 1.5% |
-| 11. Against Axum | ✅ `errors=0` everywhere. cerveur is ahead on hello and newconn and behind on stream (−24%) and echo (−20%); new items in docs/PLAN.md |
+| 11. Against Axum | ✅ `errors=0` everywhere. First run: cerveur ahead on hello and newconn, behind on stream (−24%) and echo (−20%). Second run, after the fixes: stream −3%, echo −2%; with oha on 4 CPUs, cerveur is ahead on echo (+9 to +12%) and newconn (+5%). The newconn and echo p99 tails come from oha running out of CPU, not from the server |
 
 ## Deviations from LINUX.md
 
@@ -309,6 +310,9 @@ Here cerveur is about 11 times faster.
 
 ### What this shows
 
+(The stream, echo and newconn findings below were followed up: see the
+[second run](#11-second-run-after-the-stream-echo-and-newconn-work).)
+
 - **hello and newconn:** cerveur handles 10–13% more requests per second
   on hello, with half the latency. On newconn both servers handle the same
   number. On both, cerveur uses a third less CPU per request, mostly user
@@ -328,3 +332,138 @@ comparison server" is now checked, with the summary table. Three new open
 items follow it: close the stream gap (profile the user time with callgrind
 first), close the echo gap and fix its p99 (look at how the body is read and
 written back), and look at the newconn p99 on the accept path.
+
+## 11, second run: after the stream, echo and newconn work
+
+Run on 2026-12-05 at commit `3ec61c5`, again with the `powersave` governor
+(`sudo` still needs a password), on the same laptop and with the same
+`bench/axum` binary. Three alternating rounds as in step 11, with a third
+build in each round: cerveur with `--defer-accept`, on `newconn` only
+(through a wrapper script, as LINUX.md now shows). All runs had
+`errors=0`. The one-chunk-per-line variant wasn't run again: nothing in
+that path changed.
+
+### Throughput and CPU per request
+
+Medians of the three rounds, as in the first run (oha on CPUs 2 and 3).
+The first run's numbers are in brackets.
+
+| Scenario | rps, cerveur | rps, Axum | Axum vs cerveur | CPU µs/req, cerveur | CPU µs/req, Axum | Axum vs cerveur |
+|---|---|---|---|---|---|---|
+| hello | 200,610 | 178,947 | −10.8% (−10.5%) | 7.28 | 11.09 | +52% |
+| newconn | 32,512 | 33,002 | +1.5% (+0.9%) | 29.16 | 47.43 | +63% |
+| newconn, `--defer-accept` | 33,003 | | | 26.89 | | |
+| stream | 19,490 (15,394) | 20,136 | +3.3% (+30.8%) | 102.68 (129.84) | 99.11 | −3% (−24%) |
+| echo | 53,942 (44,095) | 55,030 | +2.0% (+25.0%) | 33.22 (43.05) | 35.68 | +7% (−17%) |
+
+Axum's throughput against cerveur's, per round:
+
+| Scenario | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|
+| hello | −9.2% | −11.0% | −11.3% |
+| newconn | +4.0% | +1.4% | +2.1% |
+| stream | +5.1% | +3.1% | +3.5% |
+| echo | +2.2% | +1.1% | +2.3% |
+
+Latencies (range over the three rounds):
+
+| Scenario | p50 ms, cerveur | p50 ms, Axum | p99 ms, cerveur | p99 ms, Axum |
+|---|---|---|---|---|
+| hello | 0.16–0.17 | 0.29–0.35 | 0.31–0.48 | 0.59–0.63 |
+| newconn | 0.49 | 0.48 | 19.58–20.50 | 16.70–16.72 |
+| newconn, `--defer-accept` | 0.48 | | 16.74–20.50 | |
+| stream | 0.91 | 0.78–0.79 | 1.84–1.88 | 1.26–1.27 |
+| echo | 0.15 | 0.15–0.16 | 2.67–4.48 | 0.52–0.99 |
+
+Split of the CPU time (medians, µs per request, user / kernel):
+
+| Scenario | cerveur | Axum |
+|---|---|---|
+| hello | 1.83 / 5.45 | 5.02 / 6.07 |
+| newconn | 5.71 / 23.45 | 19.25 / 28.18 |
+| newconn, `--defer-accept` | 5.41 / 21.48 | |
+| stream | 95.82 / 6.86 | 89.20 / 9.91 |
+| echo | 7.67 / 25.55 | 8.92 / 26.76 |
+
+### Where the newconn and echo tails come from
+
+On both scenarios the load generator, not the server, is the limit. oha
+runs 9 threads (4 of them Tokio workers) on its 2 CPUs and keeps them 98%
+busy, while cerveur's CPUs are 46% busy on newconn and 86–88% on echo.
+Requests then wait for one of oha's threads to get a CPU again. This
+shows up in four ways:
+
+- **The TCP counters are clean.** Over one 5 s newconn run (155,680
+  connections, `nstat`): 35 retransmitted segments, no listen-queue
+  overflow, no SYN cookies. TIME_WAIT is on the server side (14,073
+  sockets, 30 on the client side), so the client doesn't run out of
+  ports. A lost packet would also cost at least 200 ms, not 20.
+- **oha stalls on its own.** oha's `DNSLookup` time (parsing the literal
+  `127.0.0.1`, no network involved) peaked at 32 ms in that run.
+- **p99 lands on the same values.** The newconn p99 is 16.7 or 20.5 ms
+  from run to run, for both servers. A slow server would spread the
+  values out. Waits for the CPU scheduler between oversubscribed threads
+  would give values like these. (This last step is inferred: tracing the
+  scheduler needs root.)
+- **The tails go away when oha has spare CPU** (5 s runs, oha run
+  directly, cerveur on CPUs 0 and 1):
+
+| oha setup | newconn rps | newconn p99 | echo rps | echo p99 | oha CPU busy (echo) |
+|---|---|---|---|---|---|
+| CPUs 2,3, as in step 11 | 31,379 | 16.79 ms | 50,342 | 4.94 ms | 98% |
+| CPUs 2,3,6,7 | 42,883 | 1.11 ms | 56,916 | 0.77 ms | 87% |
+| CPUs 2,3, fewer connections (newconn 8, echo 4) | 29,064 | 1.37 ms | 41,449 | 0.17 ms | 95% |
+| CPUs 2,3, rate-limited (newconn 15,000/s, echo 40,000/s) | 14,994 | 1.52 ms | 39,954 | 0.85–0.87 ms | 75% |
+
+CPUs 6 and 7 are the second threads of cores 2 and 3 (`lscpu -e`), so
+the server's cores stay its own.
+
+On echo at the same fixed rate (oha not saturated), cerveur's tail is the
+same as Axum's or lower, with less CPU:
+
+| echo, 16 connections, oha on CPUs 2,3 | p99 ms, cerveur | p99 ms, Axum | server CPU busy, cerveur | server CPU busy, Axum |
+|---|---|---|---|---|
+| 30,000 requests/s | 0.87–1.04 | 1.50–1.57 | 52–54% | 68–69% |
+| 40,000 requests/s | 0.85–0.87 | 0.90–1.02 | 68% | 76% |
+
+When oha is saturated, cerveur's echo latencies spread more than Axum's
+(p50 0.15 against 0.27 ms, p99 4.9 against 2.0 ms) because cerveur is
+not the bottleneck: requests queue in oha instead. Axum's CPUs are
+96–97% busy there, so it sets the pace and requests queue in the server.
+The two reactors split the load evenly (in four echo runs, 68,892 /
+83,315 requests at worst, with 7 to 10 connection migrations per run), so an
+unbalanced `SO_REUSEPORT` spread isn't the cause.
+
+### With oha on 4 CPUs
+
+The second loop that LINUX.md step 11 now has: `bench.py --only newconn,echo
+--client-cpus 2,3,6,7`, two alternating rounds (echo was measured with
+oha run directly, in the table above; this loop measured newconn):
+
+| Server | newconn rps | newconn p99 ms | CPU µs/req (user + kernel) |
+|---|---|---|---|
+| cerveur | 42,804–42,941 | 1.12–1.14 | 28.2–28.4 |
+| cerveur, `--defer-accept` | 42,855–43,085 | 1.11–1.12 | 26.7–27.6 |
+| Axum | 40,318–40,919 | 1.52–1.63 | 42.6–42.7 |
+
+Echo, oha run directly with 16 connections on CPUs 2,3,6,7, two runs per
+server: cerveur 55,800–57,341 requests/s, p99 0.69–0.80 ms; Axum
+51,100–51,245 requests/s, p99 0.68–0.69 ms.
+
+Even with 4 CPUs oha remains the limit on newconn (cerveur's CPUs are
+56–60% busy), so those numbers are a lower bound for both servers.
+
+### What this shows
+
+- **stream:** confirmed. The gap went from 31% to 3% (user time 122 → 96
+  µs per request against Axum's 89). p99 is still higher (1.84–1.88 against
+  1.26 ms).
+- **echo:** throughput confirmed (from 25% behind to 2% behind with oha
+  on 2 CPUs, 9–12% ahead with oha on 4). Kernel time per request went from
+  34.8 to 25.6 µs, now below Axum's 26.8. The remaining p99 tail in the
+  standard run comes from oha (see above), not from the server.
+- **newconn:** the 20 ms p99 is oha's, for both servers. With oha on 4
+  CPUs, cerveur does 5% more connections per second than Axum, with a p99
+  of 1.1 against 1.5–1.6 ms and a third less CPU per connection.
+- **`--defer-accept`:** 8% less kernel time per connection (21.5 against
+  23.5 µs), throughput 0–1.5% higher, the same latency.

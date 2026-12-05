@@ -67,8 +67,10 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       and the formatter skips empty padding and writes decimals two digits
       at a time. CI load test, against Axum: 39,500–40,000 against
       38,800–39,300 requests/s (it was −24% to −31%). p99 is still higher
-      (0.9–1.1 against 0.63 ms). To confirm on the Linux laptop (LINUX.md
-      step 11).*
+      (0.9–1.1 against 0.63 ms). Confirmed on the Linux laptop (step 11,
+      second run): 19,490 against 20,136 requests/s (−3%, it was −31%),
+      96 against 89 µs of user time per request; p99 1.84–1.88 against
+      1.26 ms.*
 - [x] `echo`: close the 25% gap to Axum and fix its tail. cerveur's p99 is
       3–3.8 ms against Axum's 0.5–0.6 ms, and it spends ~35 µs per request in
       the kernel against ~27: look at how the body is read and written back
@@ -78,9 +80,15 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       while more body is already buffered, and a streamed response that
       keeps filling its buffer gets a 128 KB one (as the input buffer grows):
       1 `send` per echo. CI load test: 77,000–79,500 against Axum's
-      78,500–78,700 requests/s, p99 0.28–0.37 against 0.30 ms. To confirm on
-      the Linux laptop.*
-- [ ] `newconn`: same rps and 36% less CPU than Axum, but a p99 of 20.5 ms
+      78,500–78,700 requests/s, p99 0.28–0.37 against 0.30 ms. On the Linux
+      laptop (step 11, second run): 53,942 against 55,030 requests/s (−2%,
+      it was −25%), 25.6 against 26.8 µs of kernel time per request. Its p99
+      (2.7–4.5 ms against 0.5–1.0) comes from oha, not the server: oha's 2
+      CPUs are 98% busy. With oha on 4 CPUs cerveur does 55,800–57,300
+      against 51,100–51,600 requests/s, p99 0.69–0.80 against 0.68–0.69 ms;
+      at a fixed 30,000 or 40,000 requests/s its p99 is the same as Axum's
+      or lower (0.85–1.04 against 0.90–1.57 ms).*
+- [x] `newconn`: same rps and 36% less CPU than Axum, but a p99 of 20.5 ms
       against 16.7 ms. Check the accept path (backlog, how many connections
       a reactor accepts per wakeup, `SO_REUSEPORT` spread). *Not reproduced
       in CI: on one runner cerveur was ahead (62,500 against 56,000
@@ -89,8 +97,22 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       shared by the reactors with EPOLLEXCLUSIVE instead of SO_REUSEPORT:
       no difference, removed. Added `--defer-accept` (TCP_DEFER_ACCEPT,
       opt-in because a silent client then waits in the kernel): −6.7%
-      instructions and one system call less per connection. Next: measure
-      on the laptop with and without `--defer-accept`.*
+      instructions and one system call less per connection. On the laptop
+      (step 11, second run) the 20 ms tail turned out to be oha's, for both
+      servers: oha keeps its 2 CPUs 98% busy (cerveur's are 46% busy), its
+      own lookup of `127.0.0.1` takes up to 32 ms, the TCP counters are
+      clean (35 retransmits in 155,680 connections, no listen overflow), and
+      p99 lands on the same 16.7 or 20.5 ms run after run. With oha on 4
+      CPUs: cerveur 42,800–42,900 against Axum's 40,300–40,900 connections/s,
+      p99 1.1 against 1.5–1.6 ms, 28 against 43 µs of CPU per connection.
+      `--defer-accept`: 8% less kernel time per connection, the same
+      latency.*
+- [ ] `bench.py`: with oha on 2 CPUs, `newconn` and `echo` measure oha, not
+      the server (step 11, second run, in docs/LINUX_RESULTS.md). Give the
+      client more CPUs for these two (e.g. `--client-cpus 2,3,6,7` on a
+      4-core machine, as LINUX.md step 11 now does), or report the client's
+      CPU use next to the server's so a saturated client shows. Changing
+      the default makes new results incomparable with the saved baselines.
 - [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
       (The laptop was busy: p99 latencies of 33 ms show the noise.)
 - [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive

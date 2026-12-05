@@ -21,52 +21,60 @@ Size: **S** = days, **M** = 1–3 weeks, **L** = more than a month.
 
 llhttp handles most of this, but nothing proves our use of it is safe.
 
-- [ ] A test suite of known smuggling cases: `Content-Length` together with
+- [x] A test suite of known smuggling cases: `Content-Length` together with
       `Transfer-Encoding`, duplicate or conflicting `Content-Length`,
       `Transfer-Encoding: chunked` not last, obs-fold, bare `LF`, spaces
       before the colon, invalid chunk sizes, `NUL` in headers, oversized
-      chunk extensions.
-- [ ] Run each case against cerveur alone and behind each proxy config
+      chunk extensions. `smuggling_cases.py`, `test_smuggling.py`: 36 cases,
+      plus Host and chunk extension checks added to the server.
+- [x] Run each case against cerveur alone and behind each proxy config
       (nginx, Caddy, HAProxy, as `test_proxy.py` does) and check that
       the proxy and the server agree on where every request ends.
-- [ ] Check that llhttp's lenient flags all stay off, and assert it at
+      `test_smuggling.py --stack`, in the CI proxy job.
+- [x] Check that llhttp's lenient flags all stay off, and assert it at
       startup.
-- [ ] Add the cases to the fuzz corpus of `fuzz/fuzz_http.c`.
+- [x] Add the cases to the fuzz corpus of `fuzz/fuzz_http.c`.
 
 ### S2. Security policy and threat model (S)
 
-- [ ] `SECURITY.md`: supported versions, how to report a vulnerability
+- [x] `SECURITY.md`: supported versions, how to report a vulnerability
       privately (GitHub private advisories), what to expect after a report.
-- [ ] `docs/THREAT_MODEL.md`: what the server defends against (malformed
+- [x] `docs/THREAT_MODEL.md`: what the server defends against (malformed
       input, resource exhaustion, spoofed client addresses) and what it
       leaves to the proxy or the application (TLS, auth, DDoS at the network
       level), with every limit and its default.
 
 ### S3. Continuous fuzzing (S)
 
-- [ ] Apply to OSS-Fuzz, or run a nightly CI job with longer runs (1 hour
+- [x] Apply to OSS-Fuzz, or run a nightly CI job with longer runs (1 hour
       per target) that keeps its corpus between runs.
-- [ ] Coverage report of the fuzz targets; add targets for whatever untrusted
-      input they don't reach (query decoding, cookies and forms from §D1,
-      multipart, static file paths from §F1).
+      `.github/workflows/fuzz-nightly.yml`, with a dictionary per target;
+      the corpus is minimised and kept in the Actions cache.
+- [x] Coverage report of the fuzz targets (the nightly job's summary and an
+      HTML report).
+- [ ] Add targets for whatever untrusted input they don't reach (cookies and
+      forms from §D1, multipart, static file paths from §F1, when they exist).
 
 ### S4. Hardening the build and the process (S)
 
-- [ ] Hardened build flags documented and used in CI release builds:
+- [x] Hardened build flags documented and used in CI release builds:
       `-D_FORTIFY_SOURCE=3`, `-fstack-protector-strong`, `-fPIE -pie`,
       `-Wl,-z,relro,-z,now`, `-fcf-protection` (and the MinGW equivalents:
-      `--dynamicbase`, `--nxcompat`, `--high-entropy-va`).
-- [ ] Linux: optional `--user`/`--group` to drop privileges after binding
+      `--dynamicbase`, `--nxcompat`, `--high-entropy-va`). On by default in
+      CMake and Meson; about one instruction per request.
+- [x] Linux: optional `--user`/`--group` to drop privileges after binding
       (for port 80 without a proxy), `PR_SET_NO_NEW_PRIVS`, and an optional
       seccomp filter allowing only the system calls the server uses.
-- [ ] Example systemd unit with sandboxing (`ProtectSystem=strict`,
+      `src/sandbox.c`; tested in CI as root with `--user=nobody --seccomp`.
+- [x] Example systemd unit with sandboxing (`ProtectSystem=strict`,
       `NoNewPrivileges`, `PrivateTmp`, `RestrictAddressFamilies`, ...).
+      `deploy/cerveur.service`, started and reloaded in CI.
 
 ### S5. Static analysis in CI (S)
 
-- [ ] clang-tidy (security and bugprone checks) and `scan-build` on every
+- [x] clang-tidy (security and bugprone checks) and `scan-build` on every
       push; CodeQL for C on GitHub.
-- [ ] MSan job (uninitialized reads; useful because `conn_new` and
+- [x] MSan job (uninitialized reads; useful because `conn_new` and
       `ctx_acquire` deliberately leave buffers uninitialized).
 
 ### S6. Request ID and trace propagation (S)
@@ -327,20 +335,23 @@ get a bug with this library.
 
 ### O1. Build systems and distribution (M)
 
-- [ ] CMake (also used by vcpkg and Conan) and Meson builds producing a
+- [x] CMake (also used by vcpkg and Conan) and Meson builds producing a
       static and a shared library plus the demo; a pkg-config file;
-      `install` targets.
-- [ ] Pin the dependencies: llhttp and STC versions and checksums in one
+      `install` targets. Checked in CI on Linux and Windows with a program
+      built against the installed library (`deploy/consumer/`).
+- [x] Pin the dependencies: llhttp and STC versions and checksums in one
       file, checked by `deploy/fetch_deps.sh`, and updated on purpose (with
       Dependabot or Renovate watching for new releases). Today they are taken
       from the latest `release` branch and `main`.
-- [ ] Remove `server.exe` and `server_t.exe` from the repository and ignore
+- [x] Remove `server.exe` and `server_t.exe` from the repository and ignore
       them; release binaries come from CI instead.
 
 ### O2. Releases and API stability (S)
 
-- [ ] Release workflow: tagged builds for Linux (x86-64, ARM64) and Windows,
+- [x] Release workflow: tagged builds for Linux (x86-64, ARM64) and Windows,
       checksums, signed with Sigstore or minisign, SBOM.
+      `.github/workflows/release.yml`: cosign bundle for `SHA256SUMS`, build
+      provenance attestations, SPDX SBOM.
 - [ ] An API stability promise from 1.0: what may change in minor versions,
       `size` fields in public structs (as `http_server_config` has),
       deprecation warnings for one minor version before removal.

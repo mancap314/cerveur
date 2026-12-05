@@ -119,6 +119,35 @@ or by hand (the versions are in that script):
     gcc -std=gnu11 -O3 -Wall -pthread -Illhttp/include -o server.exe server.c \
         llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c -lws2_32
 
+**CMake or Meson** build the library (static and shared), the demo
+(`cerveur-demo`), and install them with the header, a CMake package and a
+pkg-config file:
+
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build && cmake --install build --prefix /usr/local
+
+    meson setup mbuild --buildtype=release && meson install -C mbuild
+
+Options: `CERVEUR_SHARED`, `CERVEUR_STATIC`, `CERVEUR_DEMO` and
+`CERVEUR_HARDENING` (all on; Meson: `shared`, `static`, `demo`, `hardening`).
+A program then uses it through either:
+
+    find_package(cerveur 0.2 REQUIRED)                  # CMake
+    target_link_libraries(app PRIVATE cerveur::cerveur)
+
+    cc app.c $(pkg-config --cflags --libs cerveur)      # anything else
+
+with `#include <cerveur/server.h>` ([deploy/consumer/](deploy/consumer/) is a
+complete example).
+
+**Hardened build.** `CERVEUR_HARDENING` (and the release builds) add
+`-D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection
+-fcf-protection` and PIE with full RELRO and a non-executable stack
+(`-Wl,-z,relro,-z,now,-z,noexecstack`); with MinGW,
+`-Wl,--dynamicbase,--nxcompat,--high-entropy-va`. Measured in CI, they cost
+about one instruction per request (3,890.8 instead of 3,889.9), so there is
+no reason to leave them out. Add them to the one-line builds above too.
+
 Useful compile-time options:
 
 | Option | Effect |
@@ -151,6 +180,8 @@ Useful compile-time options:
 | `--log-format=json\|text`, `--log-level=LEVEL`, `--log-query`, `--access-log-sample=N` | Log format, error-log level, query strings, sampling. |
 | `--admin=ADDR:PORT`, `--drain-ms=MS` | Admin listener for `/metrics`, `/healthz`, `/readyz`; drain time on shutdown (see [Metrics](#metrics-and-health-checks)). |
 | `--max-connections`, `--rate-limit`, ... | Limits: see [Limits and abuse protection](#limits-and-abuse-protection). |
+| `--user=NAME`, `--group=NAME` | Linux, started as root: drop to this user (and group; default the user's) after binding and opening the logs. |
+| `--seccomp[=on\|log\|off]` | Linux: allow only the system calls the server makes (others fail with `EPERM`; `log` only logs them). |
 | `--print-config` | Print the settings that would be used, and exit. |
 
 Every value is checked at startup: a bad one stops the server with a message
@@ -543,6 +574,34 @@ request (user and kernel) and how busy its cores were. Any server that takes
 `--bind=ADDR port threads` and serves the same endpoints can be measured; with
 a `-DIO_STATS` build it also shows system calls per request.
 
+## Security
+
+- **Reporting a vulnerability:** privately, as described in
+  [SECURITY.md](SECURITY.md).
+- **What the server defends against**, with every limit and its default, and
+  what it leaves to the proxy or the application:
+  [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- **Running it locked down on Linux:** [deploy/cerveur.service](deploy/cerveur.service)
+  is a systemd unit with a dynamic user, a read-only file system, a system
+  call filter and `--seccomp`. Without systemd, start it as root with
+  `--user=www-data --seccomp` to bind port 80, then run as that user with no
+  way back to root. Under `--seccomp`, a handler can't start programs or
+  threads or open sockets of its own (see the threat model).
+
+**Verifying a release.** Every file on a release is listed in `SHA256SUMS`,
+which is signed with Sigstore by the release workflow (no key to trust: the
+signature names the workflow that made it), and each archive has a build
+provenance attestation:
+
+    sha256sum -c SHA256SUMS --ignore-missing
+    cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+        --certificate-identity-regexp '^https://github.com/mancap314/cerveur/.github/workflows/release.yml@refs/tags/v' \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+    gh attestation verify cerveur-0.3.0-linux-x86_64.tar.gz --repo mancap314/cerveur
+
+The release also carries an SPDX SBOM (`cerveur-VERSION.spdx.json`) listing
+the dependencies at their pinned versions.
+
 ## Testing
 
 The test suites run against a running server (they need Python 3 and
@@ -558,6 +617,7 @@ The test suites run against a running server (they need Python 3 and
     python3 test_limits.py ./server    # limits against abuse (starts its own servers)
     python3 test_hooks.py ./server     # hooks, route groups, built-in hooks (starts its own servers)
     python3 test_observability.py ./server   # logs, metrics, health checks (starts its own servers)
+    python3 test_smuggling.py 8080 # request smuggling: 36 malformed or ambiguous requests
 
 `deploy/run_tests.sh` also fails if the server dies, if a sanitizer reports
 anything, or (on Linux) if it doesn't shut down cleanly. On Windows, run it
@@ -568,6 +628,7 @@ The proxy tests use a build with shortened timers and real proxies (Linux):
     ./deploy/build_test_server.sh      # server_t with shortened timers
     ./deploy/start_test_stack.sh       # 3 servers + nginx, Caddy, HAProxy on 8443-8445
     python3 test_proxy.py              # 45 tests
+    python3 test_smuggling.py --stack  # the smuggling cases through each proxy
 
 On Windows, `deploy/build_test_server.sh` works from Git Bash, but
 `start_test_stack.sh` is Linux-only; the proxy-independent parts of
@@ -576,11 +637,12 @@ On Windows, `deploy/build_test_server.sh` works from Git Bash, but
 **Sanitizers.** Build with Clang and `-fsanitize=address,undefined` (or
 `-fsanitize=thread`) and run `deploy/run_tests.sh` on the result.
 
-**Fuzzing.** `fuzz/` has four targets for the code that parses untrusted input:
+**Fuzzing.** `fuzz/` has six targets for the code that handles untrusted input:
 requests (`fuzz_http.c`: parser callbacks, router, bodies, query decoding,
 `X-Forwarded-For`), WebSocket frames (`fuzz_ws.c`), PROXY protocol headers and
-address parsing (`fuzz_proxy.c`), and the formatter checked against the C
-library's `vsnprintf` (`fuzz_fmt.c`). With Clang they build with libFuzzer:
+address parsing (`fuzz_proxy.c`), the formatter checked against the C
+library's `vsnprintf` (`fuzz_fmt.c`), the per-address limits (`fuzz_limits.c`)
+and log escaping (`fuzz_log.c`). With Clang they build with libFuzzer:
 
     clang -g -O1 -fsanitize=fuzzer,address,undefined -Illhttp/include fuzz/fuzz_http.c \
         llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c -pthread -o fuzz_http
@@ -589,27 +651,37 @@ library's `vsnprintf` (`fuzz_fmt.c`). With Clang they build with libFuzzer:
 With any other compiler, add `-DFUZZ_STANDALONE` (and `-lws2_32` on Windows)
 for a simple built-in driver that mutates the targets' example inputs
 (`FUZZ_SECONDS=60 ./fuzz_http`, or `./fuzz_http crash-file` to replay one).
+`--write-seeds DIR` and `--write-dict FILE` give libFuzzer a starting corpus
+and a dictionary.
 
 **Continuous integration.** `.github/workflows/ci.yml` builds and tests on
 Linux (gcc and clang, warnings as errors), runs the suites under
-AddressSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer, fuzzes each
-target for a minute, runs the proxy tests behind real nginx, Caddy and HAProxy,
-and builds and tests on Windows (MinGW-w64).
+AddressSanitizer + UndefinedBehaviorSanitizer, ThreadSanitizer and
+MemorySanitizer, runs clang-tidy and the clang static analyzer, fuzzes each
+target for a minute, runs the proxy and smuggling tests behind real nginx,
+Caddy and HAProxy, tests the hardened build under `--seccomp`, `--user` and
+the systemd unit, checks the CMake and Meson builds with a program built
+against them, gates the instructions per request, and builds and tests on
+Windows (MinGW-w64). `codeql.yml` runs CodeQL; `fuzz-nightly.yml` fuzzes each
+target for an hour every night on a kept corpus and reports coverage;
+`release.yml` builds, signs and publishes a tagged release.
 
 ## Files
 
 | File | Contents |
 |---|---|
 | `server.c` | What you compile: overview, includes and tunable limits; includes the files in `src/` in order. |
-| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `demo.c` (demo routes), `main.c`. Not compiled on their own. |
+| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `sandbox.c` (`--user`, `--seccomp`), `demo.c` (demo routes), `main.c`. Not compiled on their own. |
 | `server.h` | Public API for handlers, and `http_server_config` / `http_server_run()` for library builds. |
 | `example.cpp` | Using the server from C++. |
 | `bench.py` | Benchmark driver (oha-based). |
-| `test_http.py`, `test_ws.py`, `test_ps.py`, `test_proxy.py` | Test suites. |
+| `test_*.py`, `smuggling_cases.py` | Test suites. |
+| `CMakeLists.txt`, `meson.build` | Library builds and install. |
+| `SECURITY.md`, `docs/THREAT_MODEL.md` | Security policy and threat model. |
 | `fuzz/` | Fuzz targets (libFuzzer, or a built-in driver). |
 | `Caddyfile`, `nginx.conf`, `haproxy.cfg` | Reverse-proxy configurations. |
-| `deploy/` | Scripts: fetch the dependencies, run the test suites, test build, local proxy stack. |
-| `.github/workflows/ci.yml` | Continuous integration (GitHub Actions). |
+| `deploy/` | Scripts: fetch the dependencies, run the test suites, test build, local proxy stack; the systemd unit, the pkg-config template, the SBOM generator. |
+| `.github/workflows/` | Continuous integration, CodeQL, nightly fuzzing, releases (GitHub Actions). |
 
 ## License
 

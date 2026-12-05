@@ -58,8 +58,10 @@ cerveur speaks plain HTTP/1.1. The supported setups are:
   to cerveur alone and through nginx, Caddy and HAProxy (in CI, the
   "Behind nginx, Caddy and HAProxy" job), and checks that cerveur never
   answers a request the proxy didn't send as one.
-- **Responses:** headers set by handlers are checked for `CR` and `LF`, so a
-  value taken from a request can't split a response.
+- **Responses:** header names set by handlers must be tokens, and header
+  values and the content type may hold no control character but tab, so a
+  value taken from a request can't split a response; a handler that tries
+  gets a `500` and a `bad-header` log line instead.
 
 ### Resource exhaustion
 
@@ -99,7 +101,9 @@ the total.
   ignored. The list is read from right to left, skipping trusted hops, so a
   client can't insert an address that the proxy then appends to.
 - A PROXY protocol header (v1 or v2) is accepted only with `--proxy-protocol`
-  and only from trusted peers; a malformed one closes the connection.
+  and only from trusted peers; a malformed one closes the connection. A v1
+  line must follow the specification exactly (six fields one space apart,
+  ports 0 to 65535, addresses matching `TCP4` or `TCP6`).
 - With `X-Forwarded-For` the address is known per request, so connections per
   address can only be limited with the PROXY protocol; the proxy should
   limit connections itself.
@@ -115,9 +119,36 @@ The server is C. What keeps that in check:
   router and handlers (`fuzz_http`), WebSocket frames (`fuzz_ws`), PROXY
   headers (`fuzz_proxy`), the response formatter (`fuzz_fmt`), the
   per-address limits (`fuzz_limits`) and log escaping (`fuzz_log`).
-- The whole test suite under AddressSanitizer, UndefinedBehaviorSanitizer and
-  ThreadSanitizer on every push.
+- A nightly fuzzing run of an hour per target, on a corpus kept and
+  minimised from night to night, with a coverage report of what the corpora
+  reach in `src/` (`.github/workflows/fuzz-nightly.yml`).
+- The whole test suite under AddressSanitizer, UndefinedBehaviorSanitizer,
+  ThreadSanitizer and MemorySanitizer on every push.
+- Static analysis on every push: clang-tidy (bugprone, CERT and clang
+  analyzer checks; any finding fails the build), the clang static analyzer
+  (`scan-build`) and CodeQL (security-extended queries).
 - Warnings are errors in the server's own code, with gcc and clang.
+
+### The process
+
+- **Hardened build:** the release builds and the CMake and Meson builds (on
+  by default) use `-D_FORTIFY_SOURCE=3`, `-fstack-protector-strong`,
+  `-fstack-clash-protection`, `-fcf-protection`, PIE and full RELRO
+  (`-z relro -z now`, non-executable stack); with MinGW, ASLR with high
+  entropy and DEP. CI checks the result with `readelf`, and measures what it
+  costs per request.
+- **Privileges (Linux):** started as root to bind port 80, `--user=NAME`
+  (and `--group`) drops to that user after binding and opening the logs,
+  checks that root can't be regained, and sets `PR_SET_NO_NEW_PRIVS`.
+- **System calls (Linux):** `--seccomp` installs a filter, on every thread,
+  that allows only the system calls the server makes; any other fails with
+  `EPERM` (`--seccomp=log` only logs it, to find what a handler needs). It
+  limits what an attacker can do with a bug in the server or a handler: no
+  new programs, threads, sockets or outgoing connections. (So a handler that
+  connects to a database can't run under it yet.)
+- **systemd:** `deploy/cerveur.service` runs it with a dynamic user, a
+  read-only file system except the log directory, no new privileges, and
+  only IPv4, IPv6 and Unix sockets, alongside `--seccomp`.
 
 ### Logs
 
@@ -125,7 +156,9 @@ Paths, user agents and other values a client sends are escaped (quotes,
 backslashes, control characters, invalid UTF-8) and cut (path 1 KB, user
 agent 256 bytes) before they are written, so a request can't add a line,
 break the JSON or send terminal escapes. When the log output can't keep up,
-lines are dropped and counted rather than slowing the server down.
+lines are dropped and counted rather than slowing the server down. Log files
+are created readable by their owner and group only (`0640`): access logs
+hold client addresses and paths.
 
 ## Left to the proxy or the application
 
@@ -149,6 +182,10 @@ lines are dropped and counted rather than slowing the server down.
   attacker with many addresses gets each address's allowance.
 - **Rate limit off by default:** it depends on the application; set it, or
   let the proxy do it.
-- **No privilege separation yet:** the server runs as the user that starts
-  it. Bind to a port above 1024 behind the proxy, or start it under a service
-  manager with a dedicated user.
+- **One process:** handlers run in the server's process with its privileges
+  and its seccomp filter; there is no separation between the parser and the
+  application. `--user` and `--seccomp` are Linux only; on Windows, run it
+  as a dedicated low-privilege account.
+- **The seccomp filter allows what the server needs**, which includes
+  opening, reading and writing files: it stops new programs, threads and
+  sockets, not every misuse of the process's own files and connections.

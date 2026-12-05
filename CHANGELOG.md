@@ -7,6 +7,42 @@ change the API).
 
 ## [Unreleased]
 
+### Security
+- Request smuggling: `test_smuggling.py` sends 36 malformed or ambiguous
+  requests (`Content-Length` with `Transfer-Encoding`, duplicate lengths,
+  obs-fold, bare `LF`/`CR`, `NUL`, bad chunk sizes, ...) to the server alone
+  and through nginx, Caddy and HAProxy, and checks that the proxy and the
+  server agree on where each request ends. The cases are in the fuzz corpus.
+- An HTTP/1.1 request without `Host`, or any request with two, is rejected
+  with `400`; chunk extensions over 4 KB per request too.
+- The server refuses to start if any llhttp lenient flag is on.
+- Response header names set by handlers must be tokens, and values and the
+  content type may hold no control character but tab; otherwise `500` and a
+  `bad-header` log line (before, only `CR` and `LF` were refused).
+- PROXY v1 lines are parsed strictly (six fields one space apart, ports up
+  to 65535, the address family matching `TCP4`/`TCP6`).
+- Log files are created with mode `0640`.
+- `SECURITY.md` (private reporting) and `docs/THREAT_MODEL.md`.
+
+### Added
+- `--user`/`--group` (Linux): drop root after binding, check it can't be
+  regained, set `PR_SET_NO_NEW_PRIVS`.
+- `--seccomp[=on|log|off]` (Linux): a system call filter on every thread
+  allowing only what the server uses.
+- `deploy/cerveur.service`: a sandboxed systemd unit.
+- CMake and Meson builds: static and shared library, the demo
+  (`cerveur-demo`), headers under `include/cerveur/`, a CMake package
+  (`find_package(cerveur)`, `cerveur::cerveur`) and a pkg-config file.
+  Hardened compiler and linker flags on by default.
+- Release workflow: builds for Linux x86-64 and ARM64 and Windows x86-64,
+  `SHA256SUMS` signed with Sigstore, build provenance attestations, an SPDX
+  SBOM.
+- CI: clang-tidy and the clang static analyzer, CodeQL, MemorySanitizer, the
+  hardened build under `--seccomp`/`--user`/systemd, the CMake and Meson
+  builds, a nightly hour of fuzzing per target with a kept corpus and a
+  coverage report. The fuzz drivers can write a libFuzzer dictionary
+  (`--write-dict`).
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

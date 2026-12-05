@@ -253,7 +253,65 @@ static void h_accept(http_ctx* x) {
                   http_accepts(x, "text/html"), http_accepts(x, "image/png"));
 }
 
+/* ---- Sending more than fits: http_send_all, http_send_from ---- */
+static char g_big[300000];             /* filled in main() */
+struct big_task { HTTP_TASK; };
+static int s_big(void* p) {
+    struct big_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_start(x, 200, "application/octet-stream");
+        cco_await(http_send_all(x, g_big, sizeof g_big));
+        cco_await(http_send_all(x, g_big, sizeof g_big));   /* the same buffer again */
+        cco_await(http_send_all(x, "end", 3));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+
+struct rows_task { HTTP_TASK; long row, last; };
+static long next_rows(void* arg, char* buf, size_t cap) {
+    struct rows_task* t = arg;
+    if (t->row == 50 && t->last < 0) return -1;            /* /rows?abort */
+    size_t n = 0;
+    while (t->row < (t->last < 0 ? 50 : t->last) && cap - n >= 32)
+        n += (size_t)snprintf(buf + n, cap - n, "row %ld\n", ++t->row);
+    return (long)n;
+}
+static int s_rows(void* p) {
+    struct rows_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        char v[8];
+        t->last = http_query(x, "abort", v, sizeof v) ? -1 : 20000;
+        http_start(x, 200, "text/plain");
+        cco_await(http_send_from(x, next_rows, t));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+
+#ifdef HTTP_DEBUG
+/* The bug -DHTTP_DEBUG is for: a local read after an await. In a debug build
+   (library and test, -O0) it must come back as the poison pattern. */
+struct stale_task { HTTP_TASK; http_timer tm; };
+static int s_stale(void* p) {
+    struct stale_task* t = p;
+    http_ctx* x = t->x;
+    volatile unsigned stale;                   /* WRONG on purpose */
+    cco_async (t) {
+        stale = 12345;
+        http_sleep(x, &t->tm, 10);
+        http_respondf(x, 200, "text/plain", "%x", stale);
+    }
+    return cco_DONE;
+}
+#endif
+
 static const http_route routes[] = {
+#ifdef HTTP_DEBUG
+    {"GET",  "/stale",       .stream = s_stale,  .task_size = sizeof(struct stale_task)},
+#endif
     {"GET",  "/hello/:name", .handle = h_hello},
     {"POST", "/echo",        .handle = h_echo_body, .body_limit = 1024},
     {"GET",  "/whoami",      .handle = h_whoami},
@@ -276,6 +334,8 @@ static const http_route routes[] = {
     {"POST", "/sum",         .handle = h_sum},
 #endif
     {"GET",  "/accept",      .handle = h_accept},
+    {"GET",  "/big",         .stream = s_big,    .task_size = sizeof(struct big_task)},
+    {"GET",  "/rows",        .stream = s_rows,   .task_size = sizeof(struct rows_task)},
     {.pattern = "/admin/", .group = admin_routes, .hooks = guard_list},
     {0},
 };
@@ -557,11 +617,55 @@ static void test_helpers(void) {
     http_test_stop(t);
 }
 
+static void test_send_more(void) {
+    http_test* t = start();
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/big", NULL, NULL, 0, &res) == 200);
+    CHECK(res.body.len == 2 * sizeof g_big + 3);
+    CHECK(res.body.len == 2 * sizeof g_big + 3
+          && memcmp(res.body.ptr, g_big, sizeof g_big) == 0
+          && memcmp(res.body.ptr + sizeof g_big, g_big, sizeof g_big) == 0
+          && memcmp(res.body.ptr + 2 * sizeof g_big, "end", 3) == 0);
+    CHECK(http_test_request(t, "HEAD", "/big", NULL, NULL, 0, &res) == 200);
+    CHECK(res.body.len == 0);
+
+    CHECK(http_test_request(t, "GET", "/rows", NULL, NULL, 0, &res) == 200);
+    CHECK(res.body.len > 20 && memcmp(res.body.ptr, "row 1\nrow 2\n", 12) == 0);
+    CHECK(res.body.len > 20 && memcmp(res.body.ptr + res.body.len - 10, "row 20000\n", 10) == 0);
+    /* aborted: the client never gets a complete response */
+    http_test_conn* c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/rows?abort=1", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == -1);
+    CHECK(res.status == 200 && str_has(res.body, "row 50\n") && !str_has(res.body, "row 51"));
+    CHECK(http_test_closed(c));
+    /* the test's own connection still works */
+    CHECK(http_test_request(t, "GET", "/hello/x", NULL, NULL, 0, &res) == 200);
+    http_test_stop(t);
+}
+
+#ifdef HTTP_DEBUG
+static void test_debug(void) {
+    http_test* t = start();
+    http_test_response res;
+    http_test_conn* c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/stale", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 10);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK_STR(res.body, "a5a5a5a5");
+    http_test_stop(t);
+}
+#endif
+
 int main(void) {
+    for (size_t i = 0; i < sizeof g_big; ++i) g_big[i] = (char)('a' + (i * 7 + i / 251) % 26);
     struct { const char* name; void (*fn)(void); } tests[] = {
         {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
-        {"metrics", test_metrics}, {"helpers", test_helpers},
+        {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
+#ifdef HTTP_DEBUG
+        {"debug", test_debug},
+#endif
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; ++i) {
         int before = g_failed;

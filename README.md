@@ -246,12 +246,86 @@ return http_server_run(&cfg, routes);   /* checks every value first */
 lambda), a streaming handler with a timer, and a WebSocket handler in C++. The
 demo handlers in `src/demo.c` cover the rest of the API.
 
-Streaming and WebSocket handlers are coroutines, so local variables do not
-survive a `cco_await`: keep that state in the task struct (which starts with
-`HTTP_TASK`). In C++, also avoid initialized declarations between `cco_async`
-and the awaits, since the coroutine macros jump over them. `server.h` supplies
-a C++-compatible `cco_async`; on Windows, include `<windows.h>` (if you need
-it) before `server.h`.
+### Streaming handlers: the one rule
+
+Streaming and WebSocket handlers are stackless coroutines: at each
+`cco_await` the function returns, and it is called again later from the top,
+jumping back to where it waited. **Local variables do not survive a
+`cco_await`.** Anything needed after an await goes in the task struct (which
+starts with `HTTP_TASK`); `t->x`, the request, is always valid.
+
+<table>
+<tr><th>Wrong: locals across an await</th><th>Right: state in the task struct</th></tr>
+<tr><td>
+
+```c
+struct task { HTTP_TASK; };
+
+static int count(void* p) {
+    struct task* t = p;
+    http_ctx* x = t->x;
+    long total = 0;   /* reset on every resume */
+    cco_async (t) {
+        for (;;) {
+            cco_await(http_body_ready(x));
+            if (http_body_done(x)) break;
+            total += http_body_take(x).len;
+        }
+        http_respondf(x, 200, "text/plain",
+                      "%ld\n", total);
+    }
+    return cco_DONE;
+}
+```
+
+</td><td>
+
+```c
+struct task { HTTP_TASK; long total; };
+
+static int count(void* p) {
+    struct task* t = p;
+    http_ctx* x = t->x;   /* fine: set again each time */
+    cco_async (t) {
+        for (;;) {
+            cco_await(http_body_ready(x));
+            if (http_body_done(x)) break;
+            t->total += http_body_take(x).len;
+        }
+        http_respondf(x, 200, "text/plain",
+                      "%ld\n", t->total);
+    }
+    return cco_DONE;
+}
+```
+
+</td></tr>
+</table>
+
+The same applies to pointers into locals (a `char buf[64]` passed to a
+function that keeps it) and to the loop counter of a loop with an await
+inside: `for (t->i = 0; ...)`, as in `src/demo.c`.
+
+- **Catching it:** build with `-DHTTP_DEBUG` (and `-O0`). Before each resume
+  the server fills 16 KB of stack under the handler with `0xA5` bytes and
+  moves the handler's frame to a different depth, so a local read after an
+  await comes back as `0xA5A5A5A5` or a crash instead of the old value, which
+  otherwise is often still there and hides the bug. It writes 16 KB on every
+  resume: for development and tests, not production. With
+  CMake: `-DCERVEUR_DEBUG=ON`; Meson: `-Dhandler_debug=true`.
+- **Sending more than fits:** `http_send` takes at most `HTTP_SEND_MAX` bytes
+  (about 32 KB; more is truncated and logged). For a larger buffer,
+  `cco_await(http_send_all(x, data, len))` sends it piece by piece and keeps
+  its position itself; the buffer must still be there on every resume
+  (static, on the heap, or in the task struct, never a local). To produce
+  the body as you go, `cco_await(http_send_from(x, fill, t))` calls
+  `long fill(void* arg, char* buf, size_t cap)` to write straight into the
+  output buffer until it returns 0 (done) or -1 (abort: the connection is
+  closed and the client sees an incomplete response).
+- In C++, also avoid initialized declarations between `cco_async` and the
+  awaits, since the coroutine macros jump over them. `server.h` supplies a
+  C++-compatible `cco_async`; on Windows, include `<windows.h>` (if you need
+  it) before `server.h`.
 
 ### Hooks, route groups and application state
 

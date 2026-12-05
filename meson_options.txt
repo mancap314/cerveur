@@ -2,4 +2,6 @@ option('hardening', type: 'boolean', value: true,
        description: 'Hardened compiler and linker flags (stack protector, FORTIFY_SOURCE, RELRO, ...)')
 option('demo', type: 'boolean', value: true, description: 'Build and install the demo server (cerveur-demo)')
 option('tests', type: 'boolean', value: true, description: 'Build the C tests (meson test)')
+option('handler_debug', type: 'boolean', value: false,
+       description: 'Handler debug mode (-DHTTP_DEBUG): poisons the stack before each resume, so a local read after cco_await shows (development only)')
 option('yyjson', type: 'boolean', value: true, description: 'The JSON reader, http_json_body() (yyjson, compiled in)')

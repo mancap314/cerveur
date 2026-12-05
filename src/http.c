@@ -853,7 +853,11 @@ static void close_chunk(http_ctx* x) {
 bool http_send(http_ctx* x, const void* data, size_t len) {
     if (!x->head_sent) http_start(x, 200, "application/octet-stream");
     if (x->ended || x->is_head || len == 0) return true;
-    if (len > HTTP_SEND_MAX) len = HTTP_SEND_MAX;   /* contract violation: truncate */
+    if (len > HTTP_SEND_MAX) {                      /* contract violation: truncate */
+        log_event(x->c->r, HTTP_LOG_ERROR, "send-too-big", "http_send() of %zu bytes, more than "
+                  "HTTP_SEND_MAX: truncated (use http_send_all)", len);
+        len = HTTP_SEND_MAX;
+    }
     size_t need = len;
     if (x->chunked_out) need += (x->open_chunk < 0 ? 10 : 0) + 2 + 5;  /* size, CRLF, room for end */
     if (need > (size_t)(x->out_cap - x->out_len)) out_compact(x);
@@ -908,6 +912,81 @@ bool http_sendf(http_ctx* x, const char* fmt, ...) {
     if (n < 0) return true;
     if (n >= (int)sizeof buf) n = sizeof buf - 1;
     return http_send(x, buf, (size_t)n);
+}
+
+/* Room for at least `min` body bytes in the output buffer, chunk framing
+   reserved: where to write them and how many fit (0: none, flush first). */
+static char* out_room(http_ctx* x, size_t min, size_t* room) {
+    bool open = x->chunked_out && x->open_chunk < 0;
+    size_t frame = x->chunked_out ? (open ? 10 : 0) + 2 + 5 : 0;
+    if ((size_t)(x->out_cap - x->out_len) < frame + min) out_compact(x);
+    if ((size_t)(x->out_cap - x->out_len) < frame + min
+        && !(min >= 4096 && x->out_len > x->out_off && out_grow(x))) {
+        *room = 0;
+        return NULL;
+    }
+    *room = (size_t)(x->out_cap - x->out_len) - frame;
+    return x->out + x->out_len + (open ? 10 : 0);
+}
+
+/* n bytes were written where out_room() said. */
+static void out_commit(http_ctx* x, size_t n) {
+    if (n == 0) return;
+    if (x->chunked_out && x->open_chunk < 0) {
+        x->open_chunk = x->out_len;
+        x->out_len += 10;
+    }
+    x->out_len += (int)n;
+}
+
+bool http_send_all(http_ctx* x, const void* data, size_t len) {
+    if (!x->head_sent) http_start(x, 200, "application/octet-stream");
+    if (x->send_ptr != data || x->send_len != len) {   /* a new buffer */
+        x->send_ptr = data;
+        x->send_len = len;
+        x->send_off = 0;
+    }
+    if (!x->ended && !x->is_head) {
+        while (x->send_off < len) {
+            size_t left = len - x->send_off, room;
+            char* dst = out_room(x, left < 4096 ? left : 4096, &room);
+            if (!dst) {
+                x->want_write = true;
+                return false;
+            }
+            size_t n = left < room ? left : room;
+            memcpy(dst, (const char*)data + x->send_off, n);
+            out_commit(x, n);
+            x->send_off += n;
+        }
+    }
+    x->send_ptr = NULL;                         /* done: the same buffer can be sent again */
+    return true;
+}
+
+bool http_send_from(http_ctx* x, http_fill_fn fn, void* arg) {
+    if (!x->head_sent) http_start(x, 200, "application/octet-stream");
+    if (x->ended || x->is_head) return true;
+    for (;;) {
+        size_t room;
+        char* dst = out_room(x, HTTP_FILL_MIN, &room);
+        if (!dst) {
+            x->want_write = true;
+            return false;
+        }
+        long n = fn(arg, dst, room);
+        if (n == 0) return true;
+        if (n < 0 || (size_t)n > room) {        /* aborted (or wrote past cap: a bug) */
+            if ((size_t)n > room && n > 0)
+                log_event(x->c->r, HTTP_LOG_ERROR, "fill-overflow", "an http_send_from() callback "
+                          "returned %ld for %zu bytes of room: response aborted", n, room);
+            close_chunk(x);
+            x->ended = true;                    /* no terminating chunk: the client sees */
+            x->close = true;                    /* the response is incomplete */
+            return true;
+        }
+        out_commit(x, (size_t)n);
+    }
 }
 
 void http_end(http_ctx* x) {

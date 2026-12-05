@@ -355,6 +355,8 @@ struct http_ctx {
     size_t ext_len, ext_off;
     int64_t resp_at;           /* ms the response head was written */
     int status;                /* status of the response head written, 0 until then */
+    const void* send_ptr;      /* http_send_all(): the buffer being sent... */
+    size_t send_len, send_off; /* ... its length, and how much is queued */
 
     /* routing and hooks (the arrays below are valid up to their counts) */
     int nchain;                /* groups the route was found in: chain[0 .. nchain) */

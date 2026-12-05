@@ -32,6 +32,7 @@ if get_option('yyjson')
   third_party += ['yyjson/yyjson.c']
   yy = ['-DHTTP_YYJSON']
 endif
+dbg = get_option('handler_debug') ? ['-DHTTP_DEBUG'] : []   # (development only: see README)
 
 # Hardening flags (the same as CMake's CERVEUR_HARDENING and the release builds).
 harden_c = []
@@ -62,14 +63,14 @@ if windows
   lib_ld += ['-Wl,--export-all-symbols']    # (llhttp's dllexport would hide the rest)
 endif
 cerveur = both_libraries('cerveur', 'server.c',
-  c_args: warn + harden_c + yy + ['-DSERVER_NO_MAIN'], link_args: lib_ld,
+  c_args: warn + harden_c + yy + dbg + ['-DSERVER_NO_MAIN'], link_args: lib_ld,
   include_directories: inc, link_whole: llhttp, dependencies: deps,
   version: meson.project_version(),
   soversion: '@0@.@1@'.format(meson.project_version().split('.')[0], meson.project_version().split('.')[1]),
   install: true)
 
 if get_option('demo')
-  executable('cerveur-demo', 'server.c', c_args: warn + harden_c + yy, link_args: harden_ld,
+  executable('cerveur-demo', 'server.c', c_args: warn + harden_c + yy + dbg, link_args: harden_ld,
              include_directories: inc, link_with: llhttp, dependencies: deps, install: true)
 endif
 

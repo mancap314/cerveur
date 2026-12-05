@@ -48,6 +48,10 @@ jobs:
           ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_YYJSON -c server.c -o lib_yy.o
           ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DHTTP_YYJSON tests/test_unit.c lib_yy.o yyjson.o api.o http.o llhttp.o -o test_unit_yy
           ./test_unit_yy
+          # handler debug mode: a local read after an await shows the poison
+          ${{ matrix.cc }} -std=gnu11 -O0 -g $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_DEBUG -c server.c -o lib_dbg.o
+          ${{ matrix.cc }} -std=gnu11 -O0 -g $WARN -Werror -pthread -Illhttp/include -DHTTP_DEBUG tests/test_unit.c lib_dbg.o api.o http.o llhttp.o -o test_unit_dbg
+          ./test_unit_dbg
       - name: Tests
         run: deploy/run_tests.sh ./server
 
@@ -486,6 +490,10 @@ jobs:
           gcc -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_YYJSON -c server.c -o lib_yy.o
           gcc -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DHTTP_YYJSON tests/test_unit.c lib_yy.o yyjson.o api.o http.o llhttp.o -o test_unit_yy.exe -lws2_32
           ./test_unit_yy.exe
+          # handler debug mode: a local read after an await shows the poison
+          gcc -std=gnu11 -O0 -g $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_DEBUG -c server.c -o lib_dbg.o
+          gcc -std=gnu11 -O0 -g $WARN -Werror -pthread -Illhttp/include -DHTTP_DEBUG tests/test_unit.c lib_dbg.o api.o http.o llhttp.o -o test_unit_dbg.exe -lws2_32
+          ./test_unit_dbg.exe
       - name: Tests
         run: PYTHON=python deploy/run_tests.sh ./server.exe
       - name: Accepting fails (fault injection)

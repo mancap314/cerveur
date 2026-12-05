@@ -270,6 +270,26 @@ bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
 #define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
 
+/* Sending more than fits, without keeping a position in the task struct:
+
+   http_send_all: a buffer of any size, sent piece by piece as the output
+   buffer empties; true once it is all queued. The position is kept in the
+   request, so the buffer (data and len) must be the same on every resume:
+   static data, the heap, or a field of the task struct, never a local.
+       cco_await(http_send_all(x, t->report, t->report_len));
+
+   http_send_from: a producer callback fills the output buffer directly:
+   fn(arg, buf, cap) writes at most cap bytes (cap >= HTTP_FILL_MIN) and
+   returns how many, 0 when it has no more, or -1 to abort the response (the
+   connection closes and the client sees it incomplete). It is called again
+   until it returns 0 or -1; its state lives in arg (the task struct, usually).
+       cco_await(http_send_from(x, next_row, t));
+   Both need the response started or start a 200 application/octet-stream. */
+typedef long (*http_fill_fn)(void* arg, char* buf, size_t cap);
+#define HTTP_FILL_MIN 1024
+bool        http_send_all(http_ctx* x, const void* data, size_t len);      /* await */
+bool        http_send_from(http_ctx* x, http_fill_fn fn, void* arg);       /* await */
+
 /* ---- Helpers: query strings, forms, cookies, JSON, redirects ----
    Query and form values are decoded (%XX, + as space) into the caller's
    buffer; false if the key is missing or the value doesn't fit. Keys are

@@ -7,6 +7,32 @@ change the API).
 
 ## [Unreleased]
 
+### Added
+- Testing without sockets: `http_test_start()`, `http_test_request()`,
+  `http_test_connect()` and `http_test_advance()` run the real connection
+  loop on in-memory buffers with a fake clock (handlers, hooks, timeouts,
+  limits, WebSocket, pub/sub). The server's own C tests (`tests/test_unit.c`)
+  use it, in CI, `ctest` and `meson test`.
+- Request and response helpers: `http_query_int()`, `http_query_next()`,
+  `http_url_decode()`; form bodies (`http_form()`, `http_form_int()`);
+  cookies (`http_cookie()`, `http_set_cookie()` with `HttpOnly`,
+  `SameSite=Lax` and, over HTTPS, `Secure` by default); a JSON writer
+  (`http_json`); `http_redirect()`, `http_accepts()`. Fuzz target
+  `fuzz_helpers`.
+- JSON reader: `http_json_body()` (yyjson 0.13.0, pinned and checksummed, on
+  by default in CMake and Meson, `-DHTTP_YYJSON` otherwise).
+- `http_send_all()` (a buffer of any size) and `http_send_from()` (a callback
+  writes straight into the output buffer, and can abort the response).
+- Handler debug mode, `-DHTTP_DEBUG` (CMake `CERVEUR_DEBUG`, Meson
+  `handler_debug`): the stack is poisoned before each resume, so a local
+  variable read after `cco_await` reads `0xA5A5A5A5` instead of a plausible
+  stale value.
+
+### Changed
+- Query keys are compared decoded (`?a%62=1` matches `ab`).
+- `http_send()` of more than `HTTP_SEND_MAX` bytes still truncates, and now
+  logs `send-too-big`.
+
 ## [0.3.0] - 2026-12-05
 
 ### Security

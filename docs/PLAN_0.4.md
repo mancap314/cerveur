@@ -18,45 +18,57 @@ socket, on a reactor the test drives, with a clock the test moves: parser,
 router, hooks, handlers (buffered, streaming, WebSocket), timeouts, limits
 and logs behave as in production.
 
-- [ ] In-memory transport: `fill()` and `flush()` read and write a buffer pair
+- [x] In-memory transport: `fill()` and `flush()` read and write a buffer pair
       when the connection has one; closing, resets and the WebSocket
       going-away frame are seen by the test.
-- [ ] `http_test_start(cfg, routes)` / `http_test_stop()`: the setup
+- [x] `http_test_start(cfg, routes)` / `http_test_stop()`: the setup
       `http_server_run()` does, shared, without listening or threads (blocking
       jobs run inline).
-- [ ] `http_test_request()`: one request, the whole response (status, headers,
+- [x] `http_test_request()`: one request, the whole response (status, headers,
       de-chunked body); `http_test_header()`.
-- [ ] Connections: `http_test_connect()`, raw bytes in and out, half-close,
+- [x] Connections: `http_test_connect()`, raw bytes in and out, half-close,
       client close, `http_test_closed()`; several connections (pub/sub).
-- [ ] `http_test_advance(ms)`: the fake clock fires handler timers and
+- [x] `http_test_advance(ms)`: the fake clock fires handler timers and
       timeouts.
-- [ ] WebSocket helpers: send a masked frame, read a message.
-- [ ] `tests/test_unit.c`: a C test suite of our own using it, in CI on Linux
+- [x] WebSocket helpers: send a masked frame, read a message.
+- [x] `tests/test_unit.c`: a C test suite of our own using it, in CI on Linux
       (with sanitizers) and Windows.
-- [ ] Performance gate unchanged.
+- [x] Performance gate unchanged: the test connection is checked for only
+      where `recv`/`send` fail (Linux), about 5 instructions per request
+      (3,890 -> 3,895, within noise of the gate).
 
 ## 2. Request and response helpers (D1)
 
-- [ ] Query: `http_query_int()`, repeated keys (`http_query_next()`).
-- [ ] Forms: `application/x-www-form-urlencoded` bodies (`http_form()`,
+- [x] Query: `http_query_int()`, repeated keys (`http_query_next()`, raw pairs,
+      and `http_url_decode()`); keys are now compared decoded.
+- [x] Forms: `application/x-www-form-urlencoded` bodies (`http_form()`,
       `http_form_int()`), same decoder as the query.
-- [ ] Cookies: `http_cookie()`; `http_set_cookie()` with secure defaults
+- [x] Cookies: `http_cookie()`; `http_set_cookie()` with secure defaults
       (`HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS), and options.
-- [ ] JSON writer: `http_json` builder writing into the response (objects,
+- [x] JSON writer: `http_json` builder writing into the response (objects,
       arrays, escaped strings, numbers, booleans, null), checked nesting.
-- [ ] JSON reader: yyjson, optional (`-DHTTP_YYJSON`), pinned and checked by
-      `deploy/fetch_deps.sh`; `http_json_body()` parses the request body into
-      a document freed with the request.
-- [ ] `http_redirect()`, `http_accepts()` (content negotiation).
-- [ ] Fuzz targets: cookies, forms, the JSON writer's escaping.
+- [x] JSON reader: yyjson 0.13.0, optional (`-DHTTP_YYJSON`; on in CMake and
+      Meson), pinned and checked by `deploy/fetch_deps.sh`, in the SBOM;
+      `http_json_body()` parses the request body into a document freed with
+      the request.
+- [x] `http_redirect()`, `http_accepts()` (content negotiation).
+- [x] Fuzz target `fuzz_helpers`: query and form iteration, cookies (read and
+      set: an accepted cookie can't add a header), Accept, the JSON writer
+      (its output is checked to be valid JSON, misuse included).
 
 ## 3. Safer handlers (D3)
 
-- [ ] `http_send_all()` (a whole buffer of any size, no coroutine needed),
-      `http_send_lines()` (lines from a callback until it says stop).
-- [ ] `-DHTTP_DEBUG`: the handler's stack area is filled with a pattern
-      before each resume, so a local read after an await is obviously wrong.
-- [ ] Documentation: the rule, the wrong and right versions side by side.
+- [x] `http_send_all()` (a whole buffer of any size, its position kept in the
+      request), `http_send_from()` (a callback fills the output buffer until
+      it returns 0, or -1 to abort; built instead of `http_send_lines()`: it
+      covers lines and anything else). `http_send()` past `HTTP_SEND_MAX` now
+      logs `send-too-big`.
+- [x] `-DHTTP_DEBUG` (CMake `CERVEUR_DEBUG`, Meson `handler_debug`): 16 KB of
+      stack under the handler is filled with `0xA5` before each resume and the
+      handler's frame moves by up to 512 bytes, so a local read after an await
+      reads `0xA5A5A5A5`; a C test checks it (CI: gcc, clang, Windows, `-O0`).
+- [x] Documentation: the rule, the wrong and right versions side by side
+      (README, "Streaming handlers: the one rule").
 
 ## 4. Static files (F1)
 

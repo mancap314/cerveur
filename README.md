@@ -427,8 +427,8 @@ groups:
         expr: increase(cerveur_log_dropped_total[10m]) > 0
 ```
 
-Metrics are always counted (about 145 instructions per request, mostly a
-clock read): one writer per counter, no locks, added up when `/metrics` is
+Metrics are always counted (about 40 instructions per request, 1% of a
+minimal request, measured in CI against a build without them): one writer per counter, no locks, added up when `/metrics` is
 read.
 
 ## Benchmarks
@@ -451,23 +451,6 @@ load generator on the other two cores was the limit, so the server's own
 ceiling there is higher than these figures. Server-sent events scheduled every
 10 ms arrive every ~16 ms on Windows, which is the system timer's resolution.
 
-**Compared with Axum.** The same benchmark against a minimal
-[Axum](https://github.com/tokio-rs/axum) 0.8 server (Tokio, 2 worker threads,
-same endpoints, same pinning), alternating the two servers over 6 rounds:
-
-| Scenario | Server CPU per request, Axum relative to cerveur | Requests/s, Axum relative to cerveur |
-|---|---|---|
-| Keep-alive `GET /` | +83% ± 5 | −8.5% ± 3.7 |
-| New connection per request | +80% ± 9 | +8.8% ± 4.8 |
-| 64 KB echo | −11% ± 1.4 | +11.7% ± 4.8 |
-| 2000-line stream, Axum building the body in one buffer | −6% ± 0.9 | −2.5% ± 2.9 |
-| 2000-line stream, Axum streaming one item per line | +1509% | −95% |
-
-cerveur uses about half the CPU of Axum per small request and per new
-connection; Axum moves large bodies about 10% more cheaply (building cerveur
-with `-DOUT_CAP=131072` closes most of that gap). Axum does far more (HTTP/2,
-TLS, middleware), so this compares the core HTTP/1.1 path only.
-
 **Caveats.** One laptop, loopback only, and a real network changes the cost
 of sending. Run-to-run noise on this machine reached 10–30%, so compare
 builds by alternating them and looking at paired differences rather than
@@ -486,6 +469,36 @@ others; medians of 3 runs of 5 s (`bench/baseline-linux.json`; details in
 | `POST /echo` with 64 KB bodies, 16 connections | 44,300 (2.9 GB/s) | 0.20 / 2.1 ms | 42.6 µs | 93% |
 
 Run-to-run noise there was about 1%, much lower than on the Windows laptop.
+These figures predate the stream and echo work, which raised `stream` to
+about 24,000 and `echo` to about 54,000 requests per second (below).
+
+**Compared with Axum.** On the same Linux laptop, against a minimal
+[Axum](https://github.com/tokio-rs/axum) 0.8 server (`bench/axum`: Tokio
+1.54, 2 worker threads, the same endpoints), `powersave` governor. Each server had
+2 threads pinned to CPUs 0–1 and oha ran on CPUs 2–3; the two servers took
+turns over three rounds, and the table shows medians. The runs were on
+2026-12-05 at commit `3ec61c5`, and `stream` again after the formatter
+change (`2b75455`). Details and every round:
+[docs/LINUX_RESULTS.md](docs/LINUX_RESULTS.md).
+
+| Scenario | Requests/s, cerveur | Requests/s, Axum | Server CPU per request, cerveur | Server CPU per request, Axum |
+|---|---|---|---|---|
+| Keep-alive `GET /` | 200,610 | 178,947 (−11%) | 7.3 µs | 11.1 µs (+52%) |
+| New connection per request (oha on 4 CPUs) | 42,800–42,900 | 40,300–40,900 (−5%) | 28.3 µs | 42.7 µs (+51%) |
+| 64 KB echo | 53,942 | 55,030 (+2%) | 33.2 µs | 35.7 µs (+7%) |
+| 2000-line stream | 23,875 | 19,242 (−19%) | 83.3 µs | 103.4 µs (+24%) |
+
+cerveur uses a third less CPU than Axum per small request and per new
+connection, and serves more of them per second. On `echo`, oha on two CPUs is
+the limit for both servers: with oha on four CPUs, cerveur handles 9–12%
+more requests per second than Axum. On new connections, oha on two CPUs was
+the limit too (both servers near 33,000 requests/s), hence the four-CPU row.
+When Axum streams the 2000 lines as one chunk per line rather than building
+the body in one buffer, it handles about a tenth of cerveur's requests
+(1,220 against 13,930 per second, measured before the stream work, at
+`f385b70`). Axum does far more (HTTP/2, TLS, middleware), so this compares
+the core HTTP/1.1 path only. These numbers predate the last 0.2.0 changes,
+which don't affect default requests (instruction counts: −0.7%).
 
 **Since 0.1.0.** The limits, hooks, logging and metrics added in 0.2 were
 measured two ways. Counting instructions under callgrind on Linux (CI's

@@ -132,7 +132,7 @@ Options: `CERVEUR_SHARED`, `CERVEUR_STATIC`, `CERVEUR_DEMO` and
 `CERVEUR_HARDENING` (all on; Meson: `shared`, `static`, `demo`, `hardening`).
 A program then uses it through either:
 
-    find_package(cerveur 0.2 REQUIRED)                  # CMake
+    find_package(cerveur 0.3 REQUIRED)                  # CMake
     target_link_libraries(app PRIVATE cerveur::cerveur)
 
     cc app.c $(pkg-config --cflags --libs cerveur)      # anything else

@@ -5,7 +5,7 @@
 #   meson setup build && meson compile -C build && meson install -C build
 #
 # Then: cc app.c $(pkg-config --cflags --libs cerveur), with #include <cerveur/server.h>
-project('cerveur', 'c', version: '0.2.0', license: 'MIT', meson_version: '>= 0.60',
+project('cerveur', 'c', version: '0.3.0', license: 'MIT', meson_version: '>= 0.60',
         default_options: ['c_std=gnu11', 'buildtype=release', 'optimization=3', 'b_pie=true'])
 
 cc = meson.get_compiler('c')

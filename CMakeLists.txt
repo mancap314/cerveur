@@ -12,7 +12,7 @@
 # The whole server is one translation unit (server.c includes src/*.c), built
 # once as a library (-DSERVER_NO_MAIN) and once as the demo program.
 cmake_minimum_required(VERSION 3.16)
-project(cerveur VERSION 0.2.0 LANGUAGES C)
+project(cerveur VERSION 0.3.0 LANGUAGES C)
 
 option(CERVEUR_BUILD_SHARED "Build the shared library" ON)
 option(CERVEUR_BUILD_STATIC "Build the static library" ON)

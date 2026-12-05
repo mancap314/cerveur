@@ -374,6 +374,11 @@ static int parse_args_inner(http_server_config* cfg, int argc, char* argv[]) {
    what's wrong. */
 #define CONFIG_FILE_MAX ((size_t)64 * 1024)
 #define CONFIG_ARGS_MAX 256
+/* The files' text, kept for the life of the process (settings point into
+   it); listed so it stays reachable. Small: one per start or reload. */
+struct config_text { struct config_text* next; char s[]; };
+static struct config_text* g_config_texts;
+
 static char** config_expand(int argc, char* argv[], int* out_argc) {
     const char* path = NULL;
     int skip = -1, skip_n = 0;
@@ -388,16 +393,19 @@ static char** config_expand(int argc, char* argv[], int* out_argc) {
     out[n++] = argv[0];
     if (path) {
         FILE* f = fopen(path, "rb");
-        char* text = f ? malloc(CONFIG_FILE_MAX + 1) : NULL;
-        size_t len = text ? fread(text, 1, CONFIG_FILE_MAX + 1, f) : 0;
+        struct config_text* ct = f ? malloc(sizeof *ct + CONFIG_FILE_MAX + 1) : NULL;
+        size_t len = ct ? fread(ct->s, 1, CONFIG_FILE_MAX + 1, f) : 0;
         if (f) fclose(f);
-        if (!text || len > CONFIG_FILE_MAX) {
+        if (!ct || len > CONFIG_FILE_MAX) {
             fprintf(stderr, "%s: --config=%s: %s\n", argv[0], path,
-                    !f ? strerror(errno) : !text ? "out of memory" : "larger than 64 KB");
-            free(text);
+                    !f ? strerror(errno) : !ct ? "out of memory" : "larger than 64 KB");
+            free(ct);
             free(out);
             return NULL;
         }
+        struct config_text* small = realloc(ct, sizeof *ct + len + 1);
+        if (small) ct = small;
+        char* text = ct->s;
         text[len] = 0;
         int line = 0;
         for (char* p = text; *p; ) {
@@ -413,7 +421,7 @@ static char** config_expand(int argc, char* argv[], int* out_argc) {
                     fprintf(stderr, "%s: --config=%s, line %d: expected one option such as "
                             "--body-limit=4M%s\n", argv[0], path, line,
                             n > CONFIG_ARGS_MAX ? " (too many lines)" : "");
-                    free(text);
+                    free(ct);
                     free(out);
                     return NULL;
                 }
@@ -421,7 +429,8 @@ static char** config_expand(int argc, char* argv[], int* out_argc) {
             }
             p = next;
         }
-        /* text stays allocated: the settings point into it */
+        ct->next = g_config_texts;              /* kept: the settings point into it */
+        g_config_texts = ct;
     }
     for (int i = 1; i < argc; ++i)
         if (i < skip || i >= skip + skip_n) out[n++] = argv[i];

@@ -546,8 +546,8 @@ http_client* http_client_request(http_ctx* x, const http_client_options* o) {
     memcpy(c->req + n, o->headers ? o->headers : "", hl);
     n += (int)hl;
     if (body) n += snprintf(c->req + n, cap - (size_t)n, "Content-Length: %zu\r\n", o->body_len);
-    memcpy(c->req + n, "\r\n", 2);
-    n += 2;
+    c->req[n++] = '\r';                                 /* the empty line ending the head */
+    c->req[n++] = '\n';
     if (o->body_len) memcpy(c->req + n, o->body, o->body_len);
     c->req_len = (size_t)n + o->body_len;
 

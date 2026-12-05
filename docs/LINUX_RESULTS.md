@@ -29,7 +29,7 @@ a dedicated machine (see [step 9](#9-the-linux-benchmark)).
 | 7. Behind nginx, Caddy, HAProxy | ✅ 45 passed, 0 failed |
 | 8. Performance gate | ✅ instructions 1 to 4% below the reference, syscalls equal |
 | 9. Linux benchmark | ✅ `errors=0` everywhere. Against 0.1.0: same throughput and CPU per request, within 1.5% |
-| 11. Against Axum | ✅ `errors=0` everywhere. First run: cerveur ahead on hello and newconn, behind on stream (−24%) and echo (−20%). Second run, after the fixes: stream −3%, echo −2%; with oha on 4 CPUs, cerveur is ahead on echo (+9 to +12%) and newconn (+5%). The newconn and echo p99 tails come from oha running out of CPU, not from the server |
+| 11. Against Axum | ✅ `errors=0` everywhere. First run: cerveur ahead on hello and newconn, behind on stream (−24%) and echo (−20%). Second run, after the fixes: stream −3%, echo −2%; after a second formatter change, stream +24%; with oha on 4 CPUs, cerveur is ahead on echo (+9 to +12%) and newconn (+5%). The newconn and echo p99 tails come from oha running out of CPU, not from the server |
 
 ## Deviations from LINUX.md
 
@@ -467,3 +467,27 @@ Even with 4 CPUs oha remains the limit on newconn (cerveur's CPUs are
   of 1.1 against 1.5–1.6 ms and a third less CPU per connection.
 - **`--defer-accept`:** 8% less kernel time per connection (21.5 against
   23.5 µs), throughput 0–1.5% higher, the same latency.
+
+### stream after the second formatter change
+
+Measured on 2026-12-05 on top of `0516d8a`, with the change to `fmt_v`
+described in [PLAN.md](PLAN.md) (literal text copied while it is scanned,
+decimals written straight into the output). `bench.py --only stream`,
+cerveur and Axum alternating, three rounds, `powersave` governor:
+
+| Round | rps, cerveur | rps, Axum | p99 ms, cerveur | p99 ms, Axum | CPU µs/req user / kernel, cerveur | CPU µs/req user / kernel, Axum |
+|---|---|---|---|---|---|---|
+| 1 | 23,858 | 19,242 | 1.58 | 1.44 | 75.37 / 8.30 | 92.08 / 11.33 |
+| 2 | 23,913 | 19,216 | 1.44 | 1.47 | 74.49 / 8.69 | 92.68 / 11.13 |
+| 3 | 23,875 | 19,311 | 1.60 | 1.43 | 74.82 / 8.45 | 91.96 / 10.77 |
+
+cerveur now handles 24% more requests per second than Axum on `stream`,
+with 18% less user time per request. p99 is level within the noise
+(1.44–1.60 against 1.43–1.47 ms). Axum's numbers are about 4% lower than
+in the second run above (20,136 rps then): the same binary on the same
+machine, so this is the laptop varying between runs (`powersave`), which
+is why the rounds alternate.
+
+Callgrind (`bench/gate.py --scenarios stream`, 1 reactor): 666,000
+instructions per request, from 894,500. The other gate scenarios are
+unchanged (keepalive 3,704, newconn 7,565 instructions per request).

@@ -70,7 +70,15 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       (0.9–1.1 against 0.63 ms). Confirmed on the Linux laptop (step 11,
       second run): 19,490 against 20,136 requests/s (−3%, it was −31%),
       96 against 89 µs of user time per request; p99 1.84–1.88 against
-      1.26 ms.*
+      1.26 ms. Second profile: what was left was overhead around the
+      digits (literal text scanned, then copied byte by byte; the number
+      built in a temporary buffer and copied again). fmt_v now copies
+      literal text while scanning it and writes a decimal with no field
+      width straight into the output: 894,500 → 666,000 instructions per
+      request (−26%), checked against vsnprintf with fuzz_fmt (22.5 million
+      runs). On the laptop, three alternating rounds: 23,860–23,910 against
+      Axum's 19,220–19,310 requests/s (+24%), 75 against 92 µs of user time
+      per request, p99 1.44–1.60 against 1.43–1.47 ms.*
 - [x] `echo`: close the 25% gap to Axum and fix its tail. cerveur's p99 is
       3–3.8 ms against Axum's 0.5–0.6 ms, and it spends ~35 µs per request in
       the kernel against ~27: look at how the body is read and written back

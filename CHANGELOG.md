@@ -67,11 +67,13 @@ change the API).
 
 ### Changed
 - Streamed output: `http_sendf` formats straight into the output buffer;
-  the streaming loop doesn't flush while more request body is already
-  buffered; a streamed response that keeps filling its 32 KB buffer gets a
-  128 KB one for the rest of the request. On Linux, `/stream` (2,000
-  formatted lines) and `/echo` (64 KB) went from 24–31% and 20–25% behind
-  Axum to level with it.
+  the formatter copies literal text while it scans it and writes decimal
+  numbers straight into the output; the streaming loop doesn't flush while
+  more request body is already buffered; a streamed response that keeps
+  filling its 32 KB buffer gets a 128 KB one for the rest of the request.
+  On Linux, `/stream` (2,000 formatted lines) went from 24–31% behind Axum
+  to 24% ahead, and `/echo` (64 KB) from 20–25% behind to level (9–12%
+  ahead when the load generator isn't the limit).
 - Response heads are written without the printf-like formatter, and request
   contexts no longer zero arrays they only use up to a count: with every
   feature above at its default, a keep-alive request costs 31% fewer

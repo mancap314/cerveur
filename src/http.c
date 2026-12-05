@@ -449,16 +449,46 @@ static void fmt_pad(fmt_out* o, char c, size_t len) {
     o->n += len;
 }
 
+/* Decimal digits of w, written backwards so that the last one lands just
+   before `end`; returns where the first one is. Two digits per division. */
+static char* dec32_back(char* end, uint32_t w) {
+    static const char pairs[] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char* d = end;
+    while (w >= 100) {
+        uint32_t p = (w % 100) * 2;
+        w /= 100;
+        *--d = pairs[p + 1];
+        *--d = pairs[p];
+    }
+    if (w >= 10) { *--d = pairs[w * 2 + 1]; *--d = pairs[w * 2]; }
+    else *--d = (char)('0' + w);
+    return d;
+}
+
+static size_t dec32_len(uint32_t w) {
+    return w < 10 ? 1 : w < 100 ? 2 : w < 1000 ? 3 : w < 10000 ? 4 : w < 100000 ? 5
+         : w < 1000000 ? 6 : w < 10000000 ? 7 : w < 100000000 ? 8 : w < 1000000000 ? 9 : 10;
+}
+
 static int fmt_v(char* buf, size_t cap, const char* f, va_list ap) {
     const char* start = f;
     va_list ap0;
     va_copy(ap0, ap);
     fmt_out o = {buf, cap ? cap - 1 : 0, 0};
-    while (*f) {
-        const char* lit = f;
-        while (*f && *f != '%') ++f;
-        if (f > lit) fmt_put(&o, lit, (size_t)(f - lit));
-        if (!*f) break;
+    for (;;) {
+        /* Literal text, copied while it is scanned for the next '%'. */
+        char ch;
+        size_t at = o.n;
+        while ((ch = *f) && ch != '%') {
+            if (at < o.room) o.p[at] = ch;
+            ++at;
+            ++f;
+        }
+        o.n = at;
+        if (!ch) break;
         if (*++f == '%') { fmt_put(&o, "%", 1); ++f; continue; }
         bool left = false, zero = false;
         for (;; ++f) {
@@ -511,25 +541,24 @@ static int fmt_v(char* buf, size_t cap, const char* f, va_list ap) {
                 v = size == 0 ? va_arg(ap, unsigned) : size == 1 ? va_arg(ap, unsigned long)
                   : size == 2 ? va_arg(ap, unsigned long long) : va_arg(ap, size_t);
             }
+            bool hex = conv == 'x' || conv == 'X';
+            if (!hex && v <= UINT32_MAX && width == 0) {    /* the usual case: straight into the output */
+                size_t nd = dec32_len((uint32_t)v), len = nd + neg;
+                if (o.n <= o.room && o.room - o.n >= len) {
+                    char* q = o.p + o.n;
+                    if (neg) *q = '-';
+                    dec32_back(q + len, (uint32_t)v);
+                    o.n += len;
+                    continue;
+                }
+            }
             char* e = tmp + sizeof tmp;
             char* d = e;
-            if (conv == 'x' || conv == 'X') {       /* constant bases: shifts and multiplies */
+            if (hex) {                              /* constant bases: shifts and multiplies */
                 const char* digits = conv == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
                 do *--d = digits[v & 15]; while ((v >>= 4));
             } else if (v <= UINT32_MAX) {           /* 32-bit division, two digits at a time */
-                static const char pairs[] =
-                    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
-                    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
-                    "8081828384858687888990919293949596979899";
-                uint32_t w = (uint32_t)v;
-                while (w >= 100) {
-                    uint32_t p = (w % 100) * 2;
-                    w /= 100;
-                    *--d = pairs[p + 1];
-                    *--d = pairs[p];
-                }
-                if (w >= 10) { *--d = pairs[w * 2 + 1]; *--d = pairs[w * 2]; }
-                else *--d = (char)('0' + w);
+                d = dec32_back(e, (uint32_t)v);
             } else {
                 do *--d = (char)('0' + v % 10); while ((v /= 10));
             }

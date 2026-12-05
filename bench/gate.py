@@ -82,10 +82,62 @@ def newconn(port, n):
         s.close()
 
 
+def read_chunked(s, buf):
+    """Read one chunked response; return (body length, leftover bytes)."""
+    while b"\r\n\r\n" not in buf:
+        buf += s.recv(65536)
+    head, _, buf = buf.partition(b"\r\n\r\n")
+    if not head.startswith(b"HTTP/1.1 200"):
+        raise RuntimeError(f"unexpected response: {head[:40]!r}")
+    total = 0
+    while True:
+        while b"\r\n" not in buf:
+            buf += s.recv(65536)
+        line, _, buf = buf.partition(b"\r\n")
+        n = int(line.split(b";")[0], 16)
+        while len(buf) < n + 2:
+            buf += s.recv(65536)
+        total += n
+        buf = buf[n + 2:]
+        if n == 0:
+            return total, buf
+
+
+def stream(port, n):
+    """n requests for GET /stream?n=2000 (2000 formatted lines, chunked), one at a time."""
+    s = socket.create_connection(("127.0.0.1", port))
+    buf = b""
+    for _ in range(n):
+        s.sendall(b"GET /stream?n=2000 HTTP/1.1\r\nHost: x\r\n\r\n")
+        size, buf = read_chunked(s, buf)
+        if size < 15000:
+            raise RuntimeError(f"short /stream response: {size} bytes")
+    s.close()
+
+
+ECHO_BODY = bytes(range(256)) * 256      # 64 KB
+
+
+def echo(port, n):
+    """n POSTs of 64 KB to /echo (streamed back, chunked), one at a time."""
+    s = socket.create_connection(("127.0.0.1", port))
+    buf = b""
+    head = f"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {len(ECHO_BODY)}\r\n\r\n".encode()
+    for _ in range(n):
+        s.sendall(head + ECHO_BODY)
+        size, buf = read_chunked(s, buf)
+        if size != len(ECHO_BODY):
+            raise RuntimeError(f"/echo sent back {size} bytes")
+    s.close()
+
+
 SCENARIOS = {"keepalive": (keepalive, 1000, 6000), "newconn": (newconn, 300, 1800)}
+# Measured only when asked (--scenarios), never checked against the reference.
+EXTRA_SCENARIOS = {"stream": (stream, 20, 120), "echo": (echo, 100, 600)}
 
 
 SERVER_ENV = {}                         # --server-env: environment for the server
+VERBOSE_SYSCALLS = False                # print the breakdown (with --scenarios)
 
 
 def start(cmd, port, timeout):
@@ -169,6 +221,9 @@ def syscalls(server, port, fn, n):
     keys = ("recv", "send", "mod", "wait", "accept")
     if not all(k in after for k in keys):
         raise RuntimeError("the --iostats-server build has no I/O counters (build it with -DIO_STATS)")
+    if VERBOSE_SYSCALLS:
+        print("    syscalls per request: " + ", ".join(
+            f"{k}={(after[k] - before[k]) / reqs:.2f}" for k in after if k != "requests"), flush=True)
     return sum(after[k] - before[k] for k in keys) / reqs
 
 
@@ -184,6 +239,9 @@ def main():
                     help="extra server options, e.g. '--access-log=/dev/null' to measure a feature's cost")
     ap.add_argument("--server-env", action="append", default=[], metavar="NAME=VALUE",
                     help="environment variable for the server (repeatable)")
+    ap.add_argument("--scenarios", default="",
+                    help="comma-separated scenarios to run instead of the gate's (keepalive, newconn, "
+                         "stream, echo); for information: nothing is checked")
     ap.add_argument("--profile", action="store_true",
                     help="also print, per scenario, the functions the instructions go to")
     args = ap.parse_args()
@@ -193,7 +251,14 @@ def main():
 
     ref = json.load(open(args.reference)) if os.path.exists(args.reference) else {}
     got, failed = {}, False
-    for name, (fn, n1, n2) in SCENARIOS.items():
+    chosen = dict(SCENARIOS)
+    global VERBOSE_SYSCALLS
+    VERBOSE_SYSCALLS = bool(args.scenarios)
+    if args.scenarios:
+        every = {**SCENARIOS, **EXTRA_SCENARIOS}
+        chosen = {name: every[name] for name in args.scenarios.split(",")}
+        ref = {}                                # (information only)
+    for name, (fn, n1, n2) in chosen.items():
         PROFILE = (name, n2) if args.profile else None
         i1 = instructions(args.server, args.port, fn, n1)
         i2 = instructions(args.server, args.port, fn, n2)

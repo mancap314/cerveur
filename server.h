@@ -212,6 +212,12 @@ typedef struct http_server_config {
                                   server makes are allowed (others fail with EPERM; handlers
                                   can't open sockets or files); HTTP_SECCOMP_LOG: allowed but
                                   logged by the kernel; HTTP_SECCOMP_OFF (default) */
+
+    /* Upgrades without refusing a connection (Linux): a Unix socket path. A
+       new server started with the same path takes the listening sockets of
+       the one running there, which then drains (drain_ms) and exits. Also:
+       systemd socket activation (LISTEN_FDS) is used when present. */
+    const char* handoff;
 } http_server_config;
 
 enum { HTTP_SECCOMP_OFF, HTTP_SECCOMP_ON, HTTP_SECCOMP_LOG };            /* seccomp */
@@ -231,6 +237,17 @@ int  http_server_run(const http_server_config* cfg, const http_route* routes);
 /* The same from the command line: http_config_init, http_config_parse_args,
    then http_server_run. */
 int  http_server_main(int argc, char* argv[], const http_route* routes);
+/* Change the settings of the running server, from any thread. What can
+   change does at once, for new connections and requests: the timeouts, sizes
+   and rates, the per-address and rate limits, trust_proxy, log_level,
+   log_query, access_log_sample, drain_ms. The rest (addresses, threads, log
+   files and format, admin, hooks, user, seccomp, ...) is logged as needing a
+   restart. Returns how many changed settings need a restart, or -1 if cfg
+   is invalid (nothing changes). Strings are copied.
+   SIGHUP does it with the command line and its --config file read again
+   (http_server_main, or http_config_parse_args before http_server_run); on
+   Windows, call it yourself. */
+int  http_server_reload(const http_server_config* cfg);
 
 /* Every streaming task struct starts with these two fields. The connection
    allocates the struct zeroed, sets x, and resumes it until it's done.

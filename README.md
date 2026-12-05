@@ -436,6 +436,49 @@ static const http_route routes[] = {
   the sends that follow can't exceed it, and a body that ends short closes
   the connection.
 
+## Reloading, draining and upgrading
+
+**Settings from a file.** `--config=FILE` reads options from FILE, one per
+line exactly as on the command line, before the real command line (which
+wins):
+
+    # /etc/cerveur.conf
+    --body-limit=4M
+    --rate-limit=50
+    --trust-proxy=127.0.0.1,::1
+
+**Reload (`SIGHUP`, `systemctl reload`).** The logs are reopened, and the
+command line and its `--config` file are read again. What can change while
+running does so at once, for new connections and requests: timeouts, sizes,
+minimum rates, the per-address and rate limits (also turned on or off),
+`--trust-proxy`, `--log-level`, `--log-query`, `--access-log-sample`,
+`--drain-ms`. A change to anything else (addresses and port, threads, log
+files and format, `--admin`, `--user`, `--seccomp`, ...) is logged as
+needing a restart, and invalid settings change nothing. From code, on any
+platform: `http_server_reload(&cfg)`, which returns how many changes need a
+restart (or -1). The reactors pause for the swap, a few microseconds.
+
+**Graceful shutdown.** On `SIGTERM` (or Ctrl+C), `/readyz` answers 503,
+and for `--drain-ms` every response carries `Connection: close`, so
+keep-alive clients reconnect elsewhere; then the remaining connections are
+closed, WebSockets with 1001.
+
+**Upgrades without refusing a connection (Linux).** Start the server with
+`--handoff=/run/cerveur/handoff.sock`. To upgrade, start the new binary with
+the same options: it connects to that socket, receives the running server's
+listening sockets, starts serving on them and says so; the old server stops
+accepting, drains for `--drain-ms` and exits. Both hold the same sockets in
+between, so connections waiting in the kernel's queue are never refused (the
+tests make requests through two upgrades in a row and check none fails).
+The new server listens on the path in turn, for the next upgrade. The
+socket is created with mode 0600: only the same user can take over.
+
+**systemd socket activation.** With `LISTEN_FDS` set (a `.socket` unit),
+the server uses the sockets systemd opened: one per reactor, or a single
+one shared by all of them (each connection wakes one reactor). systemd
+keeps the socket across restarts, so `systemctl restart` refuses nothing
+either, though connections open in the old process are closed.
+
 ## Running behind a reverse proxy
 
 The proxy handles TLS, HTTP/2 (and HTTP/3 with Caddy) and compression; the
@@ -728,16 +771,17 @@ the dependencies at their pinned versions.
 The test suites run against a running server (they need Python 3 and
 `pip install websockets`, and exit with status 1 if a check fails):
 
-    deploy/run_tests.sh ./server       # starts it, runs all seven suites, stops it
+    deploy/run_tests.sh ./server       # starts it, runs all nine suites, stops it
 
     ./server 8080 &                    # or by hand:
     python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (29 checks)
     python3 test_ws.py 8080        # WebSocket protocol, timers, idle timeouts (35 checks)
     python3 test_ps.py 8080        # pub/sub: rooms, fan-out, ordering, slow subscribers (14 checks)
-    python3 test_config.py ./server    # settings and run-time timeouts (starts its own servers)
+    python3 test_config.py ./server    # settings, --config, reload, drain (starts its own servers)
     python3 test_limits.py ./server    # limits against abuse (starts its own servers)
     python3 test_hooks.py ./server     # hooks, route groups, built-in hooks (starts its own servers)
     python3 test_observability.py ./server   # logs, metrics, health checks (starts its own servers)
+    python3 test_upgrade.py ./server   # Linux: --handoff and socket activation under load
     python3 test_smuggling.py 8080 # request smuggling: 36 malformed or ambiguous requests
 
 `deploy/run_tests.sh` also fails if the server dies, if a sanitizer reports

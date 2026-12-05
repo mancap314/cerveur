@@ -433,7 +433,7 @@ static int reactor_open(struct reactor* r) {
     pthread_mutex_init(&r->inbox_lock, NULL);
     pthread_mutex_init(&r->wq_lock, NULL);
     pthread_mutex_init(&r->jq_lock, NULL);
-    r->lfd = listen_open(r->port);
+    r->lfd = g_ninherit ? listen_inherited(r->id) : listen_open(r->port);
     if (r->lfd == BAD_SOCK) return -1;
 
     r->ep = epoll_create1(0);
@@ -458,8 +458,11 @@ static int reactor_open(struct reactor* r) {
 
 /* Put the listener in the epoll set, or take it out (accepting paused). */
 static void listener_set(struct reactor* r, bool on) {
-    if (r->listening == on) return;
-    struct epoll_event ev = {.events = EPOLLIN, .data.ptr = &LISTENER_TAG};
+    if (r->listening == on || (on && r->lfd == BAD_SOCK)) return;
+    /* One listening socket shared by every reactor (socket activation with a
+       single socket): only one of them is woken per connection. */
+    struct epoll_event ev = {.events = EPOLLIN | (g_listen_shared ? EPOLLEXCLUSIVE : 0),
+                             .data.ptr = &LISTENER_TAG};
     epoll_ctl(r->ep, on ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, r->lfd, &ev);
     r->listening = on;
 }
@@ -580,7 +583,7 @@ static void* reactor_run(void* arg) {
         r->lfd = BAD_SOCK;
     }
 #else
-    close(r->lfd);
+    if (r->lfd != BAD_SOCK) close(r->lfd);
 #endif
     stop_all(r);
     bury_dead(r);

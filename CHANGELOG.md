@@ -33,6 +33,15 @@ change the API).
   `openat2` and `pread64` for them.
 - `http_start_length()`: a streamed body with `Content-Length` instead of
   chunked encoding; sending more than declared is refused.
+- Reloading settings: `--config=FILE` (options, one per line), read again
+  with the command line on `SIGHUP`; `http_server_reload()` from code. Limits,
+  timeouts, rates, trusted proxies and log level change while running; other
+  changes are logged as needing a restart.
+- Graceful shutdown: during `--drain-ms` every response says
+  `Connection: close`.
+- Upgrades without refusing a connection (Linux): `--handoff=PATH` passes the
+  listening sockets to a new server, the old one drains and exits; systemd
+  socket activation (`LISTEN_FDS`). New suite `test_upgrade.py`.
 - Handler debug mode, `-DHTTP_DEBUG` (CMake `CERVEUR_DEBUG`, Meson
   `handler_debug`): the stack is poisoned before each resume, so a local
   variable read after `cco_await` reads `0xA5A5A5A5` instead of a plausible

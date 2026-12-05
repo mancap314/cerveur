@@ -96,14 +96,19 @@ and logs behave as in production.
 
 ## 5. Zero-downtime reload (F7)
 
-- [ ] `SIGHUP` (Linux) / `http_server_reload()`: limits, trusted proxies and
-      log settings that can change apply to new connections and requests;
-      the rest are reported as needing a restart.
-- [ ] Graceful shutdown: `/readyz` down, drain, `Connection: close` on the
-      next response, WebSockets closed with 1001.
-- [ ] Binary upgrade (Linux): systemd socket activation (`LISTEN_FDS`), and
-      handing the listeners to a new process over a Unix socket; the old one
-      drains for `--drain-ms`.
+- [x] `SIGHUP` (Linux) / `http_server_reload()`: limits, timeouts, rates,
+      trusted proxies, log level, query logging and sampling change while
+      running (the reactors park for the swap); the rest is logged as needing
+      a restart; invalid settings change nothing. Settings come from the
+      command line and a new `--config=FILE`, both read again on `SIGHUP`.
+- [x] Graceful shutdown: `/readyz` down, drain with `Connection: close` on
+      every response, WebSockets closed with 1001 (already so).
+- [x] Binary upgrade (Linux): systemd socket activation (`LISTEN_FDS`, one
+      socket per reactor or one shared with `EPOLLEXCLUSIVE`), and
+      `--handoff=PATH`: the listeners passed to a new process over a Unix
+      socket (`SCM_RIGHTS`); the old one stops accepting and drains for
+      `--drain-ms`. `test_upgrade.py` checks no request fails through two
+      upgrades in a row.
 
 ## 6. HTTP client (F2)
 

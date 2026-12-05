@@ -656,6 +656,49 @@ static void test_send_more(void) {
     http_test_stop(t);
 }
 
+/* Settings changed while running: what can change applies to the next
+   request; the rest is counted as needing a restart. */
+static void test_reload(void) {
+    http_test* t = start();
+    http_test_response res;
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.trust_proxy = "10.0.0.0/8";
+    CHECK(http_server_reload(&cfg) == 0);                   /* nothing changed */
+
+    cfg.rate_limit = 1;                                     /* the rate limit, off at start */
+    cfg.rate_burst = 1;
+    CHECK(http_server_reload(&cfg) == 0);
+    http_test_conn* a = http_test_connect(t, "192.0.2.7");
+    http_test_send_request(a, "GET", "/hello/a", NULL, NULL, 0);
+    CHECK(http_test_next(a, &res) == 1 && res.status == 200);
+    http_test_send_request(a, "GET", "/hello/a", NULL, NULL, 0);
+    CHECK(http_test_next(a, &res) == 1 && res.status == 429);
+
+    cfg.rate_limit = 0;                                     /* and off again */
+    CHECK(http_server_reload(&cfg) == 0);
+    http_test_conn* b = http_test_connect(t, "192.0.2.7");
+    http_test_send_request(b, "GET", "/hello/b", NULL, NULL, 0);
+    CHECK(http_test_next(b, &res) == 1 && res.status == 200);
+
+    cfg.trust_proxy = NULL;                                 /* X-Forwarded-For no longer trusted */
+    CHECK(http_server_reload(&cfg) == 0);
+    http_test_conn* p = http_test_connect(t, "10.1.1.1");
+    http_test_send_request(p, "GET", "/whoami", "X-Forwarded-For: 203.0.113.9\r\n", NULL, 0);
+    CHECK(http_test_next(p, &res) == 1 && str_has(res.body, "10.1.1.1"));
+
+    cfg.port = 9999;                                        /* only after a restart */
+    cfg.access_log = "stderr";
+    CHECK(http_server_reload(&cfg) == 2);
+    cfg.port = 8080;
+    cfg.access_log = NULL;
+    cfg.keepalive_ms = 1;                                   /* invalid: nothing changes */
+    CHECK(http_server_reload(&cfg) == -1);
+    CHECK(http_test_request(t, "GET", "/hello/x", NULL, NULL, 0, &res) == 200);
+    http_test_stop(t);
+}
+
 #ifdef HTTP_DEBUG
 static void test_debug(void) {
     http_test* t = start();
@@ -899,7 +942,7 @@ int main(void) {
         {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
-        {"static", test_static},
+        {"static", test_static}, {"reload", test_reload},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},
 #endif

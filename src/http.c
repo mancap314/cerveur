@@ -746,6 +746,8 @@ static bool write_head(http_ctx* x, int status, const char* ctype, int64_t conte
     bool streamed = content_length < 0;
     x->chunked_out = streamed && (x->version_major > 1 || x->version_minor >= 1);
     if (streamed && !x->chunked_out) x->close = true;   /* HTTP/1.0: body ends at close */
+    if (__builtin_expect(atomic_load_explicit(&g_draining, memory_order_relaxed), 0))
+        x->close = true;                        /* shutting down: clients go elsewhere */
     bool keep = x->keep_alive && !x->close;
 
     struct conn* c = x->c;

@@ -109,23 +109,27 @@ static bool parse_number(const char* str, bool suffixes, long long* out) {
     return true;
 }
 
-/* Parse a --trust-proxy list into g_trusted (replacing what's there). */
-static bool parse_trusted(const char* list, bool quiet) {
-    g_ntrusted = 0;
+/* Parse a --trust-proxy list into out[] (up to MAX_TRUSTED entries). */
+static bool trusted_parse(const char* list, bool quiet, cidr* out, int* count) {
+    *count = 0;
     for (const char* p = list; *p; ) {
         const char* comma = strchr(p, ',');
         size_t n = comma ? (size_t)(comma - p) : strlen(p);
         if (n) {
-            if (g_ntrusted == MAX_TRUSTED || !cidr_parse(p, n, &g_trusted[g_ntrusted])) {
+            if (*count == MAX_TRUSTED || !cidr_parse(p, n, &out[*count])) {
                 if (!quiet) fprintf(stderr, "invalid trust_proxy entry: %.*s\n", (int)n, p);
-                g_ntrusted = 0;
+                *count = 0;
                 return false;
             }
-            ++g_ntrusted;
+            ++*count;
         }
         p += n + (comma ? 1 : 0);
     }
     return true;
+}
+/* ... into g_trusted, replacing what's there. */
+static bool parse_trusted(const char* list, bool quiet) {
+    return trusted_parse(list, quiet, g_trusted, &g_ntrusted);
 }
 
 void http_config_init(http_server_config* cfg) {
@@ -173,7 +177,9 @@ static bool config_check(const http_server_config* cfg) {
                 cfg->ws_pong_ms, cfg->ws_ping_ms);
         ok = false;
     }
-    if (cfg->trust_proxy && !parse_trusted(cfg->trust_proxy, false)) ok = false;
+    cidr trusted[MAX_TRUSTED];                  /* (only checked: a reload checks before applying) */
+    int ntrusted;
+    if (cfg->trust_proxy && !trusted_parse(cfg->trust_proxy, false, trusted, &ntrusted)) ok = false;
     if (cfg->log_format != HTTP_LOG_JSON && cfg->log_format != HTTP_LOG_TEXT) {
         fprintf(stderr, "invalid setting: log_format = %d\n", cfg->log_format);
         ok = false;
@@ -183,8 +189,8 @@ static bool config_check(const http_server_config* cfg) {
         ok = false;
     }
 #ifdef _WIN32
-    if (cfg->user || cfg->group || cfg->seccomp) {
-        fprintf(stderr, "invalid settings: user, group and seccomp are Linux only\n");
+    if (cfg->user || cfg->group || cfg->seccomp || cfg->handoff) {
+        fprintf(stderr, "invalid settings: user, group, seccomp and handoff are Linux only\n");
         ok = false;
     }
 #endif
@@ -223,6 +229,7 @@ static void print_config(const http_server_config* cfg) {
     printf("user = %s\ngroup = %s\nseccomp = %s\n", cfg->user ? cfg->user : "(unchanged)",
            cfg->group ? cfg->group : cfg->user ? "(the user's)" : "(unchanged)",
            cfg->seccomp >= 0 && cfg->seccomp <= 2 ? seccomp_names[cfg->seccomp] : "?");
+    printf("handoff = %s\n", cfg->handoff ? cfg->handoff : "(none)");
 }
 
 static void usage(const char* prog) {
@@ -253,15 +260,20 @@ static void usage(const char* prog) {
         "  --group=NAME           Linux: ... and this group (default: the user's own)\n"
         "  --seccomp[=on|log]     Linux: allow only the system calls the server makes (log: the\n"
         "                         kernel logs the others instead of refusing them)\n"
+        "  --handoff=PATH         Linux: take the listening sockets of the server running with\n"
+        "                         the same PATH (it then drains and exits), and offer ours\n"
+        "                         to the next one: upgrades without refusing a connection\n"
+        "  --config=FILE          options from FILE, one per line (--body-limit=4M; '#' starts\n"
+        "                         a comment), before the command line; read again on SIGHUP\n"
         "  --print-config         print the settings that would be used, and exit\n"
         "  --help                 this text\n");
 }
 
-int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
+static int parse_args_inner(http_server_config* cfg, int argc, char* argv[]) {
     enum { OPT_BIND = 1000, OPT_TRUST, OPT_PROXYPROTO, OPT_PRINT, OPT_HELP, OPT_ACCESS, OPT_ERRLOG,
            OPT_FORMAT, OPT_LEVEL, OPT_QUERY, OPT_ADMIN, OPT_DEFER, OPT_USER, OPT_GROUP, OPT_SECCOMP,
-           OPT_NUM = 2000 };
-    struct option opts[NNUM + 16];
+           OPT_HANDOFF, OPT_NUM = 2000 };
+    struct option opts[NNUM + 24];             /* (named options below, NNUM, the end) */
     int n = 0;
     opts[n++] = (struct option){"bind", required_argument, 0, OPT_BIND};
     opts[n++] = (struct option){"trust-proxy", required_argument, 0, OPT_TRUST};
@@ -278,6 +290,7 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
     opts[n++] = (struct option){"user", required_argument, 0, OPT_USER};
     opts[n++] = (struct option){"group", required_argument, 0, OPT_GROUP};
     opts[n++] = (struct option){"seccomp", optional_argument, 0, OPT_SECCOMP};
+    opts[n++] = (struct option){"handoff", required_argument, 0, OPT_HANDOFF};
     for (int i = 0; i < NNUM; ++i)
         opts[n++] = (struct option){num_settings[i].opt, required_argument, 0, OPT_NUM + i};
     opts[n] = (struct option){0, 0, 0, 0};
@@ -310,6 +323,7 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
         case OPT_DEFER:      cfg->defer_accept = true; break;
         case OPT_USER:       cfg->user = optarg; break;
         case OPT_GROUP:      cfg->group = optarg; break;
+        case OPT_HANDOFF:    cfg->handoff = optarg; break;
         case OPT_SECCOMP:
             if (!optarg || strcmp(optarg, "on") == 0) cfg->seccomp = HTTP_SECCOMP_ON;
             else if (strcmp(optarg, "log") == 0) cfg->seccomp = HTTP_SECCOMP_LOG;
@@ -349,6 +363,226 @@ int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
         return 0;
     }
     return -1;
+}
+
+/* --config=FILE: command-line options, one per line ("--body-limit=4M"),
+   blank lines and lines starting with '#' ignored. They come before the
+   real command line, which wins. Returns the combined argument list (its
+   strings stay allocated: settings point into them), or NULL after printing
+   what's wrong. */
+#define CONFIG_FILE_MAX (64 * 1024)
+#define CONFIG_ARGS_MAX 256
+static char** config_expand(int argc, char* argv[], int* out_argc) {
+    const char* path = NULL;
+    int skip = -1, skip_n = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--") == 0) break;
+        if (strncmp(argv[i], "--config=", 9) == 0) { path = argv[i] + 9; skip = i; skip_n = 1; }
+        else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) { path = argv[i + 1]; skip = i; skip_n = 2; }
+    }
+    char** out = calloc((size_t)argc + CONFIG_ARGS_MAX + 1, sizeof *out);
+    if (!out) return NULL;
+    int n = 0;
+    out[n++] = argv[0];
+    if (path) {
+        FILE* f = fopen(path, "rb");
+        char* text = f ? malloc(CONFIG_FILE_MAX + 1) : NULL;
+        size_t len = text ? fread(text, 1, CONFIG_FILE_MAX + 1, f) : 0;
+        if (f) fclose(f);
+        if (!text || len > CONFIG_FILE_MAX) {
+            fprintf(stderr, "%s: --config=%s: %s\n", argv[0], path,
+                    !f ? strerror(errno) : !text ? "out of memory" : "larger than 64 KB");
+            free(text);
+            free(out);
+            return NULL;
+        }
+        text[len] = 0;
+        int line = 0;
+        for (char* p = text; *p; ) {
+            char* end = p + strcspn(p, "\n");
+            char* next = *end ? end + 1 : end;
+            *end = 0;
+            ++line;
+            while (*p == ' ' || *p == '\t') ++p;
+            char* e = p + strlen(p);
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
+            if (*p && *p != '#') {
+                if (strncmp(p, "--", 2) != 0 || strncmp(p, "--config", 8) == 0 || n > CONFIG_ARGS_MAX) {
+                    fprintf(stderr, "%s: --config=%s, line %d: expected one option such as "
+                            "--body-limit=4M%s\n", argv[0], path, line,
+                            n > CONFIG_ARGS_MAX ? " (too many lines)" : "");
+                    free(text);
+                    free(out);
+                    return NULL;
+                }
+                out[n++] = p;
+            }
+            p = next;
+        }
+        /* text stays allocated: the settings point into it */
+    }
+    for (int i = 1; i < argc; ++i)
+        if (i < skip || i >= skip + skip_n) out[n++] = argv[i];
+    *out_argc = n;
+    return out;
+}
+
+/* The command line and the settings it was applied to, for SIGHUP: the
+   reload reads it (and its --config file) again on top of the same base. */
+static struct { bool have; int argc; char** argv; http_server_config base; } g_args;
+
+static int parse_args_all(http_server_config* cfg, int argc, char* argv[]) {
+    int n;
+    char** all = config_expand(argc, argv, &n);
+    if (!all) return 2;
+    int rc = parse_args_inner(cfg, n, all);
+    free(all);                  /* (the array only: its strings stay) */
+    return rc;
+}
+
+int http_config_parse_args(http_server_config* cfg, int argc, char* argv[]) {
+    http_server_config base = *cfg;
+    int rc = parse_args_all(cfg, argc, argv);
+    if (rc < 0) {
+        g_args.have = true;
+        g_args.argc = argc;
+        g_args.argv = argv;
+        g_args.base = base;
+    }
+    return rc;
+}
+
+/* ======================================================================== */
+/* Reloading settings                                                       */
+/* ======================================================================== */
+
+/* Stop the world: every reactor (except the caller's own) waits in
+   reactor_park_check() while the settings change. */
+static void world_stop(void) {
+    pthread_mutex_lock(&g_park.mu);
+    g_park.count = 0;
+    atomic_store(&g_park.want, true);
+    pthread_mutex_unlock(&g_park.mu);
+    int need = 0;
+    for (int i = 0; i < g_nreactors; ++i)
+        if (&g_reactors[i] != tls_reactor) {
+            reactor_notify(&g_reactors[i], NOTE_INBOX);
+            ++need;
+        }
+    pthread_mutex_lock(&g_park.mu);
+    while (g_park.count < need) pthread_cond_wait(&g_park.cv, &g_park.mu);
+    pthread_mutex_unlock(&g_park.mu);
+}
+static void world_start(void) {
+    pthread_mutex_lock(&g_park.mu);
+    atomic_store(&g_park.want, false);
+    ++g_park.gen;
+    pthread_cond_broadcast(&g_park.cv);
+    pthread_mutex_unlock(&g_park.mu);
+}
+
+static bool str_same(const char* a, const char* b) { return a == b || (a && b && strcmp(a, b) == 0); }
+
+/* Settings a reload doesn't change: logged, and counted. */
+static int reload_restart(const char* field) {
+    log_event(NULL, HTTP_LOG_WARN, field, "reload: %s changed, which takes effect only after a restart",
+              field);
+    return 1;
+}
+
+/* Copy what can change while running from n into g_cfg (the world is
+   stopped). Returns how many changed settings need a restart instead. */
+static int reload_apply(const http_server_config* n) {
+    int restart = 0;
+    for (int i = 0; i < NNUM; ++i) {
+        const num_setting* s = &num_settings[i];
+        long long v = num_get(n, s), cur = num_get(&g_cfg, s);
+        if (v == cur) continue;
+        bool fixed = !strcmp(s->field, "blocking_threads") || !strcmp(s->field, "ipv6_prefix")
+                     || !strcmp(s->field, "max_connections");
+        if (fixed) {
+            if (!(s->off == offsetof(http_server_config, max_connections) && v == 0)   /* (0: as before) */
+                && !(g_test && s->off == offsetof(http_server_config, blocking_threads)))  /* (tests: 0) */
+                restart += reload_restart(s->field);
+        } else {
+            num_set(&g_cfg, s, v);
+        }
+    }
+    g_cfg.log_level = n->log_level;
+    g_cfg.log_query = n->log_query;
+    if (!str_same(n->trust_proxy, g_cfg.trust_proxy)) {
+        g_cfg.trust_proxy = n->trust_proxy;
+        g_ntrusted = 0;
+        if (g_cfg.trust_proxy) parse_trusted(g_cfg.trust_proxy, true);
+        if (g_cfg.proxy_protocol && g_ntrusted == 0) parse_trusted("127.0.0.1,::1", true);
+    }
+#define RESTART_IF(cond, name) if (cond) restart += reload_restart(name)
+    RESTART_IF(!str_same(n->bind, g_cfg.bind), "bind");
+    RESTART_IF(n->port != g_cfg.port, "port");
+    RESTART_IF(n->threads != g_cfg.threads, "threads");
+    RESTART_IF(n->proxy_protocol != g_cfg.proxy_protocol, "proxy_protocol");
+    RESTART_IF(!str_same(n->access_log, g_cfg.access_log), "access_log");
+    RESTART_IF(!str_same(n->error_log, g_cfg.error_log), "error_log");
+    RESTART_IF(n->log_format != g_cfg.log_format, "log_format");
+    RESTART_IF(n->log_sink != g_cfg.log_sink, "log_sink");
+    RESTART_IF(!str_same(n->admin, g_cfg.admin), "admin");
+    RESTART_IF(n->defer_accept != g_cfg.defer_accept, "defer_accept");
+    RESTART_IF(!str_same(n->user, g_cfg.user), "user");
+    RESTART_IF(!str_same(n->group, g_cfg.group), "group");
+    RESTART_IF(n->seccomp != g_cfg.seccomp, "seccomp");
+    RESTART_IF(!str_same(n->handoff, g_cfg.handoff), "handoff");
+    RESTART_IF(n->hooks != g_cfg.hooks, "hooks");
+    RESTART_IF(n->app != g_cfg.app, "app");
+    RESTART_IF(n->error_page != g_cfg.error_page, "error_page");
+#undef RESTART_IF
+    rate_init();
+    if (!g_ipt && ipt_needed(g_routes) && !ipt_init())
+        log_event(NULL, HTTP_LOG_ERROR, "reload-ipt", "reload: out of memory for the per-address limits");
+    return restart;
+}
+
+static pthread_mutex_t g_reload_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_server_stopping;          /* (under g_reload_mu) no more reloads */
+
+int http_server_reload(const http_server_config* cfg) {
+    if (!cfg || !config_check(cfg)) {
+        log_event(NULL, HTTP_LOG_ERROR, "reload-invalid", "reload: invalid settings, nothing changed");
+        return -1;
+    }
+    /* A reactor can't wait for the lock: another reload would wait for it to park. */
+    if (tls_reactor ? pthread_mutex_trylock(&g_reload_mu) != 0 : pthread_mutex_lock(&g_reload_mu) != 0) {
+        log_event(NULL, HTTP_LOG_WARN, "reload-busy", "reload: another reload is in progress, nothing changed");
+        return -1;
+    }
+    if (!g_reactors || g_server_stopping) {
+        pthread_mutex_unlock(&g_reload_mu);
+        return -1;
+    }
+    http_server_config n = *cfg;
+    if (n.trust_proxy && !(n.trust_proxy = strdup(n.trust_proxy))) {   /* (kept: the old one may */
+        pthread_mutex_unlock(&g_reload_mu);                               /*  be the caller's) */
+        return -1;
+    }
+    world_stop();
+    int restart = reload_apply(&n);
+    world_start();
+    pthread_mutex_unlock(&g_reload_mu);
+    log_event(NULL, HTTP_LOG_INFO, "reload-done", "settings reloaded%s", restart
+              ? " (some changes need a restart: see above)" : "");
+    return restart;
+}
+
+/* SIGHUP: reopen the logs, and read the command line and --config file again. */
+static void on_sighup(void) {
+    http_log_reopen();
+    if (!g_args.have) return;
+    http_server_config n = g_args.base;
+    if (parse_args_all(&n, g_args.argc, g_args.argv) != -1) {
+        log_event(NULL, HTTP_LOG_ERROR, "reload-args", "reload: the command line or --config file is "
+                  "invalid (see stderr), nothing changed");
+        return;
+    }
+    http_server_reload(&n);
 }
 
 /* ======================================================================== */
@@ -414,6 +648,9 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     int ncpu = online_cpus();
     int nthreads = g_cfg.threads ? g_cfg.threads : (ncpu > 0 ? ncpu : 1);
     int port = g_cfg.port;
+    /* Listeners from systemd or a server we take over from: one per reactor. */
+    if (!upgrade_inherit(&g_cfg)) return 1;
+    if (g_ninherit > 1) nthreads = g_ninherit;
 
     /* File descriptors: raise the soft limit to the hard one, and size
        max_connections from it if it isn't set, keeping some for the event
@@ -454,6 +691,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     }
     if (!metrics_init(routes) || !log_start()) { fprintf(stderr, "could not set up logs and metrics\n"); return 1; }
     if (!admin_start()) return 1;              /* (its port is opened before dropping privileges) */
+    if (g_cfg.handoff && !handoff_listen(g_cfg.handoff)) return 1;    /* (likewise) */
     /* Everything that needs privileges is open: drop them before any server
        thread runs (the log writer and admin threads change user with us). */
     if (!drop_privileges(g_cfg.user, g_cfg.group)) return 1;
@@ -479,6 +717,16 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
         _exit(1);                              /* (threads are running: no clean return) */
     }
     atomic_store(&g_ready, true);
+#ifndef _WIN32
+    if (g_ninherit) {
+        struct sockaddr_storage la;
+        socklen_t lal = sizeof la;
+        if (getsockname(g_inherit[0], (struct sockaddr*)&la, &lal) == 0)
+            port = ntohs(la.ss_family == AF_INET6 ? ((struct sockaddr_in6*)&la)->sin6_port
+                                                  : ((struct sockaddr_in*)&la)->sin_port);
+        printf("listening sockets: %s\n", g_inherit_from);
+    }
+#endif
 
     printf("listening on %s port %d with %d reactor thread(s)%s%s, %d trusted prox%s, "
            "%d blocking-job thread(s), up to %d connections%s%s%s\n",
@@ -488,12 +736,24 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
            g_cfg.user ? g_cfg.user : "", g_cfg.seccomp == HTTP_SECCOMP_ON ? ", seccomp on"
            : g_cfg.seccomp == HTTP_SECCOMP_LOG ? ", seccomp logging" : "");
     fflush(stdout);
+    if (!upgrade_start()) _exit(1);            /* (tells the server we took over from) */
 
-    stop_signals_wait(log_reopen_on_hup);
+    stop_signals_wait(on_sighup);
 
     /* Shutting down: say so on /readyz first, so load balancers stop sending
-       new requests, and keep serving for drain_ms. */
+       new requests, and keep serving for drain_ms, every response closing its
+       connection. After a handoff, stop accepting first: the new process
+       takes every new connection. */
+    pthread_mutex_lock(&g_reload_mu);
+    g_server_stopping = true;
+    pthread_mutex_unlock(&g_reload_mu);
     atomic_store(&g_ready, false);
+    atomic_store(&g_draining, true);
+    if (atomic_load(&g_handed_off)) {
+        printf("\nhanded over to the new process: no longer accepting\n");
+        atomic_store(&g_stop_accepting, true);
+        for (int i = 0; i < nthreads; ++i) reactor_notify(&g_reactors[i], NOTE_INBOX);
+    }
     if (g_cfg.drain_ms > 0) {
         printf("\ndraining for %d ms (/readyz now says 503)...\n", g_cfg.drain_ms);
         fflush(stdout);
@@ -511,6 +771,7 @@ int http_server_run(const http_server_config* cfg, const http_route* routes) {
     /* Running jobs finish (queued ones are dropped); then whatever came back
        to a stopped reactor is released, with the task structs it kept alive. */
     pool_stop();
+    upgrade_stop();
     admin_stop();
     log_stop();                                      /* (after the reactors: they log until the end) */
     for (int i = 0; i < nthreads; ++i) {             /* close after join: others wrote to them */

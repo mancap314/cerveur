@@ -162,6 +162,17 @@ static _Atomic uint64_t g_ps_published, g_ps_delivered, g_ps_dropped, g_jobs_sub
 static _Atomic int64_t g_ps_topics, g_ps_subscriptions;                  /* gauges, any thread */
 
 static _Atomic bool g_ready;                /* /readyz: serving, and not shutting down */
+static _Atomic bool g_draining;             /* shutting down: responses say Connection: close */
+static _Atomic bool g_stop_accepting;       /* handed over to a new process: close the listeners */
+
+/* Stopping the world for a settings reload (http_server_reload). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    _Atomic bool want;          /* reactors should park */
+    int count;                  /* ... how many have */
+    unsigned gen;               /* ... until this changes */
+} g_park = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
 /* "2026-12-04T16:57:02" for one second, so log lines in it don't format it again. */
 struct iso_cache { time_t sec; char s[20]; };

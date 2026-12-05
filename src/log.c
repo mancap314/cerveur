@@ -198,7 +198,6 @@ static void log_stop(void) {
     g_log.started = false;
 }
 
-static void log_reopen_on_hup(void) { http_log_reopen(); }
 
 int http_log_reopen(void) {
     pthread_mutex_lock(&g_log.mu);

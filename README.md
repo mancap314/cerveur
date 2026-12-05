@@ -124,7 +124,7 @@ Useful compile-time options:
 | Option | Effect |
 |---|---|
 | `-DSERVER_NO_MAIN` | Build as a library: leaves out the demo routes and `main()` (see below). |
-| `-DOUT_CAP=131072` | Larger response buffer per active request: about 10% less CPU for large bodies, at the cost of memory for every open WebSocket or SSE stream (default 32768). |
+| `-DOUT_CAP=131072` | Larger starting response buffer per active request (default 32768), at the cost of memory for every open WebSocket or SSE stream. Rarely needed now: a streamed response that produces bulk data grows its buffer to 128 KB for the rest of the request. |
 | `-DIO_STATS` | Count system calls per request (reads, writes, wasted calls, accepts), shown by `GET /stats` and by `bench.py`. |
 | `-DTIMEOUT_MS=…`, `-DWS_PING_MS=…`, … | Shorter timers, used by the test build (`deploy/build_test_server.sh`). |
 

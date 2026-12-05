@@ -44,6 +44,9 @@ change the API).
   latency histograms, outcomes, limits, connections, WebSockets, pub/sub,
   jobs, ...), on a separate admin listener (`--admin`) with `/healthz` and
   `/readyz`; `--drain-ms`; `http_metrics_write()`.
+- `--defer-accept` (Linux): accept connections once their first bytes
+  arrive (TCP_DEFER_ACCEPT); one system call less per connection.
+- `bench/axum/`: the Axum server the benchmarks compare with.
 - `test_observability.py`, `fuzz/fuzz_log.c`; the performance gate prints
   where instructions go when it fails, and reports the cost of optional
   features.
@@ -63,6 +66,12 @@ change the API).
   rates now cut them off.
 
 ### Changed
+- Streamed output: `http_sendf` formats straight into the output buffer;
+  the streaming loop doesn't flush while more request body is already
+  buffered; a streamed response that keeps filling its 32 KB buffer gets a
+  128 KB one for the rest of the request. On Linux, `/stream` (2,000
+  formatted lines) and `/echo` (64 KB) went from 24–31% and 20–25% behind
+  Axum to level with it.
 - Response heads are written without the printf-like formatter, and request
   contexts no longer zero arrays they only use up to a count: with every
   feature above at its default, a keep-alive request costs 31% fewer

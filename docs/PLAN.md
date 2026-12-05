@@ -58,16 +58,39 @@ The broader roadmap is in [ROADMAP.md](ROADMAP.md).
       *With one chunk per line (`/stream-items?n=2000`, 16 connections,
       5 s), Axum does 1,220 rps against cerveur's 13,930. Full results in
       docs/LINUX_RESULTS.md, step 11.*
-- [ ] `stream`: close the 30% gap to Axum. cerveur spends ~122 µs of user
+- [x] `stream`: close the 30% gap to Axum. cerveur spends ~122 µs of user
       time per request against Axum's ~89, so the cost is in our own code
       (chunk formatting and copying); profile it with callgrind first.
-- [ ] `echo`: close the 25% gap to Axum and fix its tail. cerveur's p99 is
+      *Profile (bench/gate.py --scenarios stream): 73% of the instructions
+      in the printf-like formatter, called 2,000 times per request through
+      http_sendf. http_sendf now formats straight into the output buffer,
+      and the formatter skips empty padding and writes decimals two digits
+      at a time. CI load test, against Axum: 39,500–40,000 against
+      38,800–39,300 requests/s (it was −24% to −31%). p99 is still higher
+      (0.9–1.1 against 0.63 ms). To confirm on the Linux laptop (LINUX.md
+      step 11).*
+- [x] `echo`: close the 25% gap to Axum and fix its tail. cerveur's p99 is
       3–3.8 ms against Axum's 0.5–0.6 ms, and it spends ~35 µs per request in
       the kernel against ~27: look at how the body is read and written back
-      (read sizes, number of `write` calls, buffer growth).
+      (read sizes, number of `write` calls, buffer growth). *6 `send` calls
+      per 64 KB echo: the streaming loop flushed after every handler step,
+      and the 32 KB output buffer filled twice. Now the loop doesn't flush
+      while more body is already buffered, and a streamed response that
+      keeps filling its buffer gets a 128 KB one (as the input buffer grows):
+      1 `send` per echo. CI load test: 77,000–79,500 against Axum's
+      78,500–78,700 requests/s, p99 0.28–0.37 against 0.30 ms. To confirm on
+      the Linux laptop.*
 - [ ] `newconn`: same rps and 36% less CPU than Axum, but a p99 of 20.5 ms
       against 16.7 ms. Check the accept path (backlog, how many connections
-      a reactor accepts per wakeup, `SO_REUSEPORT` spread).
+      a reactor accepts per wakeup, `SO_REUSEPORT` spread). *Not reproduced
+      in CI: on one runner cerveur was ahead (62,500 against 56,000
+      requests/s, p99 0.63 against 1.04 ms), on another behind (33,000
+      against 35,500, p99 1.5–1.8 against 1.1–1.2). Tried: one listener
+      shared by the reactors with EPOLLEXCLUSIVE instead of SO_REUSEPORT:
+      no difference, removed. Added `--defer-accept` (TCP_DEFER_ACCEPT,
+      opt-in because a silent client then waits in the kernel): −6.7%
+      instructions and one system call less per connection. Next: measure
+      on the laptop with and without `--defer-accept`.*
 - [x] Save the matching Windows baseline as `bench/baseline-windows.json`.
       (The laptop was busy: p99 latencies of 33 ms show the noise.)
 - [x] CI gate that doesn't depend on timing: a job that runs 10,000 keep-alive

@@ -171,6 +171,9 @@
 #include <getopt.h>
 #include <limits.h>
 #include <float.h>
+#ifdef HTTP_YYJSON
+#include "yyjson/yyjson.h"         /* the optional JSON reader: http_json_body() */
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>

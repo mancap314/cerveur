@@ -2,3 +2,4 @@ option('hardening', type: 'boolean', value: true,
        description: 'Hardened compiler and linker flags (stack protector, FORTIFY_SOURCE, RELRO, ...)')
 option('demo', type: 'boolean', value: true, description: 'Build and install the demo server (cerveur-demo)')
 option('tests', type: 'boolean', value: true, description: 'Build the C tests (meson test)')
+option('yyjson', type: 'boolean', value: true, description: 'The JSON reader, http_json_body() (yyjson, compiled in)')

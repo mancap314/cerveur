@@ -43,6 +43,11 @@ jobs:
         run: |
           ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include tests/test_unit.c lib.o api.o http.o llhttp.o -o test_unit
           ./test_unit
+          # again with the JSON reader (yyjson) compiled in
+          ${{ matrix.cc }} -std=gnu11 -O2 -c yyjson/yyjson.c -o yyjson.o
+          ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_YYJSON -c server.c -o lib_yy.o
+          ${{ matrix.cc }} -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DHTTP_YYJSON tests/test_unit.c lib_yy.o yyjson.o api.o http.o llhttp.o -o test_unit_yy
+          ./test_unit_yy
       - name: Tests
         run: deploy/run_tests.sh ./server
 
@@ -80,7 +85,7 @@ jobs:
         run: clang -std=gnu11 -O1 -g ${{ matrix.flags }} -pthread -Illhttp/include -o server server.c $LLHTTP
       - name: C tests (in-process test client)
         run: |
-          clang -std=gnu11 -O1 -g ${{ matrix.flags }} -pthread -Illhttp/include -DSERVER_NO_MAIN               -o test_unit server.c tests/test_unit.c $LLHTTP
+          clang -std=gnu11 -O1 -g ${{ matrix.flags }} -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_YYJSON -o test_unit server.c tests/test_unit.c yyjson/yyjson.c $LLHTTP
           env ${{ matrix.options }} ./test_unit
       - name: Tests
         run: env ${{ matrix.options }} deploy/run_tests.sh ./server
@@ -477,6 +482,10 @@ jobs:
         run: |
           gcc -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include tests/test_unit.c lib.o api.o http.o llhttp.o -o test_unit.exe -lws2_32
           ./test_unit.exe
+          gcc -std=gnu11 -O2 -c yyjson/yyjson.c -o yyjson.o
+          gcc -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_YYJSON -c server.c -o lib_yy.o
+          gcc -std=gnu11 -O2 $WARN -Werror -pthread -Illhttp/include -DHTTP_YYJSON tests/test_unit.c lib_yy.o yyjson.o api.o http.o llhttp.o -o test_unit_yy.exe -lws2_32
+          ./test_unit_yy.exe
       - name: Tests
         run: PYTHON=python deploy/run_tests.sh ./server.exe
       - name: Accepting fails (fault injection)

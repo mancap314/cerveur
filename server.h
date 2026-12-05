@@ -339,6 +339,16 @@ http_str    http_json_text(const http_json* j);                      /* the docu
 void        http_json_respond(http_ctx* x, int status, http_json* j);   /* application/json; frees */
 void        http_json_free(http_json* j);
 
+/* JSON reader: the buffered request body parsed by yyjson (strict RFC 8259),
+   or NULL if it isn't JSON. Parsed once, freed with the request; read it
+   with yyjson's API (#include <cerveur/yyjson.h>, or yyjson/yyjson.h):
+       yyjson_val* root = yyjson_doc_get_root(http_json_body(x));
+       const char* name = yyjson_get_str(yyjson_obj_get(root, "name"));
+   Only in builds with yyjson (CMake and Meson: on by default; by hand:
+   -DHTTP_YYJSON and yyjson/yyjson.c, from deploy/fetch_deps.sh). */
+struct yyjson_doc;
+struct yyjson_doc* http_json_body(http_ctx* x);
+
 void        http_redirect(http_ctx* x, int status, const char* location);   /* 301/302/303/307/308 */
 /* Does the Accept header allow this media type ("application/json")? Wildcards
    and q-values count (q=0 refuses); no Accept header allows anything. */

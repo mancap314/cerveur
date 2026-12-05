@@ -12,6 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef HTTP_YYJSON
+#include "../yyjson/yyjson.h"
+#endif
 
 static int g_checks, g_failed;
 #define CHECK(cond) do { ++g_checks; if (!(cond)) { ++g_failed; \
@@ -228,6 +231,22 @@ static void h_json_bad(http_ctx* x) {
     http_json_end(&j);
     http_json_respond(x, 200, &j);
 }
+#ifdef HTTP_YYJSON
+/* {"a": 1, "b": 2, "name": "..."} -> {"sum": 3, "hello": "..."} */
+static void h_sum(http_ctx* x) {
+    yyjson_val* root = yyjson_doc_get_root(http_json_body(x));
+    if (!yyjson_is_obj(root)) { http_respond(x, 400, "text/plain", "not JSON\n", 9); return; }
+    http_json j;
+    http_json_init(&j);
+    http_json_object(&j);
+    http_json_key(&j, "sum");
+    http_json_int(&j, yyjson_get_sint(yyjson_obj_get(root, "a")) + yyjson_get_sint(yyjson_obj_get(root, "b")));
+    http_json_key(&j, "hello");
+    http_json_string(&j, yyjson_get_str(yyjson_obj_get(root, "name")));
+    http_json_end(&j);
+    http_json_respond(x, 200, &j);
+}
+#endif
 static void h_redirect(http_ctx* x) { http_redirect(x, 303, "/elsewhere"); }
 static void h_accept(http_ctx* x) {
     http_respondf(x, 200, "text/plain", "%d%d%d", http_accepts(x, "application/json"),
@@ -253,6 +272,9 @@ static const http_route routes[] = {
     {"GET",  "/json",        .handle = h_json},
     {"GET",  "/json-bad",    .handle = h_json_bad},
     {"GET",  "/redirect",    .handle = h_redirect},
+#ifdef HTTP_YYJSON
+    {"POST", "/sum",         .handle = h_sum},
+#endif
     {"GET",  "/accept",      .handle = h_accept},
     {.pattern = "/admin/", .group = admin_routes, .hooks = guard_list},
     {0},
@@ -516,6 +538,13 @@ static void test_helpers(void) {
                         "\"list\":[1.5,true,null,null],\"empty\":{}}");
     CHECK(http_test_request(t, "GET", "/json-bad", NULL, NULL, 0, &res) == 500);
 
+#ifdef HTTP_YYJSON
+    static const char doc[] = "{\"a\": 40, \"b\": 2, \"name\": \"<b>\"}";
+    CHECK(http_test_request(t, "POST", "/sum", "Content-Type: application/json\r\n", doc, sizeof doc - 1, &res) == 200);
+    CHECK_STR(res.body, "{\"sum\":42,\"hello\":\"\\u003cb\\u003e\"}");
+    CHECK(http_test_request(t, "POST", "/sum", NULL, "{\"a\": 1,}", 9, &res) == 400);
+    CHECK(http_test_request(t, "POST", "/sum", NULL, "[1, 2]", 6, &res) == 400);
+#endif
     CHECK(http_test_request(t, "GET", "/redirect", NULL, NULL, 0, &res) == 303);
     CHECK_STR(http_test_header(&res, "location"), "/elsewhere");
 

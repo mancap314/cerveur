@@ -350,6 +350,19 @@ void http_json_respond(http_ctx* x, int status, http_json* j) {
     http_json_free(j);
 }
 
+/* JSON reader (yyjson, in builds with HTTP_YYJSON): the buffered body,
+   parsed once; the document is freed with the request. */
+#ifdef HTTP_YYJSON
+struct yyjson_doc* http_json_body(http_ctx* x) {
+    if (x->json_doc) return x->json_doc;
+    http_str b = http_body(x);
+    if (!b.len) return NULL;
+    yyjson_read_err err;
+    x->json_doc = yyjson_read_opts((char*)(uintptr_t)b.ptr, b.len, YYJSON_READ_NOFLAG, NULL, &err);
+    return x->json_doc;
+}
+#endif
+
 /* ======================================================================== */
 /* Redirects and content negotiation                                        */
 /* ======================================================================== */

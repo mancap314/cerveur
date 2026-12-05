@@ -74,10 +74,28 @@ static void log_chown(uid_t uid, gid_t gid) {
 }
 #endif
 
+/* Open a log file for appending. A new one is readable by its owner and
+   group only (0640, less with the umask): access logs hold client addresses
+   and paths. */
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+static FILE* log_fopen(const char* path) {
+#ifdef _WIN32
+    return fopen(path, "a");
+#else
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0640);
+    if (fd < 0) return NULL;
+    FILE* f = fdopen(fd, "a");
+    if (!f) close(fd);
+    return f;
+#endif
+}
+
 static void log_reopen_files(void) {
     for (int ch = 0; ch < LOG_NCHAN; ++ch) {
         if (!g_log.own[ch]) continue;
-        FILE* f = fopen(g_log.path[ch], "a");
+        FILE* f = log_fopen(g_log.path[ch]);
         if (!f) continue;                       /* keep writing to the old one */
         fclose(g_log.f[ch]);
         g_log.f[ch] = f;
@@ -127,7 +145,7 @@ static bool log_open_channel(int ch, const char* where) {
     if (!where || strcmp(where, "off") == 0) return true;
     if (strcmp(where, "stderr") == 0) { g_log.f[ch] = stderr; return true; }
     if (strcmp(where, "stdout") == 0) { g_log.f[ch] = stdout; return true; }
-    g_log.f[ch] = fopen(where, "a");
+    g_log.f[ch] = log_fopen(where);
     if (!g_log.f[ch]) { perror(where); return false; }
     g_log.own[ch] = true;
     g_log.path[ch] = where;

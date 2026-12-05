@@ -7,10 +7,13 @@ name: Release
 #   - SHA256SUMS.sigstore.json: cosign bundle for SHA256SUMS
 #   - build provenance for every archive, in GitHub's attestation store
 # Verifying a download: see "Verifying a release" in the README.
-# Run by hand (workflow_dispatch), it does everything except publishing.
+# Run by hand, or on a branch that changes it, it does everything except publishing.
 on:
   push:
     tags: ["v*"]
+    # a dry run (no release) whenever the release machinery changes on a branch
+    branches: ["**"]
+    paths: [".github/workflows/release.yml", "CMakeLists.txt", "deploy/sbom.py"]
   workflow_dispatch:
 
 permissions:

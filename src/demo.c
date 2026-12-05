@@ -456,16 +456,21 @@ static void h_api_ping(http_ctx* x) {
 /* GET /hooks-stats - the counts kept by the `after` hooks. */
 static void h_hooks_stats(http_ctx* x) {
     char buf[1024];
-    int n = 0;
+    size_t n = 0;
+    /* (append while there is room; snprintf returns what it would have written) */
+#define HS_APPEND(...) do { if (n < sizeof buf) { int k_ = snprintf(buf + n, sizeof buf - n, __VA_ARGS__); \
+                                                if (k_ > 0) n += (size_t)k_; } } while (0)
     for (int level = 0; level < 2; ++level) {
-        n += snprintf(buf + n, sizeof buf - (size_t)n, "%s", level ? "api" : "server");
+        HS_APPEND("%s", level ? "api" : "server");
         for (int i = 0; i < DEMO_NOUT; ++i)
-            n += snprintf(buf + n, sizeof buf - (size_t)n, " %s=%ld", demo_outcomes[i], atomic_load(&g_demo_after[level][i]));
-        n += snprintf(buf + n, sizeof buf - (size_t)n, "\n");
+            HS_APPEND(" %s=%ld", demo_outcomes[i], atomic_load(&g_demo_after[level][i]));
+        HS_APPEND("\n");
     }
-    n += snprintf(buf + n, sizeof buf - (size_t)n, "last status=%d in=%ld out=%ld\n", atomic_load(&g_demo_last_status),
-                  atomic_load(&g_demo_last_in), atomic_load(&g_demo_last_out));
-    http_respond(x, 200, "text/plain", buf, (size_t)n);
+    HS_APPEND("last status=%d in=%ld out=%ld\n", atomic_load(&g_demo_last_status),
+              atomic_load(&g_demo_last_in), atomic_load(&g_demo_last_out));
+#undef HS_APPEND
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    http_respond(x, 200, "text/plain", buf, n);
 }
 
 static const char* const demo_origins[] = {"https://app.example", NULL};

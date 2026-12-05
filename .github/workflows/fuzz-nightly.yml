@@ -51,18 +51,18 @@ jobs:
           gcc -std=gnu11 -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o seeds
           mkdir -p corpus new && ./seeds --write-seeds corpus && ./seeds --write-dict fuzz.dict
           clang -std=gnu11 -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
-              -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o fuzz
+              -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o fuzzer
           echo "corpus: $(ls corpus | wc -l) inputs"
       - name: Fuzz for ${{ env.SECONDS_PER_TARGET }} s
         run: |
           # new inputs go to new/; the kept corpus is read
-          ./fuzz -max_total_time=$SECONDS_PER_TARGET -timeout=10 -rss_limit_mb=2048 -dict=fuzz.dict \
+          ./fuzzer -max_total_time=$SECONDS_PER_TARGET -timeout=10 -rss_limit_mb=2048 -dict=fuzz.dict \
               -print_final_stats=1 -artifact_prefix=crash-${{ matrix.target }}- new corpus
       - name: Minimise the corpus
         if: always()
         run: |
           mkdir -p min
-          ./fuzz -merge=1 -timeout=10 -rss_limit_mb=2048 min corpus new 2>&1 | tail -3
+          ./fuzzer -merge=1 -timeout=10 -rss_limit_mb=2048 min corpus new 2>&1 | tail -3
           rm -rf corpus && mv min corpus
           echo "corpus: $(ls corpus | wc -l) inputs, $(du -sh corpus | cut -f1)"
       - name: Keep the corpus

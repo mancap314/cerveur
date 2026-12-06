@@ -1,6 +1,7 @@
 """Write the SBOM (SPDX 2.3, JSON) of a cerveur release: cerveur itself and
-the two dependencies compiled into it, at the versions deploy/fetch_deps.sh
-pins (llhttp by release tag, STC by commit and SHA-256).
+the dependencies compiled into it, at the versions deploy/fetch_deps.sh
+pins (llhttp by release tag, STC by commit and SHA-256, yyjson by tag and
+SHA-256).
 
   python deploy/sbom.py VERSION > cerveur-VERSION.spdx.json
 
@@ -14,14 +15,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def pinned():
     src = open(os.path.join(ROOT, "deploy", "fetch_deps.sh"), encoding="utf-8").read()
     get = lambda k: re.search(rf"^{k}=(\S+)", src, re.M).group(1)
-    return get("STC_COMMIT"), get("STC_SHA256"), get("LLHTTP_TAG")
+    return (get("STC_COMMIT"), get("STC_SHA256"), get("LLHTTP_TAG"), get("YYJSON_TAG"),
+            get("YYJSON_C_SHA256"), get("YYJSON_H_SHA256"))
 
 def sha256(path):
     with open(path, "rb") as f: return hashlib.sha256(f.read()).hexdigest()
 
 def main():
     version = sys.argv[1].lstrip("v")
-    stc_commit, stc_sha, llhttp_tag = pinned()
+    stc_commit, stc_sha, llhttp_tag, yyjson_tag, yyjson_c_sha, yyjson_h_sha = pinned()
     llhttp_version = llhttp_tag.split("/v")[-1]
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     pkgs = [
@@ -44,6 +46,13 @@ def main():
          "supplier": "Organization: stclib", "primaryPackagePurpose": "LIBRARY",
          "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
                            "referenceLocator": f"pkg:github/stclib/stcsingle@{stc_commit}"}]},
+        {"SPDXID": "SPDXRef-yyjson", "name": "yyjson", "versionInfo": yyjson_tag,
+         "downloadLocation": f"git+https://github.com/ibireme/yyjson@{yyjson_tag}",
+         "licenseConcluded": "MIT", "licenseDeclared": "MIT", "copyrightText": "NOASSERTION",
+         "supplier": "Person: ibireme", "primaryPackagePurpose": "LIBRARY",
+         "comment": f"src/yyjson.c SHA-256 {yyjson_c_sha}, src/yyjson.h SHA-256 {yyjson_h_sha}",
+         "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+                           "referenceLocator": f"pkg:github/ibireme/yyjson@{yyjson_tag}"}]},
     ]
     stc_file = os.path.join(ROOT, "stc", "coroutine.h")
     if os.path.exists(stc_file) and sha256(stc_file) != stc_sha:
@@ -58,6 +67,7 @@ def main():
         "relationships": [
             {"spdxElementId": "SPDXRef-cerveur", "relationshipType": "STATIC_LINK", "relatedSpdxElement": "SPDXRef-llhttp"},
             {"spdxElementId": "SPDXRef-cerveur", "relationshipType": "STATIC_LINK", "relatedSpdxElement": "SPDXRef-stc"},
+            {"spdxElementId": "SPDXRef-cerveur", "relationshipType": "STATIC_LINK", "relatedSpdxElement": "SPDXRef-yyjson"},
         ],
     }
     json.dump(doc, sys.stdout, indent=2)

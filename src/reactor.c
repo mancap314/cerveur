@@ -148,6 +148,9 @@ static void listener_set(struct reactor* r, bool on);
 static void accept_all(struct reactor* r) {
     struct sockaddr_storage sa;
     socklen_t salen = sizeof sa;
+    /* (an event from before the listener was closed in the same batch: after
+       a handoff, reactor_control() closes it) */
+    if (r->lfd == BAD_SOCK || !r->listening) return;
     for (;;) {
         if (atomic_load_explicit(&r->active, memory_order_relaxed) >= r->conn_share) {
             r->accept_full = true;              /* the rest waits in the kernel's backlog */
@@ -167,6 +170,8 @@ static void accept_all(struct reactor* r) {
                 listener_set(r, false);
                 break;
             }
+            if (e == EBADF || e == EINVAL || e == ENOTSOCK || e == EOPNOTSUPP) break;   /* not a listener
+                                                   (any more): retrying would spin */
             continue;                           /* that connection failed (ECONNABORTED, ...) */
         }
         struct conn* c = conn_new(r, fd, (struct sockaddr*)&sa);
@@ -340,11 +345,39 @@ static void adopt_one(struct reactor* r, struct conn* c, bool moved) {
 #endif
 }
 
+#ifndef _WIN32
+static void listener_set(struct reactor* r, bool on);     /* src/eventloop.c */
+#endif
+
+/* Requests from the main thread, which wakes reactors through their inbox:
+   park while the settings change (a reload), or stop accepting (a new
+   process took the listeners over). */
+static void reactor_control(struct reactor* r) {
+    if (atomic_load_explicit(&g_park.want, memory_order_acquire)) {
+        pthread_mutex_lock(&g_park.mu);
+        if (atomic_load(&g_park.want)) {
+            unsigned gen = g_park.gen;
+            ++g_park.count;
+            pthread_cond_broadcast(&g_park.cv);
+            while (gen == g_park.gen) pthread_cond_wait(&g_park.cv, &g_park.mu);
+        }
+        pthread_mutex_unlock(&g_park.mu);
+    }
+#ifndef _WIN32
+    if (atomic_load_explicit(&g_stop_accepting, memory_order_acquire) && r->lfd != BAD_SOCK) {
+        listener_set(r, false);
+        sock_close(r->lfd);     /* (the new process has its own copy of the socket) */
+        r->lfd = BAD_SOCK;
+    }
+#endif
+}
+
 /* Take ownership of everything other reactors have sent us. */
 static void adopt_inbox(struct reactor* r) {
 #ifndef _WIN32
     notify_drain(r->inboxfd);
 #endif
+    reactor_control(r);
     pthread_mutex_lock(&r->inbox_lock);
     struct conn* list = r->inbox;
     r->inbox = NULL;

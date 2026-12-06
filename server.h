@@ -212,9 +212,16 @@ typedef struct http_server_config {
                                   server makes are allowed (others fail with EPERM; handlers
                                   can't open sockets or files); HTTP_SECCOMP_LOG: allowed but
                                   logged by the kernel; HTTP_SECCOMP_OFF (default) */
+
+    /* Upgrades without refusing a connection (Linux): a Unix socket path. A
+       new server started with the same path takes the listening sockets of
+       the one running there, which then drains (drain_ms) and exits. Also:
+       systemd socket activation (LISTEN_FDS) is used when present. */
+    const char* handoff;
 } http_server_config;
 
-enum { HTTP_SECCOMP_OFF, HTTP_SECCOMP_ON, HTTP_SECCOMP_LOG };            /* seccomp */
+enum { HTTP_SECCOMP_OFF, HTTP_SECCOMP_ON, HTTP_SECCOMP_LOG,             /* seccomp */
+       HTTP_SECCOMP_CLIENT };   /* ON, plus outgoing connections (http_client_request) */
 enum { HTTP_LOG_ERROR, HTTP_LOG_WARN, HTTP_LOG_INFO, HTTP_LOG_DEBUG };   /* log levels */
 enum { HTTP_LOG_JSON, HTTP_LOG_TEXT };                                   /* log formats */
 enum { HTTP_LOG_ACCESS, HTTP_LOG_ERRORS };                               /* log_sink channels */
@@ -231,6 +238,17 @@ int  http_server_run(const http_server_config* cfg, const http_route* routes);
 /* The same from the command line: http_config_init, http_config_parse_args,
    then http_server_run. */
 int  http_server_main(int argc, char* argv[], const http_route* routes);
+/* Change the settings of the running server, from any thread. What can
+   change does at once, for new connections and requests: the timeouts, sizes
+   and rates, the per-address and rate limits, trust_proxy, log_level,
+   log_query, access_log_sample, drain_ms. The rest (addresses, threads, log
+   files and format, admin, hooks, user, seccomp, ...) is logged as needing a
+   restart. Returns how many changed settings need a restart, or -1 if cfg
+   is invalid (nothing changes). Strings are copied.
+   SIGHUP does it with the command line and its --config file read again
+   (http_server_main, or http_config_parse_args before http_server_run); on
+   Windows, call it yourself. */
+int  http_server_reload(const http_server_config* cfg);
 
 /* Every streaming task struct starts with these two fields. The connection
    allocates the struct zeroed, sets x, and resumes it until it's done.
@@ -269,6 +287,147 @@ bool        http_send(http_ctx* x, const void* data, size_t len);      /* await:
 bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
 #define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
+/* A streamed body whose length is known up front: Content-Length instead of
+   chunked encoding (a file, a download). The sends after it may add up to
+   `length` bytes; more is dropped, and a body that ends short closes the
+   connection (the client sees it incomplete). Never a body for HEAD, 204, 304. */
+void        http_start_length(http_ctx* x, int status, const char* ctype, uint64_t length);
+
+/* Sending more than fits, without keeping a position in the task struct:
+
+   http_send_all: a buffer of any size, sent piece by piece as the output
+   buffer empties; true once it is all queued. The position is kept in the
+   request, so the buffer (data and len) must be the same on every resume:
+   static data, the heap, or a field of the task struct, never a local.
+       cco_await(http_send_all(x, t->report, t->report_len));
+
+   http_send_from: a producer callback fills the output buffer directly:
+   fn(arg, buf, cap) writes at most cap bytes (cap >= HTTP_FILL_MIN) and
+   returns how many, 0 when it has no more, or -1 to abort the response (the
+   connection closes and the client sees it incomplete). It is called again
+   until it returns 0 or -1; its state lives in arg (the task struct, usually).
+       cco_await(http_send_from(x, next_row, t));
+   Both need the response started or start a 200 application/octet-stream. */
+typedef long (*http_fill_fn)(void* arg, char* buf, size_t cap);
+#define HTTP_FILL_MIN 1024
+bool        http_send_all(http_ctx* x, const void* data, size_t len);      /* await */
+bool        http_send_from(http_ctx* x, http_fill_fn fn, void* arg);       /* await */
+
+/* ---- Helpers: query strings, forms, cookies, JSON, redirects ----
+   Query and form values are decoded (%XX, + as space) into the caller's
+   buffer; false if the key is missing or the value doesn't fit. Keys are
+   compared decoded. The _int versions accept a whole decimal integer only. */
+bool        http_query_int(const http_ctx* x, const char* key, long long* out);
+/* Every pair in order, raw (still encoded: see http_url_decode), repeated
+   keys included:  size_t it = 0; http_str k, v; while (http_query_next(x, &it, &k, &v)) ... */
+bool        http_query_next(const http_ctx* x, size_t* it, http_str* key, http_str* value);
+int         http_url_decode(http_str s, char* buf, size_t cap);   /* length, or -1 if it doesn't fit */
+/* Forms: a buffered body with Content-Type application/x-www-form-urlencoded
+   (anything else reads as an empty form). */
+bool        http_form(const http_ctx* x, const char* key, char* buf, size_t cap);
+bool        http_form_int(const http_ctx* x, const char* key, long long* out);
+bool        http_form_next(const http_ctx* x, size_t* it, http_str* key, http_str* value);
+
+/* Cookies. http_cookie: the value sent by the client (quotes removed), or
+   {NULL, 0}. http_set_cookie adds a Set-Cookie header with safe defaults:
+   HttpOnly, SameSite=Lax, Path=/, Secure when the request came over HTTPS
+   (a trusted proxy said so); false (and nothing set) if the name isn't a
+   token, the value has characters a cookie can't hold (space, quote, comma,
+   semicolon, backslash, controls: encode it first), or headers are full. */
+enum { HTTP_SAMESITE_LAX, HTTP_SAMESITE_STRICT, HTTP_SAMESITE_NONE };   /* NONE implies Secure */
+enum { HTTP_COOKIE_SECURE_AUTO, HTTP_COOKIE_SECURE_ALWAYS, HTTP_COOKIE_SECURE_NEVER };
+#define HTTP_COOKIE_EXPIRE (-1)        /* max_age: remove the cookie */
+typedef struct {
+    long long max_age;                 /* seconds; 0: until the browser closes; HTTP_COOKIE_EXPIRE */
+    const char* path;                  /* NULL: "/" */
+    const char* domain;                /* NULL: this host only */
+    int same_site;                     /* HTTP_SAMESITE_* (default Lax) */
+    int secure;                        /* HTTP_COOKIE_SECURE_* (default: auto) */
+    bool script_access;                /* true: no HttpOnly (JavaScript may read it) */
+} http_cookie_opts;
+http_str    http_cookie(const http_ctx* x, const char* name);
+bool        http_set_cookie(http_ctx* x, const char* name, const char* value, const http_cookie_opts* opts);
+
+/* JSON writer. Strings are escaped (also <, > and &, so the output can sit
+   in an HTML page), invalid UTF-8 becomes U+FFFD, NaN and infinities null.
+   Misuse (a value without a key in an object, unbalanced ends, more than 64
+   levels) or running out of memory is remembered: http_json_respond then
+   answers 500 instead, and http_json_text returns {NULL, 0}.
+       http_json j; http_json_init(&j);
+       http_json_object(&j);
+       http_json_key(&j, "id");   http_json_int(&j, 42);
+       http_json_key(&j, "tags"); http_json_array(&j); http_json_string(&j, "a"); http_json_end(&j);
+       http_json_end(&j);
+       http_json_respond(x, 200, &j);           // sends it and frees the buffer */
+typedef struct {
+    char* buf;
+    size_t len, cap;
+    unsigned long long in_array, has_items;    /* one bit per level */
+    int depth;
+    bool after_key, err;
+} http_json;
+void        http_json_init(http_json* j);
+void        http_json_object(http_json* j);
+void        http_json_array(http_json* j);
+void        http_json_end(http_json* j);       /* closes the innermost object or array */
+void        http_json_key(http_json* j, const char* key);
+void        http_json_string(http_json* j, const char* s);          /* NULL: null */
+void        http_json_stringn(http_json* j, const char* s, size_t n);
+void        http_json_int(http_json* j, long long v);
+void        http_json_double(http_json* j, double v);
+void        http_json_bool(http_json* j, bool v);
+void        http_json_null(http_json* j);
+void        http_json_raw(http_json* j, const char* json);           /* already JSON: not checked */
+http_str    http_json_text(const http_json* j);                      /* the document, if complete */
+void        http_json_respond(http_ctx* x, int status, http_json* j);   /* application/json; frees */
+void        http_json_free(http_json* j);
+
+/* JSON reader: the buffered request body parsed by yyjson (strict RFC 8259),
+   or NULL if it isn't JSON. Parsed once, freed with the request; read it
+   with yyjson's API (#include <cerveur/yyjson.h>, or yyjson/yyjson.h):
+       yyjson_val* root = yyjson_doc_get_root(http_json_body(x));
+       const char* name = yyjson_get_str(yyjson_obj_get(root, "name"));
+   Only in builds with yyjson (CMake and Meson: on by default; by hand:
+   -DHTTP_YYJSON and yyjson/yyjson.c, from deploy/fetch_deps.sh). */
+struct yyjson_doc;
+struct yyjson_doc* http_json_body(http_ctx* x);
+
+void        http_redirect(http_ctx* x, int status, const char* location);   /* 301/302/303/307/308 */
+/* Does the Accept header allow this media type ("application/json")? Wildcards
+   and q-values count (q=0 refuses); no Accept header allows anything. */
+bool        http_accepts(const http_ctx* x, const char* type);
+
+/* Static files: a route serving the files under a directory.
+       static const http_static_options assets = {.root = "./public", .index = true};
+       static const http_route routes[] = {
+           HTTP_STATIC("/assets/", &assets),       // GET and HEAD /assets/<path>
+           ...
+   GET and HEAD; the content type from the extension; ETag and Last-Modified,
+   with 304 for If-None-Match / If-Modified-Since; one byte range (206, or
+   416 if unsatisfiable; If-Range honoured); never a directory listing.
+   Refused with 404: "." and ".." segments, hidden names (starting with "."),
+   empty segments, backslashes, colons, control characters, Windows device
+   names (CON, NUL, COM1, ...), 8.3 short names, names ending in "." or " "
+   (on every platform, so a site behaves the same everywhere), and anything
+   that isn't a regular file. Files are opened beneath the root: on Linux
+   with openat2(RESOLVE_BENEATH) (5.6+; before that, symbolic links are
+   refused altogether), on Windows by checking the opened file's final path.
+   Opening and reading happen on the worker pool, never on the reactor. */
+typedef struct {
+    const char* root;              /* the directory served */
+    const char* cache_control;     /* Cache-Control value; NULL: "no-cache" (revalidate:
+                                      a 304 when unchanged); "" sends none */
+    bool index;                    /* a directory serves its index.html (a path without
+                                      the trailing "/" is redirected to it) */
+} http_static_options;
+int         http_static_serve(void* task);
+#define HTTP_STATIC_TASK_SIZE ((size_t)2048)
+#define HTTP_STATIC(prefix, opts) \
+    {"GET", prefix "*path", NULL, http_static_serve, NULL, HTTP_STATIC_TASK_SIZE, 0, 0, 0, NULL, \
+     (void*)(opts), NULL}
+/* The content type for a file name's extension ("application/octet-stream"
+   if unknown). */
+const char* http_content_type(const char* name);
 
 /* Logging, metrics. http_log writes to the error log, rate-limited (the same
    format string at most 10 times a second per reactor), with the request
@@ -396,6 +555,114 @@ void http_offload(http_ctx* x, http_job* j, http_job_fn fn, void* arg);
 bool http_job_done(http_ctx* x, const http_job* j);               /* await */
 #define http_blocking(x, j, fn, arg) \
     do { http_offload(x, j, fn, arg); cco_await(http_job_done(x, j)); } while (0)
+
+/* ---- HTTP client ----
+   Requests to other servers from streaming and WebSocket handlers. The
+   exchange runs on the worker pool (name lookup, connecting, sending,
+   reading: --blocking-threads bounds how many run at once), never on the
+   reactor; the handler awaits it like any job:
+
+       struct task { HTTP_TASK; http_client* c; };
+       ...
+       cco_async (t) {
+           t->c = http_client_request(x, &(http_client_options){.url = "http://10.0.0.5:8080/api/users"});
+           cco_await(http_client_done(x, t->c));
+           if (http_client_status(t->c) == 200) {
+               http_str body = http_client_body(t->c);
+               ...
+           }
+           cco_finalize:
+           http_client_free(t->c);
+       }
+
+   http:// only (TLS belongs to a proxy or sidecar). Idle connections are kept
+   per host and port (up to 8 each, 30 s) and reused; a request on one that
+   turns out closed is retried once on a new connection, if its method is
+   idempotent. Limits: a 16 KB response head, 64 headers, max_body. With
+   .stream, http_client_done() waits for the head only, and the body comes in
+   pieces: cco_await(http_client_body_ready(x, c)), then http_client_body_take(). */
+typedef struct {
+    const char* method;            /* NULL: "GET" */
+    const char* url;               /* "http://host[:port]/path?query" */
+    const char* headers;           /* extra "Name: value\r\n" lines, or NULL (not Host,
+                                      Content-Length, Transfer-Encoding or Connection) */
+    const void* body;              /* request body (copied), body_len bytes */
+    size_t body_len;
+    int connect_timeout_ms;        /* 0: 5000 */
+    int timeout_ms;                /* the whole exchange, head and body; 0: 30000 */
+    size_t max_body;               /* largest response body; 0: 8 MiB (with .stream:
+                                      no limit, pieces of up to 64 KB) */
+    bool stream;                   /* the body in pieces instead of whole */
+} http_client_options;
+typedef struct http_client http_client;
+/* Starts the request (the options are copied). NULL only without memory. */
+http_client* http_client_request(http_ctx* x, const http_client_options* o);
+bool        http_client_done(http_ctx* x, http_client* c);             /* await */
+int         http_client_status(const http_client* c);   /* 0: it failed (http_client_error) */
+const char* http_client_error(const http_client* c);    /* NULL, or what went wrong */
+http_str    http_client_header(const http_client* c, const char* name);    /* first, any case */
+http_str    http_client_body(const http_client* c);     /* the whole body (not .stream) */
+bool        http_client_body_ready(http_ctx* x, http_client* c);       /* await (.stream) */
+http_str    http_client_body_take(http_client* c);      /* the next piece, until the next await;
+                                                           {NULL, 0} at the end or after an error */
+bool        http_client_body_done(const http_client* c);
+/* In cco_finalize (or once done); NULL is fine. Safe while the exchange runs:
+   it is then released when it finishes. */
+void        http_client_free(http_client* c);
+
+/* ---- Testing without sockets ----
+   Runs an application in the test's own thread, on connections that are
+   buffers in memory: the real parser, router, hooks, handlers (buffered,
+   streaming, WebSocket), limits and logs, with a clock that only moves when
+   the test says so. No port, no thread, no network.
+
+       http_test* t = http_test_start(NULL, routes);      // NULL: default settings
+       http_test_response res;
+       assert(http_test_request(t, "GET", "/users/42", NULL, NULL, 0, &res) == 200);
+       assert(http_str_eq(http_test_header(&res, "content-type"), "application/json"));
+       http_test_stop(t);
+
+   One test application at a time per process, and not next to
+   http_server_run(). Blocking jobs (http_offload) run inline. Pointers in a
+   response stay valid until the next call on its connection. */
+typedef struct http_test http_test;
+typedef struct http_test_conn http_test_conn;
+typedef struct {
+    int status;                /* 0: no complete response */
+    http_str head;             /* status line and headers, as sent */
+    http_str body;             /* the body, de-chunked */
+} http_test_response;
+
+http_test* http_test_start(const http_server_config* cfg, const http_route* routes);  /* NULL: invalid settings */
+void       http_test_stop(http_test* t);
+/* One request on the test's own keep-alive connection (a new one if the
+   server closed it). headers: "Name: value\r\n" lines, or NULL; Host and
+   Content-Length are added unless given. The response's status, or -1 if
+   the connection closed without one, or 0 if none came (a handler waiting:
+   see http_test_advance). */
+int        http_test_request(http_test* t, const char* method, const char* target, const char* headers,
+                             const void* body, size_t len, http_test_response* res);
+http_str   http_test_header(const http_test_response* res, const char* name);   /* first one, any case */
+/* The fake clock: move it forward, firing handler timers and timeouts. */
+void       http_test_advance(http_test* t, int64_t ms);
+int64_t    http_test_now(const http_test* t);                  /* ms */
+
+/* Connections of their own: pipelining, raw bytes, several clients. */
+http_test_conn* http_test_connect(http_test* t, const char* client_ip);   /* NULL: 127.0.0.1 */
+void       http_test_send(http_test_conn* tc, const void* data, size_t len);            /* raw bytes */
+void       http_test_send_request(http_test_conn* tc, const char* method, const char* target,
+                                  const char* headers, const void* body, size_t len);
+/* The next complete response: 1, or 0 if there is none yet (*res then holds
+   what has arrived of it: status and head once they're there, the body so far,
+   e.g. a server-sent event stream), or -1 if the connection closed first. */
+int        http_test_next(http_test_conn* tc, http_test_response* res);
+http_str   http_test_received(http_test_conn* tc);     /* raw bytes from the current response on */
+void       http_test_shutdown(http_test_conn* tc);     /* the client sends nothing more (half-close) */
+void       http_test_close(http_test_conn* tc);        /* the client goes away */
+bool       http_test_closed(http_test_conn* tc);       /* the server closed the connection */
+/* WebSocket, after a 101 response: send a (masked) message, read the next frame. */
+void       http_test_ws_send(http_test_conn* tc, int opcode, const void* data, size_t len);
+int        http_test_ws_recv(http_test_conn* tc, ws_message* msg);     /* 1, 0 none yet, -1 closed */
 
 static inline bool http_str_eq(http_str s, const char* lit) {
     size_t n = strlen(lit);

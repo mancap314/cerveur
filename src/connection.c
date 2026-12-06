@@ -19,6 +19,31 @@ static bool peer_gone(struct conn* c, bool request_complete) {
     return false;
 }
 
+/* Resume a handler task. With -DHTTP_DEBUG, 16 KB of stack below this point
+   are filled with 0xA5 bytes, and the handler's frame is placed inside them,
+   at a different depth on each resume: a local read after a cco_await holds
+   0xA5A5A5A5 (or is a pointer that crashes) instead of the value it had
+   before, which otherwise often still happens to be there and hides the bug.
+   Locals kept in registers aren't covered: -O0 catches the most. */
+#ifdef HTTP_DEBUG
+__attribute__((noinline)) static void stack_poison(void) {
+    volatile unsigned char area[16 * 1024];
+    for (size_t i = 0; i < sizeof area; ++i) area[i] = 0xA5;
+}
+__attribute__((noinline)) static int task_resume_debug(struct conn* c) {
+    static unsigned turn;
+    stack_poison();
+    volatile char* gap = __builtin_alloca(256 + 64 * (turn++ % 8));   /* (after: deeper) */
+    gap[0] = 0;
+    int r = c->task_fn(c->task);
+    (void)gap[0];                               /* (no tail call: the gap stays) */
+    return r;
+}
+#define task_resume(c) task_resume_debug(c)
+#else
+#define task_resume(c) ((c)->task_fn((c)->task))
+#endif
+
 /* Should the WebSocket loop read frames? Only while the message slot is free. */
 static bool ws_reading(const http_ctx* x) {
     return !x->ws_msg_ready && !x->ws_msg_held && !x->ws_close_received && !x->ws_failed;
@@ -45,7 +70,7 @@ static void task_end(struct conn* c) {
     if (!c->task) return;
     if (!cco_is_done(c->task)) {
         cco_stop(c->task);
-        c->task_fn(c->task);
+        task_resume(c);
     }
     /* Jobs still running may point into the task struct: they free it
        after the last of them finishes. */
@@ -181,7 +206,7 @@ static int conn_run(struct conn* c) {
                 }
                 for (;;) {
                     x->want_body = x->want_write = false;
-                    if (c->task_fn(c->task) == cco_DONE) break;
+                    if (task_resume(c) == cco_DONE) break;
                     if (x->sse_keepalive_due) {         /* idle SSE stream: send a comment */
                         x->sse_keepalive_due = false;   /* (only between fully sent events) */
                         if (x->out_off == x->out_len && x->ext_off == x->ext_len)
@@ -247,7 +272,7 @@ static int conn_run(struct conn* c) {
                 }
                 for (;;) {
                     x->want_ws = x->want_write = false;
-                    if (c->task_fn(c->task) == cco_DONE) break;
+                    if (task_resume(c) == cco_DONE) break;
                     if (x->ws_failed || (x->ws_close_received && x->ws_close_sent)) break;
                     c->progress = false;
                     ws_queue_control(x);
@@ -350,7 +375,8 @@ static int conn_run(struct conn* c) {
                response. Stop sending, discard input for up to linger_ms
                (bounded by LINGER_MAX bytes), then close. */
             if (c->linger && !c->eof) {
-                shutdown(c->fd, SHUT_WR);
+                if (c->mem) mem_shutdown(c);
+                else shutdown(c->fd, SHUT_WR);
                 timer_arm(c, c->r->now + g_cfg.linger_ms);
                 set_interest(c, EPOLLIN);
                 c->lingered = 0;
@@ -380,15 +406,19 @@ static int conn_run(struct conn* c) {
             /* Shutdown or timeout: tell the peer we're going away (best effort;
                only when no frame is half-sent, or this would corrupt it). */
             static const uint8_t going_away[] = {0x88, 2, 1001 >> 8, 1001 & 0xFF};
-            if (sock_send(c->fd, going_away, sizeof going_away) < 0) { /* peer gone */ }
+            if (c->mem) mem_write(c, going_away, sizeof going_away);
+            else if (sock_send(c->fd, going_away, sizeof going_away) < 0) { /* peer gone */ }
         }
         heap_remove(c->r, c);
         dlink_remove(&c->link);
         MADD(c->r->closed, 1);
         ipt_conn_release(c->ipt);
         c->ipt = IPT_UNTRACKED;
-        if (c->reset) sock_set_reset(c->fd);
-        sock_close_polled(c->r->ep, c->fd);
+        if (c->mem) mem_closed(c);
+        else {
+            if (c->reset) sock_set_reset(c->fd);
+            sock_close_polled(c->r->ep, c->fd);
+        }
         if (!io_busy(c)) conn_free_buffers(c);  /* else once its operations complete */
         atomic_fetch_sub_explicit(&c->r->active, 1, memory_order_relaxed);
     }

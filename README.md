@@ -28,6 +28,14 @@ your own C or C++ program.
 - **WebSockets** (RFC 6455): fragmentation, UTF-8 validation, ping/pong,
   close handshake, keepalive pings, and detection of peers that stop reading.
 - **Server-sent events** with keepalive comments.
+- **Static files**: `ETag`/`Last-Modified` and `304`, byte ranges,
+  `index.html`, opened beneath their root so no path can leave it.
+- **HTTP client** for handlers: requests to other servers on the worker pool,
+  with a connection pool, timeouts, limits, and the body whole or streamed.
+- **Request and response helpers**: query strings, forms, cookies with safe
+  defaults, a JSON writer and reader, redirects, content negotiation.
+- **Tests without sockets**: the real connection loop on in-memory buffers
+  with a fake clock, for an application's own C tests.
 - **Timers** a handler can wait on, alone or together with other events.
 - **Blocking work on a worker pool**: a handler hands a slow call (a database
   client, file I/O, a heavy computation) to a pool of threads and awaits the
@@ -128,11 +136,13 @@ pkg-config file:
 
     meson setup mbuild --buildtype=release && meson install -C mbuild
 
-Options: `CERVEUR_SHARED`, `CERVEUR_STATIC`, `CERVEUR_DEMO` and
-`CERVEUR_HARDENING` (all on; Meson: `shared`, `static`, `demo`, `hardening`).
+Options: `CERVEUR_BUILD_SHARED`, `CERVEUR_BUILD_STATIC`, `CERVEUR_BUILD_DEMO`,
+`CERVEUR_TESTS` and `CERVEUR_HARDENING` (all on; Meson: `demo`, `tests`,
+`hardening`, and `default_library` for shared and static). `ctest` or
+`meson test` runs the C tests.
 A program then uses it through either:
 
-    find_package(cerveur 0.3 REQUIRED)                  # CMake
+    find_package(cerveur 0.4 REQUIRED)                  # CMake
     target_link_libraries(app PRIVATE cerveur::cerveur)
 
     cc app.c $(pkg-config --cflags --libs cerveur)      # anything else
@@ -181,7 +191,7 @@ Useful compile-time options:
 | `--admin=ADDR:PORT`, `--drain-ms=MS` | Admin listener for `/metrics`, `/healthz`, `/readyz`; drain time on shutdown (see [Metrics](#metrics-and-health-checks)). |
 | `--max-connections`, `--rate-limit`, ... | Limits: see [Limits and abuse protection](#limits-and-abuse-protection). |
 | `--user=NAME`, `--group=NAME` | Linux, started as root: drop to this user (and group; default the user's) after binding and opening the logs. |
-| `--seccomp[=on\|log\|off]` | Linux: allow only the system calls the server makes (others fail with `EPERM`; `log` only logs them). |
+| `--seccomp[=on\|log\|client\|off]` | Linux: allow only the system calls the server makes (others fail with `EPERM`; `log` only logs them; `client` also allows outgoing connections, for the HTTP client). |
 | `--print-config` | Print the settings that would be used, and exit. |
 
 Every value is checked at startup: a bad one stops the server with a message
@@ -244,12 +254,86 @@ return http_server_run(&cfg, routes);   /* checks every value first */
 lambda), a streaming handler with a timer, and a WebSocket handler in C++. The
 demo handlers in `src/demo.c` cover the rest of the API.
 
-Streaming and WebSocket handlers are coroutines, so local variables do not
-survive a `cco_await`: keep that state in the task struct (which starts with
-`HTTP_TASK`). In C++, also avoid initialized declarations between `cco_async`
-and the awaits, since the coroutine macros jump over them. `server.h` supplies
-a C++-compatible `cco_async`; on Windows, include `<windows.h>` (if you need
-it) before `server.h`.
+### Streaming handlers: the one rule
+
+Streaming and WebSocket handlers are stackless coroutines: at each
+`cco_await` the function returns, and it is called again later from the top,
+jumping back to where it waited. **Local variables do not survive a
+`cco_await`.** Anything needed after an await goes in the task struct (which
+starts with `HTTP_TASK`); `t->x`, the request, is always valid.
+
+<table>
+<tr><th>Wrong: locals across an await</th><th>Right: state in the task struct</th></tr>
+<tr><td>
+
+```c
+struct task { HTTP_TASK; };
+
+static int count(void* p) {
+    struct task* t = p;
+    http_ctx* x = t->x;
+    long total = 0;   /* reset on every resume */
+    cco_async (t) {
+        for (;;) {
+            cco_await(http_body_ready(x));
+            if (http_body_done(x)) break;
+            total += http_body_take(x).len;
+        }
+        http_respondf(x, 200, "text/plain",
+                      "%ld\n", total);
+    }
+    return cco_DONE;
+}
+```
+
+</td><td>
+
+```c
+struct task { HTTP_TASK; long total; };
+
+static int count(void* p) {
+    struct task* t = p;
+    http_ctx* x = t->x;   /* fine: set again each time */
+    cco_async (t) {
+        for (;;) {
+            cco_await(http_body_ready(x));
+            if (http_body_done(x)) break;
+            t->total += http_body_take(x).len;
+        }
+        http_respondf(x, 200, "text/plain",
+                      "%ld\n", t->total);
+    }
+    return cco_DONE;
+}
+```
+
+</td></tr>
+</table>
+
+The same applies to pointers into locals (a `char buf[64]` passed to a
+function that keeps it) and to the loop counter of a loop with an await
+inside: `for (t->i = 0; ...)`, as in `src/demo.c`.
+
+- **Catching it:** build with `-DHTTP_DEBUG` (and `-O0`). Before each resume
+  the server fills 16 KB of stack under the handler with `0xA5` bytes and
+  moves the handler's frame to a different depth, so a local read after an
+  await comes back as `0xA5A5A5A5` or a crash instead of the old value, which
+  otherwise is often still there and hides the bug. It writes 16 KB on every
+  resume: for development and tests, not production. With
+  CMake: `-DCERVEUR_DEBUG=ON`; Meson: `-Dhandler_debug=true`.
+- **Sending more than fits:** `http_send` takes at most `HTTP_SEND_MAX` bytes
+  (about 32 KB; more is truncated and logged). For a larger buffer,
+  `cco_await(http_send_all(x, data, len))` sends it piece by piece and keeps
+  its position itself; the buffer must still be there on every resume
+  (static, on the heap, or in the task struct, never a local). To produce
+  the body as you go, `cco_await(http_send_from(x, fill, t))` calls
+  `long fill(void* arg, char* buf, size_t cap)` to write straight into the
+  output buffer until it returns 0 (done) or -1 (abort: the connection is
+  closed and the client sees an incomplete response).
+- In C++, also avoid initialized declarations between `cco_async` and the
+  awaits, since the coroutine macros jump over them. `server.h` supplies a
+  C++-compatible `cco_async`; on Windows, include `<windows.h>` (if you need
+  it) before `server.h`.
 
 ### Hooks, route groups and application state
 
@@ -314,6 +398,155 @@ static const http_route routes[] = {
   start (exit status 2).
 
 The demo's `/api/` routes use all of this (`src/demo.c`).
+
+### Static files
+
+```c
+static const http_static_options assets = {
+    .root = "./public",
+    .cache_control = "public, max-age=3600",   /* NULL: "no-cache" (revalidate each time) */
+    .index = true,                             /* a directory serves its index.html */
+};
+static const http_route routes[] = {
+    HTTP_STATIC("/assets/", &assets),          /* GET and HEAD /assets/<path> */
+    {0},
+};
+```
+
+- `GET` and `HEAD`, with `Content-Length` and the content type from the
+  extension (`http_content_type()`); `ETag` and `Last-Modified`, answering
+  `If-None-Match` and `If-Modified-Since` with `304`; one byte range (`206`,
+  `416` when it can't be satisfied, `If-Range` honoured; a request for
+  several ranges gets the whole file). A directory serves its `index.html`
+  if `.index` is set (`/docs` is redirected to `/docs/`), and is never
+  listed.
+- Files are opened and read on the worker pool (`--blocking-threads`), in
+  pieces of up to 256 KB, never on a reactor. Most files are opened and
+  read whole in one job.
+- **What is refused (404):** `.` and `..`, hidden names (`.git`, `.env`),
+  empty segments, backslashes, colons, control characters, Windows device
+  names and 8.3 short names, names ending in a dot or a space; the same on
+  every platform. Files are opened beneath the root (Linux: `openat2` with
+  `RESOLVE_BENEATH`, so a symbolic link may point anywhere inside the root
+  but not out of it; before Linux 5.6, symbolic links are refused; Windows:
+  the opened file's final path must be inside the root's). Only regular
+  files are served. See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- With `--seccomp`, static files still work (`openat2` and `pread64` are
+  allowed).
+- For a body of known length from your own handler, `http_start_length(x,
+  status, type, length)` sends `Content-Length` instead of chunked encoding;
+  the sends that follow can't exceed it, and a body that ends short closes
+  the connection.
+
+### HTTP client
+
+```c
+struct fetch_task { HTTP_TASK; http_client* c; };
+static int fetch(void* p) {
+    struct fetch_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->c = http_client_request(x, &(http_client_options){
+            .url = "http://10.0.0.5:8080/api/users?active=1",
+            .headers = "Accept: application/json\r\n",
+            .timeout_ms = 2000,
+        });
+        cco_await(http_client_done(x, t->c));
+        if (http_client_status(t->c) != 200) {
+            const char* why = http_client_error(t->c);   /* NULL if the server answered */
+            http_respondf(x, 502, "text/plain", "upstream: %s", why ? why : "not 200");
+        } else {
+            http_str users = http_client_body(t->c);
+            http_respond(x, 200, "application/json", users.ptr, users.len);
+        }
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+```
+
+- From streaming and WebSocket handlers. `http_client_request()` returns at
+  once; the name lookup, connecting, sending and reading run on the worker
+  pool (`--blocking-threads` bounds how many requests are in flight), and the
+  handler awaits `http_client_done()` like any job. Always call
+  `http_client_free()` (from `cco_finalize`, so it runs if the client goes
+  away); a request still running then finishes on the pool and is dropped.
+- `http://` only: TLS belongs to a proxy or sidecar. No redirects are
+  followed and no cookies kept.
+- `.method` (default `GET`), `.headers` (extra `Name: value\r\n` lines;
+  `Host`, `Content-Length`, `Transfer-Encoding` and `Connection` are set by
+  the client and refused there), `.body` and `.body_len` (sent with
+  `Content-Length`). Urls with user names, spaces or control characters,
+  invalid header lines and methods are refused before anything is sent.
+- **The response:** `http_client_status()` (`0` if the request failed:
+  `http_client_error()` says why: refused, timed out, invalid response,
+  too large, ...), `http_client_header()`, `http_client_body()`. A `1xx`
+  response before the real one is skipped (it never has a body, whatever
+  its headers say); trailers are ignored.
+- **Streaming the body:** with `.stream = true`, `http_client_done()` waits for
+  the head only; then `cco_await(http_client_body_ready(x, c))` and
+  `http_client_body_take(c)` give the body in pieces of up to 64 KB, until
+  `http_client_body_done(c)`. A piece is valid until the next await.
+- **Limits:** `.connect_timeout_ms` (5 s), `.timeout_ms` for the whole
+  exchange (30 s), a 16 KB response head with at most 64 headers,
+  `.max_body` (8 MiB; no limit with `.stream`). Responses are parsed by llhttp
+  in strict mode, like requests.
+- **Connections are reused:** idle ones are kept per host and port (up to 8
+  each, 64 in all, for 30 s), and only when the response ended cleanly. A
+  request on a kept connection that the server had closed is sent again
+  once on a new one, if its method is idempotent (`GET`, `HEAD`, `PUT`,
+  `DELETE`, `OPTIONS`).
+- Under `--seccomp`, use `--seccomp=client`.
+- Where the url comes from a client, check it first: the HTTP client reaches
+  whatever the server can (internal addresses included).
+
+## Reloading, draining and upgrading
+
+**Settings from a file.** `--config=FILE` reads options from FILE, one per
+line exactly as on the command line, before the real command line (which
+wins):
+
+    # /etc/cerveur.conf
+    --body-limit=4M
+    --rate-limit=50
+    --trust-proxy=127.0.0.1,::1
+
+**Reload (`SIGHUP`, `systemctl reload`).** The logs are reopened, and the
+command line and its `--config` file are read again. What can change while
+running does so at once, for new connections and requests: timeouts, sizes,
+minimum rates, the per-address and rate limits (also turned on or off),
+`--trust-proxy`, `--log-level`, `--log-query`, `--access-log-sample`,
+`--drain-ms`. A change to anything else (addresses and port, threads, log
+files and format, `--admin`, `--user`, `--seccomp`, ...) is logged as
+needing a restart, and invalid settings change nothing. From code, on any
+platform: `http_server_reload(&cfg)`, which returns how many changes need a
+restart (or -1). The reactors pause for the swap, a few microseconds.
+
+**Graceful shutdown.** On `SIGTERM` (or Ctrl+C), `/readyz` answers 503,
+and for `--drain-ms` every response carries `Connection: close`, so
+keep-alive clients reconnect elsewhere; then the remaining connections are
+closed, WebSockets with 1001.
+
+**Upgrades without refusing a connection (Linux).** Start the server with
+`--handoff=/run/cerveur/handoff.sock`. To upgrade, start the new binary with
+the same options: it connects to that socket, receives the running server's
+listening sockets, starts serving on them and says so; the old server stops
+accepting, drains for `--drain-ms` and exits. Both hold the same sockets in
+between, so connections waiting in the kernel's queue are never refused (the
+tests make requests through two upgrades in a row and check none fails).
+The new server listens on the path in turn, for the next upgrade. The
+socket is created with mode 0600: only the same user can take over.
+
+**systemd socket activation.** With `LISTEN_FDS` set (a `.socket` unit),
+the server uses the sockets systemd opened: one per reactor, or a single
+one shared by all of them (each connection wakes one reactor). systemd
+keeps the socket across restarts, so `systemctl restart` refuses nothing
+either, though connections open in the old process are closed.
+
+**On Windows** there is no handoff: run two instances on different ports
+behind the proxy and upgrade them one at a time (the proxy's health checks
+see `/readyz` go down while one drains).
 
 ## Running behind a reverse proxy
 
@@ -586,7 +819,8 @@ a `-DIO_STATS` build it also shows system calls per request.
   call filter and `--seccomp`. Without systemd, start it as root with
   `--user=www-data --seccomp` to bind port 80, then run as that user with no
   way back to root. Under `--seccomp`, a handler can't start programs or
-  threads or open sockets of its own (see the threat model).
+  threads or open sockets of its own (see the threat model);
+  `--seccomp=client` allows outgoing connections, for the HTTP client.
 
 **Verifying a release.** Every file on a release is listed in `SHA256SUMS`,
 which is signed with Sigstore by the release workflow (no key to trust: the
@@ -597,7 +831,7 @@ provenance attestation:
     cosign verify-blob --bundle SHA256SUMS.sigstore.json \
         --certificate-identity-regexp '^https://github.com/mancap314/cerveur/.github/workflows/release.yml@refs/tags/v' \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-    gh attestation verify cerveur-0.3.0-linux-x86_64.tar.gz --repo mancap314/cerveur
+    gh attestation verify cerveur-0.4.0-linux-x86_64.tar.gz --repo mancap314/cerveur
 
 The release also carries an SPDX SBOM (`cerveur-VERSION.spdx.json`) listing
 the dependencies at their pinned versions.
@@ -607,16 +841,17 @@ the dependencies at their pinned versions.
 The test suites run against a running server (they need Python 3 and
 `pip install websockets`, and exit with status 1 if a check fails):
 
-    deploy/run_tests.sh ./server       # starts it, runs all seven suites, stops it
+    deploy/run_tests.sh ./server       # starts it, runs all nine suites, stops it
 
     ./server 8080 &                    # or by hand:
-    python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (29 checks)
+    python3 test_http.py 8080      # HTTP/1.1: routing, bodies, streaming, pipelining, limits (46 checks)
     python3 test_ws.py 8080        # WebSocket protocol, timers, idle timeouts (35 checks)
     python3 test_ps.py 8080        # pub/sub: rooms, fan-out, ordering, slow subscribers (14 checks)
-    python3 test_config.py ./server    # settings and run-time timeouts (starts its own servers)
+    python3 test_config.py ./server    # settings, --config, reload, drain (starts its own servers)
     python3 test_limits.py ./server    # limits against abuse (starts its own servers)
     python3 test_hooks.py ./server     # hooks, route groups, built-in hooks (starts its own servers)
     python3 test_observability.py ./server   # logs, metrics, health checks (starts its own servers)
+    python3 test_upgrade.py ./server   # Linux: --handoff and socket activation under load
     python3 test_smuggling.py 8080 # request smuggling: 36 malformed or ambiguous requests
 
 `deploy/run_tests.sh` also fails if the server dies, if a sanitizer reports
@@ -637,12 +872,15 @@ On Windows, `deploy/build_test_server.sh` works from Git Bash, but
 **Sanitizers.** Build with Clang and `-fsanitize=address,undefined` (or
 `-fsanitize=thread`) and run `deploy/run_tests.sh` on the result.
 
-**Fuzzing.** `fuzz/` has six targets for the code that handles untrusted input:
+**Fuzzing.** `fuzz/` has eight targets for the code that handles untrusted input:
 requests (`fuzz_http.c`: parser callbacks, router, bodies, query decoding,
 `X-Forwarded-For`), WebSocket frames (`fuzz_ws.c`), PROXY protocol headers and
 address parsing (`fuzz_proxy.c`), the formatter checked against the C
-library's `vsnprintf` (`fuzz_fmt.c`), the per-address limits (`fuzz_limits.c`)
-and log escaping (`fuzz_log.c`). With Clang they build with libFuzzer:
+library's `vsnprintf` (`fuzz_fmt.c`), the per-address limits (`fuzz_limits.c`),
+log escaping (`fuzz_log.c`), the request and response helpers (`fuzz_helpers.c`:
+queries, forms, cookies, `Accept`, the JSON writer) and static files
+(`fuzz_static.c`: the path check, `Range`, `If-None-Match`, dates), the HTTP
+client's response parser and its url and header checks (`fuzz_client.c`). With Clang they build with libFuzzer:
 
     clang -g -O1 -fsanitize=fuzzer,address,undefined -Illhttp/include fuzz/fuzz_http.c \
         llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c -pthread -o fuzz_http
@@ -671,7 +909,7 @@ target for an hour every night on a kept corpus and reports coverage;
 | File | Contents |
 |---|---|
 | `server.c` | What you compile: overview, includes and tunable limits; includes the files in `src/` in order. |
-| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `connection.c`, `reactor.c`, `eventloop.c`, `sandbox.c` (`--user`, `--seccomp`), `demo.c` (demo routes), `main.c`. Not compiled on their own. |
+| `src/` | The server's code by topic: `platform.c`, `runtime.c`, `http.c`, `websocket.c`, `pubsub.c`, `proxy.c`, `pool.c` (worker pool), `static.c` (static files), `client.c` (HTTP client), `connection.c`, `reactor.c`, `eventloop.c`, `sandbox.c` (`--user`, `--seccomp`), `demo.c` (demo routes), `main.c`. Not compiled on their own. |
 | `server.h` | Public API for handlers, and `http_server_config` / `http_server_run()` for library builds. |
 | `example.cpp` | Using the server from C++. |
 | `bench.py` | Benchmark driver (oha-based). |

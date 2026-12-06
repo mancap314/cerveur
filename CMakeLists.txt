@@ -12,12 +12,15 @@
 # The whole server is one translation unit (server.c includes src/*.c), built
 # once as a library (-DSERVER_NO_MAIN) and once as the demo program.
 cmake_minimum_required(VERSION 3.16)
-project(cerveur VERSION 0.3.0 LANGUAGES C)
+project(cerveur VERSION 0.4.0 LANGUAGES C)
 
 option(CERVEUR_BUILD_SHARED "Build the shared library" ON)
 option(CERVEUR_BUILD_STATIC "Build the static library" ON)
 option(CERVEUR_BUILD_DEMO "Build the demo server (cerveur-demo)" ON)
+option(CERVEUR_TESTS "Build the C tests (ctest)" ON)
+option(CERVEUR_YYJSON "The JSON reader, http_json_body() (yyjson, compiled in)" ON)
 option(CERVEUR_HARDENING "Hardened compiler and linker flags (release builds; see README)" ON)
+option(CERVEUR_DEBUG "Handler debug mode (-DHTTP_DEBUG): poisons the stack before each resume, so a local read after cco_await shows (development only; best with -DCMAKE_BUILD_TYPE=Debug)" OFF)
 
 include(GNUInstallDirs)
 set(CMAKE_C_STANDARD 11)
@@ -33,6 +36,12 @@ foreach(dep llhttp/include/llhttp.h llhttp/src/llhttp.c stc/coroutine.h)
 endforeach()
 
 set(LLHTTP_SOURCES llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c)
+if(CERVEUR_YYJSON)
+  if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/yyjson/yyjson.c)
+    message(FATAL_ERROR "yyjson/yyjson.c is missing: run deploy/fetch_deps.sh first (or -DCERVEUR_YYJSON=OFF)")
+  endif()
+  list(APPEND LLHTTP_SOURCES yyjson/yyjson.c)       # (third-party sources: built without our warnings)
+endif()
 find_package(Threads REQUIRED)
 
 # Flags every target gets: warnings, and the hardening flags (CI checks the
@@ -64,6 +73,12 @@ function(cerveur_target_setup t)
   target_compile_options(${t} PRIVATE ${CERVEUR_HARDEN_C})
   target_link_options(${t} PRIVATE ${CERVEUR_HARDEN_LD})
   target_link_libraries(${t} PUBLIC Threads::Threads)
+  if(CERVEUR_YYJSON)
+    target_compile_definitions(${t} PRIVATE HTTP_YYJSON)
+  endif()
+  if(CERVEUR_DEBUG)
+    target_compile_definitions(${t} PRIVATE HTTP_DEBUG)
+  endif()
   if(WIN32)
     target_link_libraries(${t} PUBLIC ws2_32)
   endif()
@@ -110,6 +125,18 @@ if(CERVEUR_BUILD_DEMO)
   install(TARGETS cerveur-demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+# The C tests (in-process test client): ctest
+if(CERVEUR_TESTS)
+  enable_testing()
+  add_executable(cerveur-test-unit tests/test_unit.c)
+  target_link_libraries(cerveur-test-unit PRIVATE ${CERVEUR_DEFAULT_LIB})
+  target_compile_options(cerveur-test-unit PRIVATE ${CERVEUR_WARNINGS})
+  if(CERVEUR_YYJSON)
+    target_compile_definitions(cerveur-test-unit PRIVATE HTTP_YYJSON)
+  endif()
+  add_test(NAME unit COMMAND cerveur-test-unit)
+endif()
+
 # ---- install: libraries, headers, CMake package, pkg-config ----
 install(TARGETS ${CERVEUR_LIB_TARGETS} cerveur EXPORT cerveurTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -117,6 +144,9 @@ install(TARGETS ${CERVEUR_LIB_TARGETS} cerveur EXPORT cerveurTargets
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES server.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cerveur)
 install(FILES stc/coroutine.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cerveur/stc)
+if(CERVEUR_YYJSON)
+  install(FILES yyjson/yyjson.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cerveur)   # <cerveur/yyjson.h>
+endif()
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/cerveur)
 
 include(CMakePackageConfigHelpers)

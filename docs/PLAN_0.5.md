@@ -1,0 +1,140 @@
+# Plan for 0.5: real applications
+
+Roadmap items D2, D1 (multipart, typed headers), P2, P3, P6, S6, D5, O3 and
+part of F8 ([ROADMAP.md](ROADMAP.md)), plus what 0.4 left open. 0.4 gave
+applications their tools; 0.5 closes the gaps an application hits next:
+authentication that has to wait for something, file uploads, many routes,
+many open streams, and knowing how to run it. Large new subsystems (TLS, a
+reverse proxy, HTTP/2, io_uring) stay out.
+
+Items are listed in the order they are built. Rules for all of them, as in
+0.4:
+
+- Nothing costs a request that doesn't use it: the performance gate stays
+  green (`bench/gate.py`, instructions per request).
+- Every new parser of untrusted input (multipart bodies, `traceparent`)
+  gets limits, a fuzz target and tests of hostile input.
+- Every feature is documented in the README and the changelog, tested in CI
+  on Linux and Windows, and tested with `http_test_*` where it can be.
+
+## 1. Leftovers from 0.4
+
+Small items, done first so they don't drag on.
+
+- [ ] `--seccomp=client` tested at run time on Linux: a handler that calls a
+      local server through `http_client_request()` works under the filter,
+      and a system call outside it (in `log` mode) is reported.
+- [ ] ARM64 Linux in CI (F8): the C tests and the Python suites on an ARM64
+      runner, with ThreadSanitizer if the runner supports it. The atomics
+      and memory orderings (`inflight`, the job pool, pub/sub, the log
+      queue) have only been tested on x86, and we ship ARM64 builds.
+- [ ] Precompressed static files (F1): serve `file.br` or `file.gz` next to
+      `file` when `Accept-Encoding` allows it, with `Vary: Accept-Encoding`
+      and the ETag of the variant sent. Never for Range requests on a
+      variant that doesn't exist. Opened beneath the root like every other
+      file.
+- [ ] Typed header helpers (D1): `http_header_int()`, and a parser for
+      comma-separated lists with quality values, shared with
+      `http_accepts()`. In `fuzz_helpers`.
+
+## 2. Hooks that can wait (D2)
+
+Today a `before` hook must answer at once, so a check that needs a database
+or another service ends up in every handler.
+
+- [ ] Waiting `before` hooks: a hook written as a coroutine (like streaming
+      handlers) that can `cco_await` a job (`http_offload()`) or an HTTP
+      client call, before the body is read. `Expect: 100-continue` is still
+      answered only after every `before` hook said `HTTP_NEXT`.
+- [ ] Hooks that don't wait cost what they cost today: the gate's hook
+      scenario doesn't move.
+- [ ] While a hook waits, the header and idle timeouts still apply. A client
+      that leaves is noticed, and the hook's work is abandoned like a
+      handler's (`job_forget_user`, no use after free).
+- [ ] Per-route timeout: answer `503` (or the route's own status) when the
+      handler hasn't started its response within a given time. Configured
+      on the route or the group, and visible in the metrics.
+- [ ] Tests with `http_test_*` and the fake clock: a hook waiting on a job,
+      a hook refusing after waiting, a client leaving during the wait, a
+      timeout firing, `100-continue` order. An example in the demo (an auth
+      check that calls a service).
+
+## 3. Multipart uploads, read as a stream (D1)
+
+- [ ] `multipart/form-data` parser that works on pieces of the body as they
+      arrive: a streaming handler receives each part's headers (name,
+      filename, content type), then its data in chunks, so a large upload
+      never sits in memory.
+- [ ] A small helper for buffered handlers: small forms (no files) read like
+      `http_form()`.
+- [ ] Limits, each a setting: number of parts, size of a part's headers,
+      length of the boundary (70 bytes per RFC 2046), total size (the body
+      limit). Filenames are returned as sent, never used as paths: the
+      documentation says to make your own name.
+- [ ] Fuzz target `fuzz_multipart`, fed in pieces of every size: boundaries
+      split across pieces, a boundary-like text inside data, missing final
+      boundary, nested multipart refused.
+- [ ] Tests: uploads through the real loop (chunked and with a length), a
+      client that stops mid-upload, limits reached in each place.
+
+## 4. Router (P2)
+
+- [ ] A tree built at startup (radix tree on path segments), so routing
+      cost no longer grows with the number of routes.
+- [ ] Same behaviour exactly: first match in table order, `405` with the
+      right `Allow`, `HEAD` on `GET`, groups and their hooks, static
+      prefixes. A fuzz target compares the old and new routers on random
+      tables and paths. The old one is kept as the reference, in the fuzz
+      target only.
+- [ ] Benchmarks with 10, 100 and 1,000 routes, in the README. The gate's
+      scenarios must not get slower; a gate scenario with 100 routes added.
+
+## 5. Memory per connection (P3, P6)
+
+- [ ] Measure first: memory per idle connection, per idle WebSocket and per
+      SSE stream at 100,000 connections on Linux. The numbers go in the
+      README.
+- [ ] Runtime buffer sizes (P3): `IN_CAP`, `OUT_CAP` and the header arena
+      become settings. `struct conn` and `http_ctx` are allocated with their
+      buffers in one block of a size computed at startup. `HTTP_SEND_MAX`
+      (a public macro based on `OUT_CAP`) becomes a function or stays the
+      default's value: decide, and note it in the changelog.
+- [ ] WebSocket and SSE streams start with a smaller output buffer and grow
+      only when they send in bulk, as the input buffer already does.
+- [ ] Free the 44 KB request context while a streaming handler only waits on
+      timers or pub/sub mail with nothing left to send (most long-lived SSE
+      streams), if the measurement shows it's worth it.
+- [ ] Measure again and publish the difference. The gate stays green.
+
+## 6. Trace context (S6)
+
+- [ ] W3C `traceparent` / `tracestate` taken from trusted proxies only
+      (`--trust-proxy`), checked strictly (version, lengths, hex, not all
+      zeros); a bad one is ignored and a new trace started.
+- [ ] `http_trace_id(x)` for handlers; the trace ID in the access log;
+      `traceparent` sent on outgoing `http_client_request()` calls made from
+      the handler, with a new span ID.
+- [ ] The existing request ID hook (`HTTP_REQUEST_ID_HOOKS`) can use the trace
+      ID.
+- [ ] In `fuzz_helpers` (or its own target); tests for each rejected form.
+
+## 7. Documentation (D5, O3)
+
+- [ ] An API reference generated from `server.h`, one page per area (server
+      and config, routes and hooks, requests, responses, streaming and
+      WebSockets, jobs, HTTP client, testing, static files). Generated in
+      CI so it can't drift.
+- [ ] Guides: deploying behind nginx, Caddy and HAProxy; writing a
+      streaming handler (and its pitfalls); using a database (the worker
+      pool, the HTTP client); securing an application (limits, hooks,
+      headers, seccomp); handling uploads.
+- [ ] Production checklist (O3): limits, proxy settings, log output and
+      rotation, metrics and alerts, file descriptor limits, the systemd
+      unit, kernel settings (`somaxconn`, `tcp_max_syn_backlog`, port ranges
+      for outbound connections).
+- [ ] The README gets shorter: details move to the reference and guides, and
+      it links to them.
+
+## Release
+
+- [ ] README, CHANGELOG, ROADMAP ticks; version 0.5.0; PR, tag, release.

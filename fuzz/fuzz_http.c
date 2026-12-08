@@ -81,10 +81,13 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 hooks_begin(x);
                 dispatch(x);
                 hooks_route(x);
-                if ((!x->err || (x->err == 405 && x->preflight)) && hooks_before(x) == HTTP_DONE) {
-                    x->err = 0;
-                    x->body_mode = BODY_DISCARD;
-                }
+                if (!x->err || (x->err == 405 && x->preflight))
+                    for (int i = 0; i < x->nhooks; ++i)       /* (the fuzz tables' hooks don't wait) */
+                        if (hook_before(x, x->hooks[i]) == HTTP_DONE) {
+                            x->err = 0;
+                            x->body_mode = BODY_DISCARD;
+                            break;
+                        }
                 if (x->err) { respond_error(x); break; }
                 send_continue(x);
                 if (x->ws && ws_handshake(x)) break;

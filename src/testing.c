@@ -324,6 +324,7 @@ int http_test_next(http_test_conn* tc, http_test_response* res) {
 http_str http_test_received(http_test_conn* tc) {
     test_run(tc->t);
     size_t from = tc->upgraded ? tc->ws_off : tc->resp_start;
+    if (!tc->out) return (http_str){"", 0};             /* (nothing arrived yet) */
     return (http_str){tc->out + from, tc->out_len - from};
 }
 

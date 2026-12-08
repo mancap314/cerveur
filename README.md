@@ -79,7 +79,12 @@ reactor 0 accepts with `AcceptEx` and deals connections out round-robin.
 a plain struct plus a `switch`-based resume point. An idle connection costs
 about 17 KB (its 16 KB input buffer and ~660 bytes of state); a request in
 progress adds a 44 KB context (header space and response buffer), recycled
-between requests. The coroutine reads the request head, routes it, runs the
+between requests. A WebSocket or event stream waiting with nothing to send
+keeps a 4 KB response buffer instead of 16 KB. The three sizes are settings:
+`--read-buffer` (4–64 KB), `--response-buffer` (8–128 KB) and
+`--header-buffer` (2–64 KB; a request head larger than it gets `431`). A
+send larger than the response buffer grows it, so `HTTP_SEND_MAX` doesn't
+depend on it. The coroutine reads the request head, routes it, runs the
 handler, flushes the response, and loops for keep-alive. It is only resumed
 when its socket is ready, its timer fires or pub/sub mail arrives, so there
 is no thread per connection and no locking on the request path.
@@ -724,7 +729,7 @@ written to the error log, rate-limited.
   `HTTP_REQUEST_ID_HOOKS`), `client` (the real client behind a trusted
   proxy), `method`, `path`, `status`, `bytes_in`, `bytes_out`, `dur_us`,
   `outcome` (`ok`, `rejected`, `timeout`, `client_gone`, `too_slow`,
-  `limit`, `shutdown`), `ua`, `migrated`. Query strings are left out unless
+  `limit`, `shutdown`), `ua`, `migrated`, and `trace_id` (see below). Query strings are left out unless
   `--log-query` (they often hold tokens). `--access-log-sample=N` keeps one
   successful request in N; errors are always logged.
 - **Error log** (`--error-log`, stderr by default; `--log-level=error|warn|
@@ -744,6 +749,18 @@ written to the error log, rate-limited.
 - **Rotation**: on `SIGHUP` (Linux) the files are reopened, as logrotate
   expects; `http_log_reopen()` does the same from code. A program can also
   take the lines itself with `http_server_config.log_sink`.
+- **Trace context** ([W3C](https://www.w3.org/TR/trace-context/)): a
+  `traceparent` header (and `tracestate`) is taken only from a
+  `--trust-proxy` peer, and only if it is well formed (exactly one, version
+  `00` exactly 55 characters, lowercase hex, IDs not all zeros); anything
+  else starts a new trace. `http_trace_id(x)` and `http_span_id(x)` give the
+  request's trace ID and its own span ID (made on first use, so a request
+  that never asks costs nothing). Requests made with the HTTP client during
+  a request carry `traceparent` (the same trace, a new span ID) and
+  `tracestate`, unless the handler set `traceparent` itself.
+  `HTTP_REQUEST_ID_TRACE_HOOKS` is `HTTP_REQUEST_ID_HOOKS` with the trace ID
+  as the request ID. The access log has `trace_id` (text: ` trace=<id>`) when
+  the request used its trace context or a trusted proxy sent one.
 
 Cost, measured by the performance gate (CI step "Cost of optional
 features"): on the thread that serves the request, the access log adds

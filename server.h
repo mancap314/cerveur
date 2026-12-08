@@ -558,6 +558,22 @@ http_hook_result http_request_id_before(http_ctx* x);
 void        http_request_id_head(http_ctx* x, int status);
 #define HTTP_REQUEST_ID_HOOKS {http_request_id_before, http_request_id_head, NULL, NULL, NULL, 0}
 const char* http_request_id(const http_ctx* x);    /* "" before the hook ran */
+/* The same, with the request's trace ID (below) as its request ID. */
+extern const char http_request_id_from_trace[];
+#define HTTP_REQUEST_ID_TRACE_HOOKS {http_request_id_before, http_request_id_head, NULL, \
+                                     http_request_id_from_trace, NULL, 0}
+
+/* Trace context (W3C Trace Context): the request's trace ID (32 lowercase hex
+   digits) and this server's span ID for it (16). They come from a
+   traceparent header only when the peer is a trusted proxy (--trust-proxy)
+   and the header is valid (version, lengths, lowercase hex, IDs not all
+   zeros; one header): otherwise a new trace starts. Worked out on first use,
+   so requests that don't ask pay nothing. http_client_request() sends
+   traceparent (the trace ID, a new span ID, the flags) and a trusted
+   tracestate on every outgoing request, unless its headers set traceparent;
+   once known, the trace ID is in the access log. */
+const char* http_trace_id(http_ctx* x);
+const char* http_span_id(http_ctx* x);
 /* CORS: allows the listed origins (exact match; "*" for any, never with
    credentials). Answers preflight OPTIONS requests (403 for other origins),
    and adds Access-Control-Allow-Origin to responses for allowed ones. */

@@ -207,6 +207,7 @@
 #define MAX_CHUNK_EXT 4096              /* chunk extensions per request (nobody uses them;
                                            unbounded, they are a way to send bytes for free) */
 #define CTX_CACHE     64       /* recycled request contexts per reactor */
+#define CONN_CACHE    16       /* recycled connection blocks per reactor */
 #define MAX_TRUSTED   32       /* --trust-proxy entries */
 #define PS_QUEUE      4096     /* per-subscriber mailbox limit (it grows from 16 as needed);
                                   beyond this the oldest messages are dropped */

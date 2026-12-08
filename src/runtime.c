@@ -242,6 +242,7 @@ struct reactor {
 
     int64_t next_tick, tick_wall_ns, tick_cpu_ns;
     uint64_t reqid_seq;        /* HTTP_REQUEST_ID_HOOKS: requests numbered per reactor */
+    uint64_t trace_rng;        /* trace and span IDs (trace_random_hex) */
     char reqid_prefix[20];     /* ... after "<process>-<reactor>-" */
     int reqid_prefix_len;
 
@@ -264,6 +265,8 @@ struct reactor {
 
     http_ctx* ctx_cache[CTX_CACHE];
     int nctx_cache;
+    struct conn* conn_cache[CONN_CACHE];   /* closed connections' blocks, for the next */
+    int nconn_cache;
     int64_t date_until;        /* r->now when the Date below goes stale */
     int date_len;
     char date[40];             /* cached IMF-fixdate for the Date header */
@@ -409,6 +412,9 @@ struct http_ctx {
     struct http_multipart* multipart;   /* http_multipart_begin()'s parser, freed with the request */
     bool xhdr_bad;             /* a header or content type with CR, LF or another control
                                   character (it would split the response): a 500 too */
+    bool trace_known;          /* trace_id etc. (below) are worked out (trace_make) */
+    uint8_t trace_flags;       /* traceparent's flags (sampled) */
+    http_str trace_state;      /* a trusted tracestate to pass on, or empty */
 
     /* proxy awareness */
     ipaddr client_addr;        /* resolved client address (client_addr()), cached... */
@@ -442,6 +448,7 @@ struct http_ctx {
     const http_route* chain[MAX_GROUP_DEPTH];
     const http_hooks* hooks[MAX_HOOKS];
     char request_id[65];       /* HTTP_REQUEST_ID_HOOKS; request_id[0] is cleared */
+    char trace_id[33], span_id[17];   /* valid once trace_known */
     char xhdr[4096];           /* extra response headers from http_set_header() */
     int out_off, out_len;
     int out_cap;               /* size of out: g_out_cap; OUT_BIG_CAP once grown (out_grow);

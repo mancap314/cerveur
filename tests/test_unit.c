@@ -1711,6 +1711,91 @@ static void test_buffers(void) {
     CHECK(http_test_start(&cfg, routes) == NULL);
 }
 
+/* ---- trace context (W3C traceparent) ---- */
+static void h_trace(http_ctx* x) {
+    http_respondf(x, 200, "text/plain", "%s %s %s", http_trace_id(x), http_span_id(x), http_request_id(x));
+}
+static bool hex_only(const char* s, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+    return s[n] == ' ' || s[n] == 0;
+}
+static void test_trace(void) {
+    static const http_hooks reqid = HTTP_REQUEST_ID_TRACE_HOOKS;
+    static const http_hooks* const hooks[] = {&reqid, NULL};
+    static const http_route routes[] = {
+        {"GET", "/t", .handle = h_trace, .hooks = hooks},
+        {"GET", "/plain", .handle = h_hello},
+        {0},
+    };
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.trust_proxy = "10.0.0.0/8";
+    http_test* t = http_test_start(&cfg, routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    static const char tid[] = "4bf92f3577b34da6a3ce929d0e0e4736", pid[] = "00f067aa0ba902b7";
+    static const struct { const char* value; bool kept; } cases[] = {
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", true},
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", true},
+        {"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-later-fields", true},   /* a later version */
+        {"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", true},
+        {"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x", false},
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-", false},              /* 00: exactly 55 */
+        {"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", false},
+        {"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", false},               /* uppercase */
+        {"00-00000000000000000000000000000000-00f067aa0ba902b7-01", false},
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", false},
+        {"00-4bf92f3577b34da6a3ce929d0e0e473-600f067aa0ba902b7-01", false},              /* a '-' moved */
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g", false},
+        {"0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", false},
+        {"00_4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7_01", false},
+        {"", false},
+    };
+    http_test_response res;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        http_test_conn* c = http_test_connect(t, "10.1.2.3");
+        char hdr[200];
+        snprintf(hdr, sizeof hdr, "traceparent: %s\r\n", cases[i].value);
+        http_test_send_request(c, "GET", "/t", hdr, NULL, 0);
+        CHECK(http_test_next(c, &res) == 1);
+        const char* b = res.body.ptr;
+        bool ok = res.status == 200 && res.body.len == 32 + 1 + 16 + 1 + 32 && hex_only(b, 32) && hex_only(b + 33, 16)
+                  && (memcmp(b, tid, 32) == 0) == cases[i].kept && memcmp(b + 33, pid, 16) != 0
+                  && memcmp(b + 50, b, 32) == 0
+                  && http_str_eq(http_test_header(&res, "x-request-id"), "") == false
+                  && memcmp(http_test_header(&res, "x-request-id").ptr, b, 32) == 0;
+        if (!ok) fprintf(stderr, "  trace case %d: %s -> %.*s\n", (int)i, cases[i].value, (int)res.body.len, b);
+        CHECK(ok);
+        http_test_close(c);
+    }
+    /* not from a trusted proxy: ignored */
+    http_test_conn* c = http_test_connect(t, "192.0.2.7");
+    http_test_send_request(c, "GET", "/t", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+                           NULL, 0);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.body.len > 32 && memcmp(res.body.ptr, tid, 32) != 0 && hex_only(res.body.ptr, 32));
+    http_test_close(c);
+    /* two traceparent headers: neither */
+    c = http_test_connect(t, "10.1.2.3");
+    http_test_send_request(c, "GET", "/t", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"
+                           "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.body.len > 32 && memcmp(res.body.ptr, tid, 32) != 0);
+    http_test_close(c);
+    /* two requests without one: two traces */
+    char first[33];
+    CHECK(http_test_request(t, "GET", "/t", NULL, NULL, 0, &res) == 200 && res.body.len > 32);
+    memcpy(first, res.body.ptr, 32);
+    CHECK(http_test_request(t, "GET", "/t", NULL, NULL, 0, &res) == 200 && res.body.len > 32);
+    CHECK(memcmp(first, res.body.ptr, 32) != 0);
+    /* a route without the hook: no X-Request-Id */
+    CHECK(http_test_request(t, "GET", "/plain", NULL, NULL, 0, &res) == 200);
+    CHECK(http_test_header(&res, "x-request-id").ptr == NULL);
+    http_test_stop(t);
+}
+
 /* ---- HTTP client against a canned server (a thread with real sockets) ---- */
 
 static tsock g_up_lfd;
@@ -1893,6 +1978,10 @@ static void test_client(void) {
     snprintf(host, sizeof host, "Host: 127.0.0.1:%d\r\n", g_up_port);
     const char* last = up_last();
     CHECK(strstr(last, "GET /hello HTTP/1.1\r\n") == last && strstr(last, host));
+    {   /* traceparent: 00-<32 hex>-<16 hex>-<2 hex> */
+        const char* tp = strstr(last, "traceparent: 00-");
+        CHECK(tp && strlen(tp) > 71 && tp[48] == '-' && tp[65] == '-' && !strncmp(tp + 66, "00\r\n", 4));
+    }
     /* the same connection again, from the pool */
     CHECK(client_run(t, (http_client_options){0}, "/hello?a=1") == 200);
     CHECK(!strcmp(g_clr.xtest, "req2"));
@@ -1974,7 +2063,7 @@ int main(void) {
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
         {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
-        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart}, {"router", test_router}, {"buffers", test_buffers},
+        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart}, {"router", test_router}, {"buffers", test_buffers}, {"trace", test_trace},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

@@ -519,11 +519,11 @@ struct alog_rec {
     uint32_t size;             /* the whole record, rounded up to 8 */
     uint16_t status, reactor;
     uint8_t outcome, migrated, method, reqid_len;   /* method: llhttp's code; 255: none */
-    uint16_t path_len, ua_len;
+    uint16_t path_len, ua_len, trace_len;   /* trace_len: 32, or 0 if none was worked out */
     ipaddr client;             /* formatted by the writer */
     uint64_t conn, bytes_in, bytes_out;
     int64_t wall_ms, dur_us;
-    /* then path, ua, request ID */
+    /* then path, ua, request ID, trace ID */
 };
 
 /* Copy a short string inline (most are), a long one with memcpy. */
@@ -551,6 +551,9 @@ static void log_access(struct conn* c, http_ctx* x, int outcome, int64_t dur_us)
     rec->reqid_len = (uint8_t)rl;
     rec->path_len = (uint16_t)pl;
     rec->ua_len = (uint16_t)ul;
+    if (!x->trace_known && x->nheaders && ip_trusted(&c->peer) && http_header_get(x, "traceparent").ptr)
+        trace_make(x);                          /* (a trusted proxy's trace: logged even if unused) */
+    rec->trace_len = x->trace_known ? 32 : 0;
     rec->client = c->client_trusted ? *client_addr(x) : c->client;
     rec->conn = c->id;
     rec->bytes_in = c->rx_total - x->rx_start;
@@ -560,6 +563,7 @@ static void log_access(struct conn* c, http_ctx* x, int outcome, int64_t dur_us)
     char* p = rec_put((char*)(rec + 1), path.ptr, pl);
     p = rec_put(p, ua.ptr, ul);
     if (rl) p = rec_put(p, x->request_id, rl);
+    if (x->trace_known) p = rec_put(p, x->trace_id, 32);
     size_t size = ((size_t)(p - (char*)rec) + 7) & ~(size_t)7;
     rec->size = (uint32_t)size;
     log_commit(r, LOG_ACCESS, size);
@@ -607,6 +611,7 @@ static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache
     const char* path = (const char*)(rec + 1);
     const char* ua = path + rec->path_len;
     const char* reqid = ua + rec->ua_len;
+    const char* trace = reqid + rec->reqid_len;
     const char* outcome = rec->outcome < NOUTCOMES ? outcome_names[rec->outcome] : "?";
     const char* method = rec->method == 255 ? "" : llhttp_method_name((llhttp_method_t)rec->method);
     size_t method_len = strlen(method);
@@ -624,6 +629,7 @@ static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache
         lo_lit(o, "\",\"reactor\":"); lo_uint(o, rec->reactor);
         lo_lit(o, ",\"conn\":"); lo_uint(o, rec->conn);
         if (rec->reqid_len) { lo_lit(o, ",\"req_id\":\""); lo_put(o, reqid, rec->reqid_len); lo_lit(o, "\""); }
+        if (rec->trace_len) { lo_lit(o, ",\"trace_id\":\""); lo_put(o, trace, rec->trace_len); lo_lit(o, "\""); }
         lo_lit(o, ",\"client\":\""); lo_put(o, client, client_len);
         lo_lit(o, "\",\"method\":\""); lo_esc(o, method, method_len, 32, true);
         lo_lit(o, "\",\"path\":\""); lo_esc(o, path, rec->path_len, 1024, true);
@@ -642,6 +648,8 @@ static void alog_format(log_out* o, const struct alog_rec* rec, struct iso_cache
         lo_uint(o, rec->status); lo_lit(o, " "); lo_uint(o, rec->bytes_out); lo_lit(o, " ");
         lo_int(o, rec->dur_us); lo_lit(o, "us \""); lo_esc(o, ua, rec->ua_len, 256, false); lo_lit(o, "\" ");
         if (rec->reqid_len) lo_put(o, reqid, rec->reqid_len); else lo_lit(o, "-");
-        lo_lit(o, " "); lo_str(o, outcome); lo_lit(o, "\n");
+        lo_lit(o, " "); lo_str(o, outcome);
+        if (rec->trace_len) { lo_lit(o, " trace="); lo_put(o, trace, rec->trace_len); }
+        lo_lit(o, "\n");
     }
 }

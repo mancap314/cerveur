@@ -37,7 +37,7 @@ static double bench(http_ctx* x, bool indexed, char (*paths)[32], int npaths, in
 
 int main(void) {
     static const int sizes[] = {10, 100, 1000};
-    http_ctx* x = calloc(1, sizeof *x);
+    http_ctx* x = calloc(1, sizeof *x + (size_t)g_hdr_cap);
     if (!x) return 1;
     x->method = (http_str){"GET", 3};
     printf("%-8s %14s %14s\n", "routes", "index (ns)", "table walk (ns)");

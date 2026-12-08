@@ -262,6 +262,14 @@ static const char* cl_parse_url(const char* url, char* host, size_t hcap, int* p
     return NULL;
 }
 
+/* Whether the extra request headers (checked) have a line for this name. */
+static bool cl_has_header(const char* h, const char* name) {
+    size_t n = strlen(name);
+    for (; h && *h; h = strstr(h, "\r\n") + 2)
+        if (strncasecmp(h, name, n) == 0 && h[n] == ':') return true;
+    return false;
+}
+
 /* Extra request headers: whole lines, names that are tokens, values without
    control characters, none of the ones we set. NULL or what's wrong. */
 static const char* cl_check_headers(const char* h) {
@@ -548,7 +556,9 @@ http_client* http_client_request(http_ctx* x, const http_client_options* o) {
 
     bool body = o->body_len > 0 || !strcmp(method, "POST") || !strcmp(method, "PUT") || !strcmp(method, "PATCH");
     size_t hl = o->headers ? strlen(o->headers) : 0;
-    size_t cap = strlen(method) + target.len + strlen(c->key) + hl + o->body_len + 96;
+    char trace[640];                                    /* traceparent (and tracestate), unless set */
+    size_t tl = x && !cl_has_header(o->headers, "traceparent") ? trace_outgoing(x, trace, sizeof trace) : 0;
+    size_t cap = strlen(method) + target.len + strlen(c->key) + hl + tl + o->body_len + 96;
     if (!(c->req = malloc(cap))) { c->error = "out of memory"; return c; }
     /* Host: the pool key ("host:port", "[v6]:port") without ":80" */
     int hostlen = (int)strlen(c->key) - (port == 80 ? 3 : 0);
@@ -556,6 +566,8 @@ http_client* http_client_request(http_ctx* x, const http_client_options* o) {
                      ? "" : "/", (int)target.len, target.ptr, hostlen, c->key);
     memcpy(c->req + n, o->headers ? o->headers : "", hl);
     n += (int)hl;
+    memcpy(c->req + n, trace, tl);
+    n += (int)tl;
     if (body) n += snprintf(c->req + n, cap - (size_t)n, "Content-Length: %zu\r\n", o->body_len);
     c->req[n++] = '\r';                                 /* the empty line ending the head */
     c->req[n++] = '\n';

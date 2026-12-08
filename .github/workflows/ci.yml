@@ -417,7 +417,7 @@ jobs:
           cp -r stc llhttp /tmp/ref/
           (cd /tmp/ref && gcc -std=gnu11 -O2 -g -pthread -Illhttp/include -o server server.c $LLHTTP)
           python3 bench/gate.py --server ./server --profile --annotate src/http.c --annotate src/connection.c \
-              --scenarios keepalive --reference /tmp/no-reference.json --port 18310 || true
+              --scenarios keepalive,newconn --reference /tmp/no-reference.json --port 18310 || true
           python3 bench/gate.py --server /tmp/ref/server --profile --reference /tmp/no-reference.json --port 18320 || true
 
   memory:
@@ -437,7 +437,7 @@ jobs:
           gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
           git fetch -q --depth=1 origin 54509f21b65a4afa2c7fd5fde38e8b2f7cf163bd
           git worktree add -q /tmp/base FETCH_HEAD
-          cp -r llhttp /tmp/base/
+          cp -r stc llhttp /tmp/base/
           (cd /tmp/base && gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP)
       - name: Measure
         run: |

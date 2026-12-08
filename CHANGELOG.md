@@ -34,6 +34,16 @@ change the API).
 - Benchmarks: `bench/router.c` (routing cost with 10, 100 and 1,000 routes),
   and a `routes` scenario in the performance gate (a request to the last of
   100 extra routes in the demo, `GET /many/...`).
+- Trace context (W3C): `traceparent` and `tracestate` taken from trusted
+  proxies only and checked strictly (a fuzz check in `fuzz_helpers`);
+  `http_trace_id()`, `http_span_id()`; the HTTP client passes the trace on
+  (a new span ID); `HTTP_REQUEST_ID_TRACE_HOOKS` uses the trace ID as the
+  request ID; `trace_id` in the access log.
+- Buffer sizes as settings: `--read-buffer` (`in_buffer_size`, 16 KB),
+  `--response-buffer` (`out_buffer_size`, 16 KB), `--header-buffer`
+  (`header_buffer_size`, 8 KB). Fixed until a restart (a reload keeps them).
+- CI: a `memory` job measures resident memory per idle connection, open
+  WebSocket and event stream, 100,000 of each (`bench/memory.py`).
 - CI: Linux ARM64 (tests, ThreadSanitizer, the suites under
   `--seccomp=client`), and the HTTP client tested under `--seccomp=client`,
   refused under `--seccomp`, and `--seccomp=log` checked to log. The demo's
@@ -54,6 +64,11 @@ change the API).
 - `http_accepts()` uses the same list parser: a comma inside a quoted
   parameter no longer splits a media range, and a malformed q-value
   (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.
+- A WebSocket or event stream waiting with nothing to send keeps a 4 KB
+  response buffer instead of 16 KB; it grows back to send. `HTTP_SEND_MAX`
+  keeps its value: a send larger than the buffer grows it.
+- Each reactor keeps up to 16 closed connections' blocks for the next ones,
+  as it does for request contexts.
 - HTTP client: when a seccomp filter refuses its socket, the error says so
   ("socket not allowed (the HTTP client needs --seccomp=client)") instead of
   "connection refused".

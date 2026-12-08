@@ -141,15 +141,15 @@ or another service ends up in every handler.
 
 ## 6. Trace context (S6)
 
-- [ ] W3C `traceparent` / `tracestate` taken from trusted proxies only
+- [x] W3C `traceparent` / `tracestate` taken from trusted proxies only
       (`--trust-proxy`), checked strictly (version, lengths, hex, not all
       zeros); a bad one is ignored and a new trace started.
-- [ ] `http_trace_id(x)` for handlers; the trace ID in the access log;
+- [x] `http_trace_id(x)` for handlers; the trace ID in the access log;
       `traceparent` sent on outgoing `http_client_request()` calls made from
       the handler, with a new span ID.
-- [ ] The existing request ID hook (`HTTP_REQUEST_ID_HOOKS`) can use the trace
+- [x] The existing request ID hook (`HTTP_REQUEST_ID_HOOKS`) can use the trace
       ID.
-- [ ] In `fuzz_helpers` (or its own target); tests for each rejected form.
+- [x] In `fuzz_helpers` (or its own target); tests for each rejected form.
 
 ## 7. Documentation (D5, O3)
 

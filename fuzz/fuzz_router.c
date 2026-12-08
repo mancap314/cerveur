@@ -180,8 +180,8 @@ static void fz_derive(const http_route* table, const char* prefix, size_t plen, 
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     fz_init_common();
     if (!fz_x1) {
-        fz_x1 = calloc(1, sizeof *fz_x1);
-        fz_x2 = calloc(1, sizeof *fz_x2);
+        fz_x1 = calloc(1, sizeof *fz_x1 + (size_t)g_hdr_cap);
+        fz_x2 = calloc(1, sizeof *fz_x2 + (size_t)g_hdr_cap);
         if (!fz_x1 || !fz_x2) abort();
     }
     struct fz_in in = {data, size};

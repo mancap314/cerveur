@@ -565,6 +565,7 @@ void http_test_stop(http_test* t) {
         free(m);
         m = next;
     }
+    conn_cache_free(r);
     while (r->nctx_cache) {
         http_ctx* x = r->ctx_cache[--r->nctx_cache];
         free(x->out);

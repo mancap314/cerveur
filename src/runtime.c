@@ -23,7 +23,9 @@ static int64_t now_ms(void) { return now_ns() / 1000000; }
 #include <x86intrin.h>
 #define HAVE_TSC 1
 #endif
-static double g_ns_per_tick;           /* 0: no TSC clock (or not calibrated): use now_ns() */
+#ifdef HAVE_TSC
+static double g_ns_per_tick;           /* 0: not calibrated: use now_ns() */
+#endif
 static void tsc_calibrate(void) {
 #ifdef HAVE_TSC
     int64_t n0 = now_ns();

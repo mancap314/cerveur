@@ -134,8 +134,11 @@ static bool hooks_have_after(const http_hooks* const* list) {
 
 /* Hook sets that wait need room for their task. */
 static bool hooks_check(const http_hooks* const* list) {
-    for (; list && *list; ++list)
-        if ((*list)->before_async && (*list)->before_task_size < sizeof(struct http_task)) return false;
+    for (; list && *list; ++list) {
+        if (!(*list)->before_async) continue;
+        g_async_hooks = true;
+        if ((*list)->before_task_size < sizeof(struct http_task)) return false;
+    }
     return true;
 }
 
@@ -162,6 +165,7 @@ static bool routes_check(const http_route* table, int depth, int nhooks, const c
         if (!hooks_check(rt->hooks)) ROUTE_ERR("a hook set with before_async needs before_task_size "
                                                "(at least the HTTP_TASK fields)");
         if (rt->timeout_ms < 0) ROUTE_ERR("timeout_ms can't be negative");
+        if (rt->timeout_ms > 0) g_route_timeouts = true;
         if (hooks_have_after(rt->hooks)) g_after_hooks = true;
         if (rt->group) {
             if (handlers || rt->method) ROUTE_ERR("a group has no method or handler of its own");

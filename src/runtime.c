@@ -103,6 +103,8 @@ struct rl_cache {
     .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0 }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
 static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
+static bool    g_async_hooks;              /* ... a before_async hook */
+static bool    g_route_timeouts;           /* ... a route or group has a timeout_ms */
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
 

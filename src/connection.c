@@ -173,9 +173,12 @@ static int conn_run(struct conn* c) {
             if (!x->err) dispatch(x);
             if (!x->err && x->route && x->route->rate_limit) rate_limit_check(x, x->route);
             hooks_route(x);
-            route_timeout_start(x);
+            if (g_route_timeouts) route_timeout_start(x);
             if (x->nhooks && (!x->err || (x->err == 405 && x->preflight))) {
-                for (x->hook_i = 0; x->hook_i < x->nhooks; ++x->hook_i) {
+                if (!g_async_hooks) {                   /* none waits: just call them */
+                    for (int i = 0; i < x->nhooks; ++i)
+                        if (hook_before(x, x->hooks[i]) == HTTP_DONE) { x->hook_done = true; break; }
+                } else for (x->hook_i = 0; x->hook_i < x->nhooks; ++x->hook_i) {
                     if (hook_before(x, x->hooks[x->hook_i]) == HTTP_DONE) { x->hook_done = true; break; }
                     if (!x->hooks[x->hook_i]->before_async) continue;
                     /* A hook that waits: run it like a streaming handler, without

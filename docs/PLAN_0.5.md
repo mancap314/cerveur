@@ -49,22 +49,33 @@ Small items, done first so they don't drag on.
 Today a `before` hook must answer at once, so a check that needs a database
 or another service ends up in every handler.
 
-- [ ] Waiting `before` hooks: a hook written as a coroutine (like streaming
+- [x] Waiting `before` hooks: a hook written as a coroutine (like streaming
       handlers) that can `cco_await` a job (`http_offload()`) or an HTTP
       client call, before the body is read. `Expect: 100-continue` is still
       answered only after every `before` hook said `HTTP_NEXT`.
+      (`http_hooks.before_async` and `before_task_size`. It answers by
+      responding and lets the request go on by ending without one, instead
+      of returning `HTTP_NEXT`/`HTTP_DONE`. It runs in the connection's task
+      slot, which the handler uses after it.)
 - [ ] Hooks that don't wait cost what they cost today: the gate's hook
       scenario doesn't move.
-- [ ] While a hook waits, the header and idle timeouts still apply. A client
-      that leaves is noticed, and the hook's work is abandoned like a
-      handler's (`job_forget_user`, no use after free).
-- [ ] Per-route timeout: answer `503` (or the route's own status) when the
-      handler hasn't started its response within a given time. Configured
-      on the route or the group, and visible in the metrics.
-- [ ] Tests with `http_test_*` and the fake clock: a hook waiting on a job,
+- [x] While a hook waits, the idle timeout still applies (the header timeout
+      has ended: the head is in). A client that leaves is noticed (a
+      request without a body is complete, so its FIN means gone), and the
+      hook's work is abandoned like a handler's (`task_end`, its jobs
+      orphaned, no use after free).
+- [x] Per-route timeout: answer `503` when the handler hasn't started its
+      response within a given time. Configured on the route or the group,
+      and visible in the metrics (`route_timeout`). (No status of the
+      route's own: `error_page` can change the body, and 503 with
+      `Retry-After` is what a proxy expects. It counts from the request's
+      head, over waiting hooks and streaming handlers; buffered handlers
+      answer as soon as they're called.)
+- [x] Tests with `http_test_*` and the fake clock: a hook waiting on a job,
       a hook refusing after waiting, a client leaving during the wait, a
       timeout firing, `100-continue` order. An example in the demo (an auth
-      check that calls a service).
+      check that calls a service: `GET /account`, tested in
+      `test_hooks.py`).
 
 ## 3. Multipart uploads, read as a stream (D1)
 

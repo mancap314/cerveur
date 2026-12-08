@@ -1176,7 +1176,8 @@ static void respond_error(http_ctx* x) {
     case 405: msg = "method not allowed\n"; break;
     case 408: msg = "request timeout: the request body came in too slowly\n"; break;
     case 429: msg = "too many requests\n"; break;
-    case 503: msg = "service unavailable: too many uploads in progress, try again\n"; break;
+    case 503: msg = x->route_timeout ? "service unavailable: the request took too long, try again\n"
+                                     : "service unavailable: too many uploads in progress, try again\n"; break;
     case 413: msg = "request body too large\n"; break;
     case 431: msg = "request headers too large\n"; break;
     case 426: msg = "this endpoint requires a WebSocket upgrade\n"; break;

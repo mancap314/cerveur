@@ -93,7 +93,7 @@ static int ws_echo(void* p) {
 // Fields in order: method, pattern, handle, stream, websocket, task_size,
 // body_limit, rate_limit, rate_burst, hooks, data, group (C++17 has no
 // designated initializers, so routes list them in order).
-static const http_hooks token_check = {require_token, nullptr, nullptr, "s3cret"};
+static const http_hooks token_check = {require_token, nullptr, nullptr, "s3cret", nullptr, 0};
 static const http_hooks* const admin_hooks[] = {&token_check, nullptr};
 
 static const http_route admin_routes[] = {

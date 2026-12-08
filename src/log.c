@@ -500,6 +500,7 @@ static const struct { int level; const char* msg; } lim_log[LIM_N] = {
     [LIM_RATE]             = {HTTP_LOG_DEBUG, "rate limit: 429"},
     [LIM_TABLE_FULL]       = {HTTP_LOG_WARN,  "per-address table full: an address is not limited"},
     [LIM_HEADERS_OVERFLOW] = {HTTP_LOG_ERROR, "response headers didn't fit (4 KB): 500 instead"},
+    [LIM_ROUTE_TIMEOUT]    = {HTTP_LOG_WARN,  "a route's timeout_ms passed before its response started: 503"},
 };
 static void lim_note(struct reactor* r, int k) {
     atomic_store_explicit(&r->lim[k], atomic_load_explicit(&r->lim[k], memory_order_relaxed) + 1,

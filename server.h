@@ -82,7 +82,7 @@ typedef int  (*http_stream_fn)(void* task);
        static const http_hooks* const api_hooks[] = {&auth, NULL};
    They run in this order: server, outer groups to inner ones, the route
    (and `after` in the reverse order). They run on the reactor, so they must
-   not block. */
+   not block (a hook that has to wait: before_async, below). */
 typedef enum { HTTP_NEXT, HTTP_DONE } http_hook_result;
 typedef struct {
     int status;                /* status of the response sent (0: none was) */
@@ -110,6 +110,31 @@ typedef struct http_hooks {
        route and groups run only if one matched; the server's always run. */
     void (*after)(http_ctx* x, const http_request_info* info);
     const void* arg;           /* for the functions above: http_hook_arg(x) */
+    /* A `before` hook that can wait: a coroutine like a streaming handler,
+       whose task struct (HTTP_TASK first) is before_task_size bytes. It may
+       await jobs (http_offload), the HTTP client and timers, but not the
+       request body (it isn't read yet). To answer instead of the handler, it
+       responds and ends; ending without responding lets the request go on.
+       It runs after this set's `before` (if that said HTTP_NEXT), and the
+       later hooks wait for it. Pass values on with http_local_set(). If the
+       client leaves, it is stopped (its cco_finalize runs).
+           struct auth_task { HTTP_TASK; http_client* c; };
+           static int check_session(void* p) {
+               struct auth_task* t = p;
+               cco_async (t) {
+                   t->c = http_client_request(t->x, &(http_client_options){.url = ...});
+                   cco_await(http_client_done(t->x, t->c));
+                   if (http_client_status(t->c) != 200)
+                       http_respond(t->x, 401, "text/plain", "who are you?\n", 13);
+               cco_finalize:
+                   http_client_free(t->c);
+               }
+               return cco_DONE;
+           }
+           static const http_hooks auth = {.before_async = check_session,
+                                           .before_task_size = sizeof(struct auth_task)}; */
+    http_stream_fn before_async;
+    size_t before_task_size;
 } http_hooks;
 
 typedef struct http_route {
@@ -128,6 +153,12 @@ typedef struct http_route {
     void* data;                /* for its handler: http_route_data(x) */
     const struct http_route* group;  /* a group: routes matched against the rest of the
                                   path (they start with "/"), up to 4 levels deep */
+    int timeout_ms;            /* the response must start within this time of the
+                                  request's head, while waiting hooks (before_async) and
+                                  a streaming handler run; else they are stopped and the
+                                  answer is 503. On a group: for its routes that set
+                                  none. 0: no limit. (Buffered handlers answer as soon
+                                  as they're called: only their waiting hooks count.) */
 } http_route;
 
 /* An error response (404, 405, 408, 413, 429, 431, 503, 500, 400) is about
@@ -441,7 +472,7 @@ int         http_static_serve(void* task);
 #define HTTP_STATIC_TASK_SIZE ((size_t)2048)
 #define HTTP_STATIC(prefix, opts) \
     {"GET", prefix "*path", NULL, http_static_serve, NULL, HTTP_STATIC_TASK_SIZE, 0, 0, 0, NULL, \
-     (void*)(opts), NULL}
+     (void*)(opts), NULL, 0}
 /* The content type for a file name's extension ("application/octet-stream"
    if unknown). */
 const char* http_content_type(const char* name);
@@ -474,7 +505,7 @@ void*       http_local_get(const http_ctx* x, int key);
    X-Request-Id, and http_request_id(x) returns it. */
 http_hook_result http_request_id_before(http_ctx* x);
 void        http_request_id_head(http_ctx* x, int status);
-#define HTTP_REQUEST_ID_HOOKS {http_request_id_before, http_request_id_head, NULL, NULL}
+#define HTTP_REQUEST_ID_HOOKS {http_request_id_before, http_request_id_head, NULL, NULL, NULL, 0}
 const char* http_request_id(const http_ctx* x);    /* "" before the hook ran */
 /* CORS: allows the listed origins (exact match; "*" for any, never with
    credentials). Answers preflight OPTIONS requests (403 for other origins),
@@ -489,7 +520,7 @@ typedef struct {
 } http_cors_options;
 http_hook_result http_cors_before(http_ctx* x);
 void        http_cors_head(http_ctx* x, int status);
-#define HTTP_CORS_HOOKS(opts) {http_cors_before, http_cors_head, NULL, (opts)}
+#define HTTP_CORS_HOOKS(opts) {http_cors_before, http_cors_head, NULL, (opts), NULL, 0}
 /* Security headers: X-Content-Type-Options: nosniff, Referrer-Policy,
    X-Frame-Options, and if set Content-Security-Policy and (only when
    http_scheme() is "https") Strict-Transport-Security. opts may be NULL. */
@@ -501,7 +532,7 @@ typedef struct {
     bool hsts_include_subdomains;
 } http_security_options;
 void        http_security_head(http_ctx* x, int status);
-#define HTTP_SECURITY_HEADERS_HOOKS(opts) {NULL, http_security_head, NULL, (opts)}
+#define HTTP_SECURITY_HEADERS_HOOKS(opts) {NULL, http_security_head, NULL, (opts), NULL, 0}
 
 /* Timers, for streaming and WebSocket handlers. A handler can wait for a
    timer and other events at once:

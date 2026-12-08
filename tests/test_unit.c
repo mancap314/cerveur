@@ -181,7 +181,7 @@ static http_hook_result guard_before(http_ctx* x) {
     }
     return HTTP_NEXT;
 }
-static const http_hooks guard = {guard_before, NULL, NULL, NULL};
+static const http_hooks guard = {.before = guard_before};
 static const http_hooks* const guard_list[] = {&guard, NULL};
 
 static void h_secret(http_ctx* x) { http_respond(x, 200, "text/plain", "secret", 6); }
@@ -1143,6 +1143,214 @@ static void test_static_precompressed(void) {
     http_test_stop(t);
 }
 
+/* ---- Hooks that wait (before_async) and route timeouts ---- */
+static char g_order[64];                 /* which hooks ran, in order */
+static int g_waiter_final, g_who_calls, g_user_key = -1;
+static void order_add(char ch) {
+    size_t n = strlen(g_order);
+    if (n + 1 < sizeof g_order) g_order[n] = ch, g_order[n + 1] = 0;
+}
+static http_hook_result hk_sync_a(http_ctx* x) { (void)x; order_add('a'); return HTTP_NEXT; }
+static http_hook_result hk_sync_b(http_ctx* x) { (void)x; order_add('b'); return HTTP_NEXT; }
+static void wait_job(void* arg) { *(long*)arg = 42; }
+
+/* Waits X-Wait-Ms (or for a job with X-Job), then refuses with 401 if X-Deny
+   is there, else passes the user on and lets the request go ahead. */
+struct waiter_task { HTTP_TASK; http_timer tm; http_job job; long v; };
+static int hk_waiter(void* p) {
+    struct waiter_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        order_add('W');
+        if (http_header_get(x, "x-job").ptr) {
+            http_offload(x, &t->job, wait_job, &t->v);
+            cco_await(http_job_done(x, &t->job));
+        } else {
+            long long ms = 0;
+            if (http_header_int(x, "x-wait-ms", &ms) && ms > 0) http_sleep(x, &t->tm, ms);
+        }
+        if (http_header_get(x, "x-deny").ptr) {
+            http_respond(x, 401, "text/plain", "denied", 6);
+            cco_return;
+        }
+        http_local_set(x, g_user_key, (void*)(intptr_t)(t->v ? t->v : 7));
+    cco_finalize:
+        ++g_waiter_final;
+    }
+    return cco_DONE;
+}
+/* A mistake: reading the body in a hook. */
+struct body_hook_task { HTTP_TASK; };
+static int hk_reads_body(void* p) {
+    struct body_hook_task* t = p;
+    cco_async (t) {
+        cco_await(http_body_ready(t->x));
+    }
+    return cco_DONE;
+}
+static const http_hooks hs_a = {.before = hk_sync_a};
+static const http_hooks hs_b = {.before = hk_sync_b};
+static const http_hooks hs_waiter = {.before_async = hk_waiter, .before_task_size = sizeof(struct waiter_task)};
+static const http_hooks hs_body = {.before_async = hk_reads_body, .before_task_size = sizeof(struct body_hook_task)};
+static const http_hooks* const wait_hooks[] = {&hs_a, &hs_waiter, &hs_b, NULL};
+static const http_hooks* const body_hooks[] = {&hs_body, NULL};
+
+static void h_who(http_ctx* x) {
+    ++g_who_calls;
+    http_respondf(x, 200, "text/plain", "user=%ld", (long)(intptr_t)http_local_get(x, g_user_key));
+}
+static void h_upload(http_ctx* x) {
+    http_str b = http_body(x);
+    http_respond(x, 200, "text/plain", b.ptr, b.len);
+}
+static const http_route timed_group[] = {
+    {"GET", "/later", .stream = s_later, .task_size = sizeof(struct later_task)},        /* the group's 200 ms */
+    {"GET", "/own", .stream = s_later, .task_size = sizeof(struct later_task), .timeout_ms = 2000},
+    {0},
+};
+static const http_route wait_routes[] = {
+    {"GET",  "/w",        .handle = h_who, .hooks = wait_hooks},
+    {"POST", "/upload",   .handle = h_upload, .hooks = wait_hooks},
+    {"GET",  "/t",        .handle = h_who, .hooks = wait_hooks, .timeout_ms = 100},
+    {"GET",  "/body",     .handle = h_who, .hooks = body_hooks},
+    {"GET",  "/slow",     .stream = s_later, .task_size = sizeof(struct later_task), .timeout_ms = 300},
+    {"GET",  "/fast",     .stream = s_later, .task_size = sizeof(struct later_task), .timeout_ms = 1500},
+    {.pattern = "/g/",    .group = timed_group, .timeout_ms = 200},
+    {0},
+};
+
+static void test_waiting_hooks(void) {
+    if (g_user_key < 0) g_user_key = http_local_key();
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    http_test* t = http_test_start(&cfg, wait_routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+
+    /* no wait: the hooks run in order, the value reaches the handler */
+    g_order[0] = 0;
+    CHECK(http_test_request(t, "GET", "/w", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "user=7");
+    CHECK(strcmp(g_order, "aWb") == 0);
+    /* a job */
+    CHECK(http_test_request(t, "GET", "/w", "X-Job: 1\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "user=42");
+
+    /* waiting on a timer: nothing until the clock moves, and `b` only after it */
+    http_test_conn* c = http_test_connect(t, NULL);
+    g_order[0] = 0;
+    http_test_send_request(c, "GET", "/w", "X-Wait-Ms: 500\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    CHECK(strcmp(g_order, "aW") == 0);
+    http_test_advance(t, 499);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 1);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 200);
+    CHECK_STR(res.body, "user=7");
+    CHECK(strcmp(g_order, "aWb") == 0);
+    /* refusing after the wait: the handler and the later hooks don't run */
+    int calls = g_who_calls;
+    g_order[0] = 0;
+    http_test_send_request(c, "GET", "/w", "X-Wait-Ms: 100\r\nX-Deny: 1\r\n", NULL, 0);
+    http_test_advance(t, 100);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 401);
+    CHECK_STR(res.body, "denied");
+    CHECK(g_who_calls == calls && strcmp(g_order, "aW") == 0);
+    /* the connection is still usable */
+    CHECK(http_test_request(t, "GET", "/w", NULL, NULL, 0, &res) == 200);
+
+    /* the client leaves while the hook waits: it is stopped (finalize runs) */
+    int finals = g_waiter_final;
+    calls = g_who_calls;
+    http_test_conn* gone = http_test_connect(t, NULL);
+    http_test_send_request(gone, "GET", "/w", "X-Wait-Ms: 10000\r\n", NULL, 0);
+    http_test_close(gone);
+    http_test_advance(t, 10);
+    CHECK(g_waiter_final == finals + 1);
+    http_test_advance(t, 10000);
+    CHECK(g_waiter_final == finals + 1 && g_who_calls == calls);
+
+    /* Expect: 100-continue only once the hook agreed */
+    http_test_conn* up = http_test_connect(t, NULL);
+    static const char up_head[] = "POST /upload HTTP/1.1\r\nHost: t\r\nX-Wait-Ms: 100\r\n"
+                                  "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+    http_test_send(up, up_head, sizeof up_head - 1);
+    CHECK(http_test_received(up).len == 0);
+    http_test_advance(t, 100);
+    CHECK(str_has(http_test_received(up), "100 Continue"));
+    http_test_send(up, "hello", 5);
+    CHECK(http_test_next(up, &res) == 1);
+    CHECK(res.status == 200);
+    CHECK_STR(res.body, "hello");
+    http_test_conn* no = http_test_connect(t, NULL);
+    static const char no_head[] = "POST /upload HTTP/1.1\r\nHost: t\r\nX-Wait-Ms: 100\r\nX-Deny: 1\r\n"
+                                  "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+    http_test_send(no, no_head, sizeof no_head - 1);
+    http_test_advance(t, 100);
+    CHECK(http_test_next(no, &res) == 1);
+    CHECK(res.status == 401);
+    CHECK(!str_has(http_test_received(no), "100 Continue"));
+
+    /* a hook that reads the body: 500 */
+    CHECK(http_test_request(t, "GET", "/body", NULL, NULL, 0, &res) == 500);
+
+    /* the route's timeout while a hook waits: 503, the hook stopped */
+    finals = g_waiter_final;
+    calls = g_who_calls;
+    http_test_conn* to = http_test_connect(t, NULL);
+    http_test_send_request(to, "GET", "/t", "X-Wait-Ms: 1000\r\n", NULL, 0);
+    http_test_advance(t, 99);
+    CHECK(http_test_next(to, &res) == 0);
+    http_test_advance(t, 1);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 503);
+    CHECK(str_has(res.body, "took too long"));
+    CHECK(g_waiter_final == finals + 1 && g_who_calls == calls);
+    /* ... and in time */
+    http_test_send_request(to, "GET", "/t", "X-Wait-Ms: 50\r\n", NULL, 0);
+    http_test_advance(t, 50);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 200);
+
+    /* the route's timeout on a streaming handler (sleeping 1000 ms) */
+    http_test_send_request(to, "GET", "/slow", NULL, NULL, 0);
+    http_test_advance(t, 300);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 503);
+    http_test_send_request(to, "GET", "/fast", NULL, NULL, 0);
+    http_test_advance(t, 1000);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 200);
+    /* a group's, and a route in it with its own */
+    http_test_send_request(to, "GET", "/g/later", NULL, NULL, 0);
+    http_test_advance(t, 200);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 503);
+    http_test_send_request(to, "GET", "/g/own", NULL, NULL, 0);
+    http_test_advance(t, 200);
+    CHECK(http_test_next(to, &res) == 0);
+    http_test_advance(t, 800);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 200);
+    /* counted */
+    static char m[256 * 1024];
+    size_t ml = http_metrics_write(m, sizeof m);
+    CHECK(ml < sizeof m && strstr(m, "cerveur_limit_events_total{event=\"route_timeout\"} 3\n"));
+    http_test_stop(t);
+
+    /* checked at startup: a waiting hook without its task size, a negative timeout */
+    static const http_hooks no_size = {.before_async = hk_waiter};
+    static const http_hooks* const no_size_list[] = {&no_size, NULL};
+    static const http_route bad1[] = {{"GET", "/", .handle = h_who, .hooks = no_size_list}, {0}};
+    static const http_route bad2[] = {{"GET", "/", .handle = h_who, .timeout_ms = -1}, {0}};
+    CHECK(http_test_start(&cfg, bad1) == NULL);
+    CHECK(http_test_start(&cfg, bad2) == NULL);
+}
+
 /* ---- HTTP client against a canned server (a thread with real sockets) ---- */
 
 static tsock g_up_lfd;
@@ -1406,6 +1614,7 @@ int main(void) {
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
         {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
+        {"waiting_hooks", test_waiting_hooks},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

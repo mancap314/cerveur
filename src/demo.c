@@ -385,18 +385,22 @@ static void h_sandbox_probe(http_ctx* x) {
    the port this connection came in on. Only this server: never a URL from the
    request. --seccomp refuses the connection, --seccomp=client allows it (CI
    checks both). */
+/* The port this request came in on: the demo calls itself with it. */
+static int demo_own_port(http_ctx* x) {
+    struct sockaddr_storage la;
+    socklen_t lal = sizeof la;
+    if (getsockname(x->c->fd, (struct sockaddr*)&la, &lal) != 0) return 0;
+    return la.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6*)&la)->sin6_port)
+                                    : ntohs(((struct sockaddr_in*)&la)->sin_port);
+}
+
 struct probe_task { HTTP_TASK; http_client* c; };
 static int s_client_probe(void* p) {
     struct probe_task* t = p;
     http_ctx* x = t->x;
     cco_async (t) {
         {
-            struct sockaddr_storage la;
-            socklen_t lal = sizeof la;
-            int port = 0;
-            if (getsockname(x->c->fd, (struct sockaddr*)&la, &lal) == 0)
-                port = la.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6*)&la)->sin6_port)
-                                                : ntohs(((struct sockaddr_in*)&la)->sin_port);
+            int port = demo_own_port(x);
             char host[16], url[64];
             if (!http_query(x, "host", host, sizeof host) || strcmp(host, "localhost") != 0) strcpy(host, "127.0.0.1");
             snprintf(url, sizeof url, "http://%s:%d/", host, port);
@@ -466,6 +470,55 @@ static http_hook_result demo_auth(http_ctx* x) {
     http_local_set(x, g_user_key, (void*)"demo-user");
     return HTTP_NEXT;
 }
+/* ---- A hook that waits (before_async): GET /account asks an auth service
+        whether the token is good, with the HTTP client, before the handler
+        runs. The "service" is this server's own GET /auth/check. ---- */
+
+/* GET /auth/check - stands in for an auth service: 200 for "Bearer demo". */
+static void h_auth_check(http_ctx* x) {
+    if (http_str_eq(http_header_get(x, "authorization"), "Bearer demo"))
+        http_respond(x, 200, "text/plain", "demo-user", 9);
+    else
+        http_respond(x, 401, "text/plain", "no", 2);
+}
+struct session_task { HTTP_TASK; http_client* c; };
+static int demo_session(void* p) {
+    struct session_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        {
+            char url[64], hdr[300];
+            http_str token = http_header_get(x, "authorization");
+            snprintf(url, sizeof url, "http://127.0.0.1:%d/auth/check", demo_own_port(x));
+            /* (a header value can't hold CR or LF: llhttp refuses them) */
+            if (token.ptr && token.len < 256) snprintf(hdr, sizeof hdr, "Authorization: %.*s\r\n", (int)token.len, token.ptr);
+            else hdr[0] = 0;
+            t->c = http_client_request(x, &(http_client_options){.url = url, .headers = hdr, .timeout_ms = 2000});
+        }
+        cco_await(http_client_done(x, t->c));
+        if (http_client_status(t->c) == 200) {
+            http_local_set(x, g_user_key, (void*)"demo-user");      /* the request goes on */
+        } else if (http_client_status(t->c) == 401) {
+            static const char msg[] = "{\"error\":\"unauthorized\"}\n";
+            http_set_header(x, "WWW-Authenticate", "Bearer");
+            http_respond(x, 401, "application/json", msg, sizeof msg - 1);
+        } else {
+            static const char msg[] = "{\"error\":\"auth service unavailable\"}\n";
+            http_respond(x, 502, "application/json", msg, sizeof msg - 1);
+        }
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+static const http_hooks hk_session = {.before_async = demo_session, .before_task_size = sizeof(struct session_task)};
+static const http_hooks* const session_hooks[] = {&hk_session, NULL};
+/* GET /account - only once the session hook agreed. */
+static void h_account(http_ctx* x) {
+    const char* user = http_local_get(x, g_user_key);
+    http_respondf(x, 200, "application/json", "{\"user\":\"%s\"}\n", user ? user : "");
+}
+
 /* JSON errors under /api/, the built-in text elsewhere. */
 static void demo_error_page(http_ctx* x, int status) {
     http_str p = http_path(x);
@@ -516,10 +569,10 @@ static const http_hooks hk_request_id = HTTP_REQUEST_ID_HOOKS;
 static const http_hooks hk_cors = HTTP_CORS_HOOKS(&demo_cors);
 static const http_hooks hk_security = HTTP_SECURITY_HEADERS_HOOKS(&demo_security);
 static const http_hooks hk_auth = {.before = demo_auth};
-static const http_hooks hk_trace_server = {demo_trace_before, demo_trace_head, demo_count, "server"};
-static const http_hooks hk_trace_api = {demo_trace_before, demo_trace_head, demo_count, "api"};
-static const http_hooks hk_trace_v2 = {demo_trace_before, demo_trace_head, NULL, "v2"};
-static const http_hooks hk_trace_route = {demo_trace_before, demo_trace_head, NULL, "route"};
+static const http_hooks hk_trace_server = {demo_trace_before, demo_trace_head, demo_count, "server", NULL, 0};
+static const http_hooks hk_trace_api = {demo_trace_before, demo_trace_head, demo_count, "api", NULL, 0};
+static const http_hooks hk_trace_v2 = {demo_trace_before, demo_trace_head, NULL, "v2", NULL, 0};
+static const http_hooks hk_trace_route = {demo_trace_before, demo_trace_head, NULL, "route", NULL, 0};
 /* Order matters: CORS answers preflights before the token check refuses them. */
 static const http_hooks* const api_hooks[] = {&hk_request_id, &hk_cors, &hk_security, &hk_trace_api, &hk_auth, NULL};
 static const http_hooks* const v2_hooks[] = {&hk_trace_v2, NULL};
@@ -564,6 +617,8 @@ static const http_route app_routes[] = {
     {"GET",  "/set-header",   .handle = h_set_header},
     {"GET",  "/sandbox-probe", .handle = h_sandbox_probe},
     {"GET",  "/client-probe",  .stream = s_client_probe, .task_size = sizeof(struct probe_task)},
+    {"GET",  "/auth/check",   .handle = h_auth_check},
+    {"GET",  "/account",      .handle = h_account, .hooks = session_hooks, .timeout_ms = 5000},
     /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},

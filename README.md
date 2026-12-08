@@ -378,7 +378,40 @@ static const http_route routes[] = {
   duration, and outcome (`ok`, `rejected`, `timeout`, `client_gone`,
   `too_slow`, `limit`, `shutdown`): the place for access logs and metrics.
 - Order: server, outer groups, inner groups, route (`after` in reverse).
-  Hooks run on the reactor and must not block.
+  Hooks run on the reactor and must not block; a hook that has to wait uses
+  `before_async` (below).
+- **Hooks that wait** (`before_async`): a `before` hook written as a
+  coroutine, like a streaming handler, that can await a job, the HTTP client
+  or a timer, for instance to check a session with another service. It
+  answers instead of the handler by responding, or lets the request go on
+  by ending without a response; the hooks after it wait for it, and
+  `100 Continue` too. It can't read the body (not accepted yet). If the
+  client leaves, it is stopped and its `cco_finalize` runs.
+
+  ```c
+  struct session_task { HTTP_TASK; http_client* c; };
+  static int check_session(void* p) {
+      struct session_task* t = p;
+      cco_async (t) {
+          t->c = http_client_request(t->x, &(http_client_options){.url = "http://10.0.0.7/session",
+                                                                  .headers = ...});
+          cco_await(http_client_done(t->x, t->c));
+          if (http_client_status(t->c) != 200)
+              http_respond(t->x, 401, "text/plain", "unauthorized\n", 13);   /* stops here */
+      cco_finalize:
+          http_client_free(t->c);
+      }
+      return cco_DONE;
+  }
+  static const http_hooks session = {.before_async = check_session,
+                                     .before_task_size = sizeof(struct session_task)};
+  ```
+- **Route timeouts** (`.timeout_ms` on a route or a group): the response
+  must start within this time of the request's head, while waiting hooks
+  and a streaming handler run; otherwise they are stopped and the client
+  gets `503` (counted as `route_timeout` in `cerveur_limit_events_total`).
+  The demo's `GET /account` uses both: its hook asks an auth service (the
+  demo itself, `GET /auth/check`) with the HTTP client.
 - **Groups** match a prefix (ending in `/`, parameters allowed) and look the
   rest of the path up in their own table, up to 4 levels deep.
 - **State**: `http_server_config.app` (`http_app(x)`), `http_route.data`
@@ -396,7 +429,8 @@ static const http_route routes[] = {
   over https).
 - **Route tables are checked at startup**: a pattern without a leading `/`,
   a route with no or several handlers, a duplicate, a misplaced `*`, a group
-  without a trailing `/`: every mistake is listed and the server doesn't
+  without a trailing `/`, a waiting hook without `before_task_size`, a
+  negative `timeout_ms`: every mistake is listed and the server doesn't
   start (exit status 2).
 
 The demo's `/api/` routes use all of this (`src/demo.c`).

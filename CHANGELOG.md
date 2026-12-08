@@ -16,12 +16,25 @@ change the API).
   header lists, with q-values, quoted strings may hold commas);
   `http_header_q()` (the q-value a header gives a token, with `*`). In
   `fuzz_helpers`.
+- Hooks that wait: `http_hooks.before_async` (with `before_task_size`), a
+  `before` hook written as a coroutine that can await jobs, the HTTP client
+  and timers before the handler runs (and before `100 Continue`). It answers
+  by responding, or lets the request go on. Example in the demo:
+  `GET /account`, whose hook calls an auth service.
+- Route timeouts: `http_route.timeout_ms` (on a route or a group): `503` if
+  waiting hooks and a streaming handler haven't started the response in
+  time; counted as `route_timeout` in `cerveur_limit_events_total`.
 - CI: Linux ARM64 (tests, ThreadSanitizer, the suites under
   `--seccomp=client`), and the HTTP client tested under `--seccomp=client`,
   refused under `--seccomp`, and `--seccomp=log` checked to log. The demo's
   `GET /client-probe` fetches the server's own `/`.
 
 ### Changed
+- `http_hooks` and `http_route` have new fields at the end: tables written
+  with positional initializers (`{f, g, NULL, arg}`) still work, but
+  `-Wextra` warns about the missing fields; designated initializers
+  (`{.before = f}`) don't. The `HTTP_*_HOOKS` and `HTTP_STATIC` macros
+  initialize them.
 - `http_accepts()` uses the same list parser: a comma inside a quoted
   parameter no longer splits a media range, and a malformed q-value
   (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.

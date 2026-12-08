@@ -295,12 +295,12 @@ Every one of these parses untrusted input: each gets a fuzz target and limits.
 
 ### D2. Hooks that can wait (M)
 
-- [ ] `before` hooks written as coroutines (like streaming handlers), so a
+- [x] `before` hooks written as coroutines (like streaming handlers), so a
       hook can call an auth service with §F2 or a database through
       `http_blocking`, without blocking the reactor, before the body is
       read.
-- [ ] Per-route timeout hook: answer `503` if the handler hasn't responded
-      within a given time.
+- [x] Per-route timeout hook: answer `503` if the handler hasn't responded
+      within a given time. 0.5: `before_async`, `timeout_ms`.
 
 ### D3. Safer coroutine handlers (M)
 

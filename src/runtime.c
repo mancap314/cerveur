@@ -144,12 +144,13 @@ enum {
     LIM_RATE,                   /* 429: rate_limit */
     LIM_TABLE_FULL,             /* per-address table full: not counted, let through */
     LIM_HEADERS_OVERFLOW,       /* 500: response headers didn't fit */
+    LIM_ROUTE_TIMEOUT,          /* 503: a route's timeout_ms passed before the response started */
     LIM_N
 };
 static const char* const lim_names[LIM_N] = {
     "accept_paused_full", "accept_paused_error", "refused_per_ip", "closed_max_requests",
     "slow_body", "body_timeout", "slow_response", "body_memory", "rate_limited",
-    "address_table_full", "headers_overflow",
+    "address_table_full", "headers_overflow", "route_timeout",
 };
 struct reactor;
 static void lim_note(struct reactor* r, int k);    /* src/log.c: count it, and log it */
@@ -382,6 +383,11 @@ struct http_ctx {
     bool hooks_begun;          /* the request counts: `after` hooks will run */
     unsigned mig_start;        /* c->nmig when it began (access log: migrated?) */
     bool hook_done;            /* a `before` hook responded: no handler */
+    int hook_i;                /* the `before` hook running (they may wait: before_async) */
+    int hook_fail;             /* a waiting hook failed: this error status instead */
+    int64_t until;             /* the route's timeout_ms: the response must start by
+                                  then (ms, like r->now); 0: no limit */
+    bool route_timeout;        /* ... and it didn't: 503 */
     bool after_done, in_head_hooks, in_error_page;
     int forced_status;         /* error page: the status it must keep */
     uint8_t locals_set;        /* which locals[] (below) hold a value */

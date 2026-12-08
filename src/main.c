@@ -615,6 +615,10 @@ static int app_setup(const http_server_config* cfg, const http_route* routes) {
         fprintf(stderr, "invalid settings: more than %d server hook sets\n", MAX_HOOKS);
         return 2;
     }
+    if (!hooks_check(g_cfg.hooks)) {
+        fprintf(stderr, "invalid settings: a server hook set with before_async needs before_task_size\n");
+        return 2;
+    }
     if (!routes || !routes_check(routes, 0, count_hooks(g_cfg.hooks), "")) {
         if (!routes) fprintf(stderr, "invalid settings: no route table\n");
         return 2;

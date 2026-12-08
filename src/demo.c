@@ -457,8 +457,10 @@ static int s_client_probe(void* p) {
         {
             int port = demo_own_port(x);
             char host[16], url[64];
-            if (!http_query(x, "host", host, sizeof host) || strcmp(host, "localhost") != 0) strcpy(host, "127.0.0.1");
-            snprintf(url, sizeof url, "http://%s:%d/", host, port);
+            if (http_query(x, "host", host, sizeof host) && strcmp(host, "localhost") == 0)
+                snprintf(url, sizeof url, "http://localhost:%d/", port);
+            else
+                snprintf(url, sizeof url, "http://127.0.0.1:%d/", port);
             t->c = http_client_request(x, &(http_client_options){.url = url, .timeout_ms = 5000});
         }
         cco_await(http_client_done(x, t->c));

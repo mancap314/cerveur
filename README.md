@@ -882,17 +882,20 @@ with mixed signs between rounds: the new features cost nothing measurable.
 startup, rather than by trying every route in order (as up to 0.4).
 `bench/router.c` times both on tables like a REST API (`GET /resN` and
 `GET /resN/:id`, every route asked for in turn, plus one path in ten that
-matches nothing), on the Windows laptop above, best of 5:
+matches nothing), best of 5, in nanoseconds per request:
 
-| Routes | Index (ns per request) | Walking the table (ns per request) |
-|---|---|---|
-| 10 | 41 | 50 |
-| 100 | 52 | 387 |
-| 1,000 | 80 | 3,264 |
+| Routes | Index, Windows laptop | Table walk, Windows laptop | Index, Linux (CI) | Table walk, Linux (CI) |
+|---|---|---|---|---|
+| 10 | 35 | 53 | 17 | 32 |
+| 100 | 43 | 378 | 29 | 232 |
+| 1,000 | 64 | 3,502 | 38 | 2,200 |
 
-CI prints the same on Linux (the performance gate's job). The gate also
-counts instructions for a request to the last of 100 extra routes in the
-demo (`routes`), next to `GET /` (`keepalive`).
+The Windows laptop is the one above; Linux is a GitHub Actions runner (the
+performance gate's job prints it on every push). A route without parameters
+that nothing earlier in the table could match is found by its whole path in
+a hash table, so `GET /` costs what it did before. The gate also counts
+instructions for a request to the last of 100 extra routes in the demo
+(`routes`), next to `GET /` (`keepalive`).
 
 **Running the benchmark yourself:**
 

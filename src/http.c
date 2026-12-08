@@ -1554,7 +1554,7 @@ static bool rt_lits_build(void) {
             const char* p = d < e->depth ? e->chain[d]->pattern : e->rt->pattern;
             size_t n = strlen(p) - (d < e->depth);
             if (len + n >= sizeof path) fits = false;
-            else memcpy(path + len, p, n), len += n;
+            else { memcpy(path + len, p, n); len += n; path[len] = 0; }
         }
         if (!fits) continue;
         struct rt_cands c;

@@ -117,8 +117,10 @@ or another service ends up in every handler.
       are decoded exactly as before. `Allow` now lists a method once.)
 - [x] Benchmarks with 10, 100 and 1,000 routes, in the README. The gate's
       scenarios must not get slower; a gate scenario with 100 routes added.
-      (`bench/router.c`: 41/52/80 ns with the index against 50/387/3,264 ns
-      for the walk; the gate's `routes` scenario.)
+      (`bench/router.c`, 10/100/1,000 routes: 35/43/64 ns with the index
+      against 53/378/3,502 ns for the walk on the Windows laptop, 17/29/38
+      against 32/232/2,200 on Linux in CI. The gate: `GET /` 3,897.5
+      instructions, as before; `routes` 4,962, now in the reference.)
 
 ## 5. Memory per connection (P3, P6)
 

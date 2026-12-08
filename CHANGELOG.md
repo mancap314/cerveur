@@ -42,7 +42,7 @@ change the API).
 ### Changed
 - Routing goes through a tree on path segments built at startup, instead of
   trying every route in order: the cost no longer grows with the number of
-  routes (80 ns against 3.3 µs with 1,000 routes). The result is the same:
+  routes (38 ns against 2.2 µs with 1,000 routes, on Linux). The result is the same:
   the first matching route in table order, `405` and its `Allow`, `HEAD` on
   `GET`, groups and their hooks. A new fuzz target, `fuzz_router`, checks
   that against the previous router on random tables and paths.

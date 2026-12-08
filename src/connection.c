@@ -98,6 +98,60 @@ static void route_timer_arm(http_ctx* x) {
     if (x->until && !x->head_sent) timer_arm(x->c, x->until);
 }
 
+/* The `before` hooks, when some of them wait (before_async): runs them from
+   x->hook_i on, a waiting one like a streaming handler, without the body (not
+   read yet: no 100 Continue before they agree). HS_WAIT: wait for an event
+   (interest set), then call again; HS_DONE: x->hook_done, x->hook_fail or
+   neither (go on); HS_CLOSE: close the connection. Kept out of conn_run,
+   whose every request pays for its size. */
+enum { HS_DONE, HS_WAIT, HS_CLOSE };
+__attribute__((noinline)) static int hooks_step(struct conn* c) {
+    http_ctx* x = c->x;
+    for (; x->hook_i < x->nhooks; ++x->hook_i) {
+        const http_hooks* h = x->hooks[x->hook_i];
+        if (!c->task) {                         /* this hook set's turn */
+            if (hook_before(x, h) == HTTP_DONE) { x->hook_done = true; return HS_DONE; }
+            if (!h->before_async) continue;
+            if (!task_start(c, h->before_async, h->before_task_size)) {
+                log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a hook's task: 500");
+                x->hook_fail = 500;
+                return HS_DONE;
+            }
+        }
+        for (;;) {
+            x->want_body = x->want_write = false;
+            x->hook_arg = h->arg;
+            int done = task_resume(c) == cco_DONE;
+            x->hook_arg = NULL;
+            if (done) break;
+            if (x->want_body) {
+                log_event(c->r, HTTP_LOG_ERROR, "hook-body", "a before_async hook tried to read "
+                          "the request body (not read before the handler): 500");
+                x->hook_fail = 500;
+                break;
+            }
+            int fr = flush(c);
+            if (fr < 0) return HS_CLOSE;
+            if (route_timed_out(x)) { x->hook_fail = 503; break; }
+            if (fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs && !x->until)
+                return HS_CLOSE;                /* waits on nothing */
+            route_timer_arm(x);
+            set_interest(c, (fr ? 0 : EPOLLOUT) | (c->rdhup ? 0 : EPOLLRDHUP));
+            return HS_WAIT;
+        }
+        x->hook_arg = h->arg;                   /* (its finalize, if stopped) */
+        task_end(c);
+        x->hook_arg = NULL;
+        if (x->hook_fail) return HS_DONE;
+        if (x->head_sent) {                     /* it answered */
+            if (!x->ended) http_end(x);
+            x->hook_done = true;
+            return HS_DONE;
+        }
+    }
+    return HS_DONE;
+}
+
 /* One loop iteration per request:
      1. read the request head (header timeout applies)
      2. route it
@@ -178,35 +232,11 @@ static int conn_run(struct conn* c) {
                 if (!g_async_hooks) {                   /* none waits: just call them */
                     for (int i = 0; i < x->nhooks; ++i)
                         if (hook_before(x, x->hooks[i]) == HTTP_DONE) { x->hook_done = true; break; }
-                } else for (x->hook_i = 0; x->hook_i < x->nhooks; ++x->hook_i) {
-                    if (hook_before(x, x->hooks[x->hook_i]) == HTTP_DONE) { x->hook_done = true; break; }
-                    if (!x->hooks[x->hook_i]->before_async) continue;
-                    /* A hook that waits: run it like a streaming handler, without
-                       the body (not read yet: no 100 Continue before it agrees). */
-                    if (!task_start(c, x->hooks[x->hook_i]->before_async, x->hooks[x->hook_i]->before_task_size)) {
-                        log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a hook's task: 500");
-                        x->hook_fail = 500;
-                        break;
-                    }
-                    for (;;) {
-                        x->want_body = x->want_write = false;
-                        x->hook_arg = x->hooks[x->hook_i]->arg;
-                        int done = task_resume(c) == cco_DONE;
-                        x->hook_arg = NULL;
-                        if (done) break;
-                        if (x->want_body) {
-                            log_event(c->r, HTTP_LOG_ERROR, "hook-body", "a before_async hook tried to read "
-                                      "the request body (not read before the handler): 500");
-                            x->hook_fail = 500;
-                            break;
-                        }
-                        int fr = flush(c);
-                        if (fr < 0) cco_return;
-                        if (route_timed_out(x)) { x->hook_fail = 503; break; }
-                        if (fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs && !x->until)
-                            cco_return;                 /* waits on nothing */
-                        route_timer_arm(x);
-                        set_interest(c, (fr ? 0 : EPOLLOUT) | (c->rdhup ? 0 : EPOLLRDHUP));
+                } else {
+                    for (;;) {                          /* (hooks_step keeps its place in x) */
+                        int hs = hooks_step(c);
+                        if (hs == HS_CLOSE) cco_return;
+                        if (hs == HS_DONE) break;
                         cco_await(c->ready || c->timed_out || c->woken);
                         if (c->timed_out) cco_return;
                         /* (a request without a body is all here: the client
@@ -214,15 +244,6 @@ static int conn_run(struct conn* c) {
                         if (peer_gone(c, x->msg_done || (!x->chunked && x->content_length <= 0))) cco_return;
                         c->ready = 0;
                         c->woken = false;
-                    }
-                    x->hook_arg = x->hooks[x->hook_i]->arg;     /* (its finalize, if stopped) */
-                    task_end(c);
-                    x->hook_arg = NULL;
-                    if (x->hook_fail) break;
-                    if (x->head_sent) {                 /* it answered */
-                        if (!x->ended) http_end(x);
-                        x->hook_done = true;
-                        break;
                     }
                 }
                 if (x->hook_fail) {

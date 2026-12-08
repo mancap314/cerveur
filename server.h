@@ -397,6 +397,20 @@ void        http_redirect(http_ctx* x, int status, const char* location);   /* 3
    and q-values count (q=0 refuses); no Accept header allows anything. */
 bool        http_accepts(const http_ctx* x, const char* type);
 
+/* Typed headers. http_header_int: the first such header, a whole decimal
+   integer (no spaces, no sign but "-"), else false. */
+bool        http_header_int(const http_ctx* x, const char* name, long long* out);
+/* Comma-separated lists ("gzip;q=0.8, br, *;q=0"): each item without its
+   parameters, and its q-value in thousandths (1000 if it has none; 0 if it
+   is malformed, which refuses). Quoted strings may hold commas.
+       size_t it = 0; http_str item; int q;
+       while (http_list_next(http_header_get(x, "accept-encoding"), &it, &item, &q)) ... */
+bool        http_list_next(http_str value, size_t* it, http_str* item, int* q);
+/* The q-value (0-1000) a list header gives a token, over all its lines, case
+   ignored: the token's own, else that of "*", else 0 (not acceptable); -1 if
+   the request has no such header. http_header_q(x, "accept-encoding", "br") */
+int         http_header_q(const http_ctx* x, const char* name, const char* token);
+
 /* Static files: a route serving the files under a directory.
        static const http_static_options assets = {.root = "./public", .index = true};
        static const http_route routes[] = {
@@ -419,6 +433,9 @@ typedef struct {
                                       a 304 when unchanged); "" sends none */
     bool index;                    /* a directory serves its index.html (a path without
                                       the trailing "/" is redirected to it) */
+    bool precompressed;            /* serve file.br or file.gz, made beforehand, next to
+                                      file, when Accept-Encoding takes it (not for Range
+                                      requests); responses say Vary: Accept-Encoding */
 } http_static_options;
 int         http_static_serve(void* task);
 #define HTTP_STATIC_TASK_SIZE ((size_t)2048)

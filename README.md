@@ -29,11 +29,13 @@ your own C or C++ program.
   close handshake, keepalive pings, and detection of peers that stop reading.
 - **Server-sent events** with keepalive comments.
 - **Static files**: `ETag`/`Last-Modified` and `304`, byte ranges,
-  `index.html`, opened beneath their root so no path can leave it.
+  `index.html`, precompressed `.br`/`.gz` variants, opened beneath their root
+  so no path can leave it.
 - **HTTP client** for handlers: requests to other servers on the worker pool,
   with a connection pool, timeouts, limits, and the body whole or streamed.
 - **Request and response helpers**: query strings, forms, cookies with safe
-  defaults, a JSON writer and reader, redirects, content negotiation.
+  defaults, a JSON writer and reader, redirects, content negotiation, integer
+  headers and comma-separated header lists with q-values.
 - **Tests without sockets**: the real connection loop on in-memory buffers
   with a fake clock, for an application's own C tests.
 - **Timers** a handler can wait on, alone or together with other events.
@@ -406,6 +408,7 @@ static const http_static_options assets = {
     .root = "./public",
     .cache_control = "public, max-age=3600",   /* NULL: "no-cache" (revalidate each time) */
     .index = true,                             /* a directory serves its index.html */
+    .precompressed = true,                     /* app.js.br / app.js.gz next to app.js */
 };
 static const http_route routes[] = {
     HTTP_STATIC("/assets/", &assets),          /* GET and HEAD /assets/<path> */
@@ -420,6 +423,14 @@ static const http_route routes[] = {
   several ranges gets the whole file). A directory serves its `index.html`
   if `.index` is set (`/docs` is redirected to `/docs/`), and is never
   listed.
+- **Precompressed files** (`.precompressed`): when the client's
+  `Accept-Encoding` takes it, `app.js` is answered with `app.js.br` or
+  `app.js.gz` if that file exists next to it (Brotli first at equal q-values),
+  with `Content-Encoding`, the variant's own `ETag` and length, and
+  `Vary: Accept-Encoding` on every response of the route. Compress the files
+  when you build the site (`brotli -k`, `gzip -k`); cerveur never compresses.
+  A variant is only served when the original exists, and `Range` requests get
+  the original.
 - Files are opened and read on the worker pool (`--blocking-threads`), in
   pieces of up to 256 KB, never on a reactor. Most files are opened and
   read whole in one job.
@@ -893,12 +904,13 @@ for a simple built-in driver that mutates the targets' example inputs
 and a dictionary.
 
 **Continuous integration.** `.github/workflows/ci.yml` builds and tests on
-Linux (gcc and clang, warnings as errors), runs the suites under
+Linux (gcc and clang, warnings as errors) and Linux ARM64 (with
+ThreadSanitizer, and the suites under `--seccomp=client`), runs the suites under
 AddressSanitizer + UndefinedBehaviorSanitizer, ThreadSanitizer and
 MemorySanitizer, runs clang-tidy and the clang static analyzer, fuzzes each
 target for a minute, runs the proxy and smuggling tests behind real nginx,
 Caddy and HAProxy, tests the hardened build under `--seccomp`, `--user` and
-the systemd unit, checks the CMake and Meson builds with a program built
+the systemd unit (and the HTTP client under `--seccomp=client`), checks the CMake and Meson builds with a program built
 against them, gates the instructions per request, and builds and tests on
 Windows (MinGW-w64). `codeql.yml` runs CodeQL; `fuzz-nightly.yml` fuzzes each
 target for an hour every night on a kept corpus and reports coverage;

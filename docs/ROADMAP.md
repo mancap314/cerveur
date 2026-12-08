@@ -176,8 +176,8 @@ The Linux build has had no performance work yet; Windows did.
       38 attempts in `test_static`).
 - [x] Files are opened and read on the worker pool, never on the reactor;
       the transfer uses §P5. 0.4: read in pieces of up to 256 KB (§P5 later).
-- [ ] Precompressed files: serve `file.br` / `file.gz` next to `file` when
-      the client accepts them (no compression at request time).
+- [x] Precompressed files: serve `file.br` / `file.gz` next to `file` when
+      the client accepts them (no compression at request time). 0.5 (`.precompressed`).
 
 ### F2. HTTP client (M)
 
@@ -291,7 +291,7 @@ Every one of these parses untrusted input: each gets a fuzz target and limits.
       JSON writer (`http_json`).
 - [x] `http_redirect(x, status, location)`, `Accept` negotiation helper.
       0.4 (`http_redirect()`, `http_accepts()`).
-- [ ] Typed header helpers (`http_header_int`, ...).
+- [x] Typed header helpers (`http_header_int`, ...). 0.5: `http_header_int()`, `http_list_next()`, `http_header_q()`.
 
 ### D2. Hooks that can wait (M)
 

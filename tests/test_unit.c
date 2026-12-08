@@ -268,6 +268,20 @@ static void h_sum(http_ctx* x) {
 }
 #endif
 static void h_redirect(http_ctx* x) { http_redirect(x, 303, "/elsewhere"); }
+/* X-N as an integer; the q of "b" in X-List; X-List's items with their q */
+static void h_hdr(http_ctx* x) {
+    long long n = 0;
+    bool ok = http_header_int(x, "x-n", &n);
+    char out[512];
+    int len = snprintf(out, sizeof out, "%d:%lld|%d|", ok, n, http_header_q(x, "x-list", "b"));
+    size_t it = 0;
+    http_str item;
+    int q;
+    while (http_list_next(http_header_get(x, "x-list"), &it, &item, &q) && len < 400)
+        len += snprintf(out + len, sizeof out - (size_t)len, "[%.*s %d]", (int)item.len, item.ptr, q);
+    http_respond(x, 200, "text/plain", out, (size_t)len);
+}
+
 static void h_accept(http_ctx* x) {
     http_respondf(x, 200, "text/plain", "%d%d%d", http_accepts(x, "application/json"),
                   http_accepts(x, "text/html"), http_accepts(x, "image/png"));
@@ -378,10 +392,12 @@ static int s_client(void* p) {
 /* ---- Static files: a directory made in main() ---- */
 static http_static_options g_files = {.index = true};
 static http_static_options g_files_noindex = {.cache_control = "public, max-age=60"};
+static http_static_options g_files_pre = {.index = true, .precompressed = true};
 
 static const http_route routes[] = {
     HTTP_STATIC("/s/", &g_files),
     HTTP_STATIC("/n/", &g_files_noindex),
+    HTTP_STATIC("/z/", &g_files_pre),
 #ifdef HTTP_DEBUG
     {"GET",  "/stale",       .stream = s_stale,  .task_size = sizeof(struct stale_task)},
 #endif
@@ -408,6 +424,7 @@ static const http_route routes[] = {
     {"POST", "/sum",         .handle = h_sum},
 #endif
     {"GET",  "/accept",      .handle = h_accept},
+    {"GET",  "/hdr",         .handle = h_hdr},
     {"GET",  "/big",         .stream = s_big,    .task_size = sizeof(struct big_task)},
     {"GET",  "/rows",        .stream = s_rows,   .task_size = sizeof(struct rows_task)},
     {.pattern = "/admin/", .group = admin_routes, .hooks = guard_list},
@@ -688,6 +705,41 @@ static void test_helpers(void) {
     CHECK_STR(res.body, "110");
     CHECK(http_test_request(t, "GET", "/accept", "Accept: */*, text/html;q=0\r\n", NULL, 0, &res) == 200);
     CHECK_STR(res.body, "101");
+    CHECK(http_test_request(t, "GET", "/accept", "Accept: text/html;q=1.5, application/json;q=0.5x\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "000");                       /* malformed q-values refuse */
+    CHECK(http_test_request(t, "GET", "/accept", "Accept: text/html;level=\"a,b\";q=0.2\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "010");                       /* a comma in a quoted parameter */
+
+    /* typed headers and lists */
+    static const struct { const char* headers; const char* body; } hdr[] = {
+        {NULL, "0:0|-1|"},
+        {"X-N: 42\r\n", "1:42|-1|"},
+        {"X-N: -7\r\n", "1:-7|-1|"},
+        {"X-N: 9223372036854775807\r\n", "1:9223372036854775807|-1|"},
+        {"X-N: 9223372036854775808\r\n", "0:0|-1|"},
+        {"X-N: 4 2\r\n", "0:0|-1|"},
+        {"X-N: +4\r\n", "0:0|-1|"},
+        {"X-N: 0x10\r\n", "0:0|-1|"},
+        {"X-N:\r\n", "0:0|-1|"},
+        {"X-N: 1\r\nX-N: 2\r\n", "1:1|-1|"},
+        {"X-List: a, b;q=0.5 , c;x=1;q=0\r\n", "0:0|500|[a 1000][b 500][c 0]"},
+        {"X-List: ,, a ,,\t,b\r\n", "0:0|1000|[a 1000][b 1000]"},
+        {"X-List: *;q=0.25\r\n", "0:0|250|[* 250]"},
+        {"X-List: B;Q=0.125\r\n", "0:0|125|[B 125]"},
+        {"X-List: b;q=1.0001, b;q=0.9\r\n", "0:0|900|[b 0][b 900]"},
+        {"X-List: b;q=, b;q=.5, b;q=2\r\n", "0:0|0|[b 0][b 0][b 0]"},
+        {"X-List: a;p=\"x, y\", b\r\n", "0:0|1000|[a 1000][b 1000]"},
+        {"X-List: a;p=\"unended, b\r\n", "0:0|0|[a 1000]"},
+        {"X-List: ;q=1, \"q,b\"\r\n", "0:0|0|[\"q,b\" 1000]"},
+        {"X-List: a\r\nX-List: b;q=0.3\r\n", "0:0|300|[a 1000]"},
+    };
+    for (size_t i = 0; i < sizeof hdr / sizeof hdr[0]; ++i) {
+        CHECK(http_test_request(t, "GET", "/hdr", hdr[i].headers, NULL, 0, &res) == 200);
+        bool ok = http_str_eq(res.body, hdr[i].body);
+        if (!ok) fprintf(stderr, "  /hdr %s -> %.*s\n", hdr[i].headers ? hdr[i].headers : "(none)",
+                         (int)res.body.len, res.body.ptr);
+        CHECK(ok);
+    }
     http_test_stop(t);
 }
 
@@ -779,6 +831,8 @@ static char g_tmp[512], g_root[600];
 static const char* const g_made[] = {   /* created in this order, removed in reverse */
     "", "hello.txt", "index.html", "docs/", "docs/index.html", "nodir/", ".secret", "big.bin",
     "a b.txt", "empty.txt", "data.unknownext", "../outside.txt",
+    "hello.txt.gz", "hello.txt.br", "index.html.gz", "gzonly.txt", "gzonly.txt.gz", "orphan.txt.gz",
+    "dirvar.txt", "dirvar.txt.br/",
 #ifndef _WIN32
     "link_in", "link_out", "link_dir",
 #endif
@@ -828,6 +882,14 @@ static void files_setup(void) {
     put_file("empty.txt", "", 0);
     put_file("data.unknownext", "?", 1);
     put_file("../outside.txt", "secret", 6);
+    put_file("hello.txt.gz", "GZ-hello", 8);         /* (stand-ins: never decoded here) */
+    put_file("hello.txt.br", "BR-hello!", 9);
+    put_file("index.html.gz", "GZ-index", 8);
+    put_file("gzonly.txt", "plain", 5);
+    put_file("gzonly.txt.gz", "GZ-only", 7);
+    put_file("orphan.txt.gz", "GZ-orphan", 9);       /* no orphan.txt */
+    put_file("dirvar.txt", "plain", 5);
+    make_dir("dirvar.txt.br/");                      /* a directory, not a variant */
 #ifndef _WIN32
     char p[800];
     path_of(p, sizeof p, "link_in");
@@ -837,7 +899,7 @@ static void files_setup(void) {
     path_of(p, sizeof p, "link_dir");
     if (symlink("..", p) != 0) perror("symlink");
 #endif
-    g_files.root = g_files_noindex.root = g_root;
+    g_files.root = g_files_noindex.root = g_files_pre.root = g_root;
 }
 static void files_cleanup(void) {
     for (size_t i = sizeof g_made / sizeof g_made[0]; i-- > 0; ) {
@@ -993,6 +1055,91 @@ static void test_static(void) {
     CHECK(st == 200 || st == 404);
     if (st == 200) CHECK_STR(res.body, "hello world\n");
 #endif
+    http_test_stop(t);
+}
+
+/* Precompressed variants (file.br, file.gz) chosen by Accept-Encoding. */
+static void test_static_precompressed(void) {
+    http_test* t = start();
+    http_test_response res;
+    char h[256];
+
+    /* without the option, or without Accept-Encoding: the file itself, no Vary */
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Accept-Encoding: gzip, br\r\n", &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(http_test_header(&res, "vary").ptr == NULL && http_test_header(&res, "content-encoding").ptr == NULL);
+    CHECK(get_h(t, "GET", "/z/hello.txt", NULL, &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK_STR(http_test_header(&res, "vary"), "Accept-Encoding");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    char plain_tag[64] = "";
+    http_str et = http_test_header(&res, "etag");
+    if (et.len < sizeof plain_tag) memcpy(plain_tag, et.ptr, et.len), plain_tag[et.len] = 0;
+
+    /* br preferred at equal q; q-values decide otherwise; q=0 refuses */
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: gzip, deflate, br\r\n", &res) == 200);
+    CHECK_STR(res.body, "BR-hello!");
+    CHECK_STR(http_test_header(&res, "content-encoding"), "br");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/plain; charset=utf-8");
+    CHECK_STR(http_test_header(&res, "content-length"), "9");
+    CHECK_STR(http_test_header(&res, "vary"), "Accept-Encoding");
+    et = http_test_header(&res, "etag");
+    CHECK(et.len > 4 && memcmp(et.ptr + et.len - 4, "-br\"", 4) == 0 && !http_str_eq(et, plain_tag));
+    char br_tag[64] = "";
+    if (et.len < sizeof br_tag) memcpy(br_tag, et.ptr, et.len), br_tag[et.len] = 0;
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: gzip;q=1, br;q=0.5\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK_STR(http_test_header(&res, "content-encoding"), "gzip");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br;q=0, gzip\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br;q=0, gzip;q=0\r\n", &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: *\r\n", &res) == 200);
+    CHECK_STR(res.body, "BR-hello!");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: *, br;q=0\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: identity\r\n", &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: GZIP\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br;q=junk\r\n", &res) == 200);   /* bad q: refused */
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: gzip;q=0.5\r\nAccept-Encoding: br\r\n", &res) == 200);
+    CHECK_STR(res.body, "BR-hello!");                /* (both lines count) */
+
+    /* conditional requests with the variant's own ETag; HEAD; Range: the file itself */
+    snprintf(h, sizeof h, "Accept-Encoding: br\r\nIf-None-Match: %s\r\n", br_tag);
+    CHECK(get_h(t, "GET", "/z/hello.txt", h, &res) == 304);
+    CHECK_STR(http_test_header(&res, "content-encoding"), "br");
+    snprintf(h, sizeof h, "Accept-Encoding: gzip\r\nIf-None-Match: %s\r\n", br_tag);
+    CHECK(get_h(t, "GET", "/z/hello.txt", h, &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "HEAD", "/z/hello.txt", "Accept-Encoding: br\r\n", &res) == 200);
+    CHECK(res.body.len == 0);
+    CHECK_STR(http_test_header(&res, "content-length"), "9");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br\r\nRange: bytes=0-4\r\n", &res) == 206);
+    CHECK_STR(res.body, "hello");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    CHECK_STR(http_test_header(&res, "vary"), "Accept-Encoding");
+
+    /* index.html; a variant of one encoding only; no original; a directory */
+    CHECK(get_h(t, "GET", "/z/", "Accept-Encoding: gzip, br\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-index");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/html; charset=utf-8");
+    CHECK(get_h(t, "GET", "/z/gzonly.txt", "Accept-Encoding: br, gzip\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-only");
+    CHECK(get_h(t, "GET", "/z/gzonly.txt", "Accept-Encoding: br\r\n", &res) == 200);
+    CHECK_STR(res.body, "plain");
+    CHECK(get_h(t, "GET", "/z/orphan.txt", "Accept-Encoding: gzip\r\n", &res) == 404);
+    CHECK(get_h(t, "GET", "/z/dirvar.txt", "Accept-Encoding: br\r\n", &res) == 200);
+    CHECK_STR(res.body, "plain");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    /* the variant asked for by name: just a file, no Content-Encoding */
+    CHECK(get_h(t, "GET", "/z/hello.txt.gz", "Accept-Encoding: gzip\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    /* no way out of the root through a variant */
+    CHECK(get_h(t, "GET", "/z/../outside.txt", "Accept-Encoding: gzip\r\n", &res) == 404);
     http_test_stop(t);
 }
 
@@ -1258,7 +1405,7 @@ int main(void) {
         {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
-        {"static", test_static}, {"reload", test_reload},
+        {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

@@ -94,6 +94,53 @@ jobs:
       - name: Tests
         run: env ${{ matrix.options }} deploy/run_tests.sh ./server
 
+  arm64:
+    # ARM64 orders memory more loosely than x86: the atomics (connection
+    # handoff between reactors, the job pool, pub/sub, the log queue) are
+    # only really tested here. Also the seccomp filter's aarch64 system calls.
+    name: Linux ARM64 (${{ matrix.name }})
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: ${{ matrix.name == 'tsan' }}   # (as on x86, until it has a clean record)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cc: gcc
+            flags: -O2
+          - name: tsan
+            cc: clang
+            flags: -O1 -g -fsanitize=thread
+            options: TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Dependencies
+        run: |
+          deploy/fetch_deps.sh
+          pip install websockets
+      - name: Build
+        run: |
+          ${{ matrix.cc }} -std=gnu11 ${{ matrix.flags }} $WARN -Werror -pthread -Illhttp/include -c server.c -o server.o
+          ${{ matrix.cc }} -std=gnu11 ${{ matrix.flags }} -pthread -Illhttp/include -o server server.o $LLHTTP
+      - name: C tests (in-process test client)
+        run: |
+          ${{ matrix.cc }} -std=gnu11 ${{ matrix.flags }} -pthread -Illhttp/include -DSERVER_NO_MAIN -DHTTP_YYJSON -o test_unit server.c tests/test_unit.c yyjson/yyjson.c $LLHTTP
+          env ${{ matrix.options }} ./test_unit
+      - name: Tests
+        run: env ${{ matrix.options }} deploy/run_tests.sh ./server
+      - name: Tests, with --seccomp=client (the aarch64 system call list)
+        if: matrix.name == 'gcc'
+        run: |
+          SERVER_ARGS=--seccomp=client deploy/run_tests.sh ./server
+          ./server --bind=127.0.0.1 --seccomp=client 18994 1 > client.log 2>&1 &
+          pid=$!
+          for _ in $(seq 50); do curl -sf 127.0.0.1:18994/ > /dev/null && break; sleep 0.1; done
+          curl -s "127.0.0.1:18994/client-probe?host=localhost" | tee p.txt; grep -q "client: ok" p.txt
+          kill $pid
+
   hardening:
     # The hardened build (the flags release builds use), and the Linux
     # sandboxing: --seccomp under the whole test suite, --user from root, and
@@ -156,6 +203,30 @@ jobs:
           grep -q "must start as root" e1.log
           if sudo ./server --user=no-such-user-here 18992 > e2.log 2>&1; then exit 1; fi
           grep -q "no such user" e2.log
+      - name: --seccomp=client lets the HTTP client connect; --seccomp refuses it; log mode logs
+        run: |
+          up() { for _ in $(seq 50); do curl -sf 127.0.0.1:$1/ > /dev/null && return; sleep 0.1; done; return 1; }
+          # client: an outgoing connection, by address and through a name lookup
+          ./server --bind=127.0.0.1 --seccomp=client 18994 1 > client.log 2>&1 &
+          pid=$!; up 18994
+          grep -qE "^Seccomp:\s+2" /proc/$pid/status
+          curl -s 127.0.0.1:18994/client-probe | tee p1.txt; grep -q "client: ok" p1.txt
+          curl -s "127.0.0.1:18994/client-probe?host=localhost" | tee p2.txt; grep -q "client: ok" p2.txt
+          kill $pid; wait $pid || true; cat client.log
+          grep -q "seccomp on (outgoing connections allowed)" client.log
+          # on: the same request can't open its socket
+          ./server --bind=127.0.0.1 --seccomp 18995 1 > on.log 2>&1 &
+          pid=$!; up 18995
+          curl -s 127.0.0.1:18995/client-probe | tee p3.txt; grep -q "client: failed" p3.txt
+          kill $pid; wait $pid || true
+          # log: a call outside the list works, and the kernel logs it (audit type 1326)
+          ./server --bind=127.0.0.1 --seccomp=log 18996 1 > log.log 2>&1 &
+          pid=$!; up 18996
+          curl -s 127.0.0.1:18996/sandbox-probe | tee p4.txt; grep -q "socket: ok" p4.txt
+          sleep 0.5
+          sudo dmesg | grep "type=1326" | grep " pid=$pid " | tee audit.txt || true
+          kill $pid; wait $pid || true
+          grep -q "syscall=41 " audit.txt || { sudo dmesg | tail -30; exit 1; }   # socket(2) on x86-64
       - name: The systemd unit starts, serves, reloads and stops
         run: |
           trap 'sudo systemctl status cerveur --no-pager || true; sudo journalctl -u cerveur --no-pager | tail -40' ERR

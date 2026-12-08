@@ -23,19 +23,26 @@ Small items, done first so they don't drag on.
 
 - [ ] `--seccomp=client` tested at run time on Linux: a handler that calls a
       local server through `http_client_request()` works under the filter,
-      and a system call outside it (in `log` mode) is reported.
+      and a system call outside it (in `log` mode) is reported. (Demo route
+      `GET /client-probe`, which fetches the server's own `/`, by address and
+      through a name lookup; the hardened CI job runs it under `client`,
+      `on` and `log`.)
 - [ ] ARM64 Linux in CI (F8): the C tests and the Python suites on an ARM64
       runner, with ThreadSanitizer if the runner supports it. The atomics
       and memory orderings (`inflight`, the job pool, pub/sub, the log
-      queue) have only been tested on x86, and we ship ARM64 builds.
-- [ ] Precompressed static files (F1): serve `file.br` or `file.gz` next to
+      queue) have only been tested on x86, and we ship ARM64 builds. (Job
+      `arm64`, gcc and TSan; the gcc run also runs the suites under
+      `--seccomp=client`, which checks the aarch64 system call list.)
+- [x] Precompressed static files (F1): serve `file.br` or `file.gz` next to
       `file` when `Accept-Encoding` allows it, with `Vary: Accept-Encoding`
-      and the ETag of the variant sent. Never for Range requests on a
-      variant that doesn't exist. Opened beneath the root like every other
-      file.
-- [ ] Typed header helpers (D1): `http_header_int()`, and a parser for
-      comma-separated lists with quality values, shared with
-      `http_accepts()`. In `fuzz_helpers`.
+      and the variant's own ETag. Opened beneath the root like every other
+      file. Opt-in (`.precompressed`): each request then tries one or two
+      more opens. A variant is served only when the original exists (so a
+      client without the encoding sees the same files), and `Range`
+      requests always get the original.
+- [x] Typed header helpers (D1): `http_header_int()`, `http_list_next()` (a
+      parser for comma-separated lists with quality values, shared with
+      `http_accepts()`) and `http_header_q()`. In `fuzz_helpers`.
 
 ## 2. Hooks that can wait (D2)
 

@@ -7,6 +7,25 @@ change the API).
 
 ## [Unreleased]
 
+### Added
+- Precompressed static files: with `.precompressed` in
+  `http_static_options`, `file.br` or `file.gz` is served for `file` when
+  `Accept-Encoding` takes it, with `Content-Encoding`, its own `ETag`, and
+  `Vary: Accept-Encoding`. Not for `Range` requests.
+- Typed headers: `http_header_int()`; `http_list_next()` (comma-separated
+  header lists, with q-values, quoted strings may hold commas);
+  `http_header_q()` (the q-value a header gives a token, with `*`). In
+  `fuzz_helpers`.
+- CI: Linux ARM64 (tests, ThreadSanitizer, the suites under
+  `--seccomp=client`), and the HTTP client tested under `--seccomp=client`,
+  refused under `--seccomp`, and `--seccomp=log` checked to log. The demo's
+  `GET /client-probe` fetches the server's own `/`.
+
+### Changed
+- `http_accepts()` uses the same list parser: a comma inside a quoted
+  parameter no longer splits a media range, and a malformed q-value
+  (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.
+
 ## [0.4.0] - 2026-12-05
 
 Usability: testing without sockets, request and response helpers, safer

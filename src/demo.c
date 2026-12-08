@@ -380,6 +380,40 @@ static void h_sandbox_probe(http_ctx* x) {
     else http_respondf(x, 200, "text/plain", "socket: ok\n");
 }
 
+/* GET /client-probe[?host=localhost] - fetches this server's own "/" with the
+   HTTP client, at 127.0.0.1 (or "localhost", to go through a name lookup) and
+   the port this connection came in on. Only this server: never a URL from the
+   request. --seccomp refuses the connection, --seccomp=client allows it (CI
+   checks both). */
+struct probe_task { HTTP_TASK; http_client* c; };
+static int s_client_probe(void* p) {
+    struct probe_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        {
+            struct sockaddr_storage la;
+            socklen_t lal = sizeof la;
+            int port = 0;
+            if (getsockname(x->c->fd, (struct sockaddr*)&la, &lal) == 0)
+                port = la.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6*)&la)->sin6_port)
+                                                : ntohs(((struct sockaddr_in*)&la)->sin_port);
+            char host[16], url[64];
+            if (!http_query(x, "host", host, sizeof host) || strcmp(host, "localhost") != 0) strcpy(host, "127.0.0.1");
+            snprintf(url, sizeof url, "http://%s:%d/", host, port);
+            t->c = http_client_request(x, &(http_client_options){.url = url, .timeout_ms = 5000});
+        }
+        cco_await(http_client_done(x, t->c));
+        if (http_client_status(t->c) == 200)
+            http_respondf(x, 200, "text/plain", "client: ok (%d bytes)\n", (int)http_client_body(t->c).len);
+        else
+            http_respondf(x, 200, "text/plain", "client: failed (%s)\n",
+                          http_client_error(t->c) ? http_client_error(t->c) : "no error given");
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
     int64_t end = now_ns() + (int64_t)WORK_US * 1000;
@@ -529,6 +563,7 @@ static const http_route app_routes[] = {
     {"GET",  "/headers",      .handle = h_headers},
     {"GET",  "/set-header",   .handle = h_set_header},
     {"GET",  "/sandbox-probe", .handle = h_sandbox_probe},
+    {"GET",  "/client-probe",  .stream = s_client_probe, .task_size = sizeof(struct probe_task)},
     /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},

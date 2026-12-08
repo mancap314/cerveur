@@ -1,6 +1,7 @@
 /*
  * fuzz_helpers.c - the request and response helpers (src/helpers.c): query
- * strings and forms, cookies (read and set), Accept, and the JSON writer.
+ * strings and forms, cookies (read and set), Accept and header lists, typed
+ * headers, and the JSON writer.
  * SPDX-License-Identifier: MIT
  *
  * Input: fields separated by 0x00 bytes: a query string, a Cookie header, an
@@ -8,7 +9,9 @@
  * and a string for the JSON writer. Besides crashes, it checks:
  *   - every JSON document the writer completes is valid JSON (strict: escapes,
  *     UTF-8, no control characters);
- *   - a cookie http_set_cookie accepts can't add a header or end the head.
+ *   - a cookie http_set_cookie accepts can't add a header or end the head;
+ *   - header list items lie inside the header, aren't empty, have no space
+ *     around them, come in order, and have a q-value of 0-1000.
  */
 #define FUZZ_NAME "fuzz_helpers"
 #include "fuzz.h"
@@ -169,6 +172,24 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     (void)http_accepts(x, type);
     (void)http_accepts(x, "application/json");
 
+    /* header lists (the Accept field), q-values and integers */
+    size_t lit = 0, last_end = 0;
+    http_str item;
+    int q;
+    while (http_list_next(f[2], &lit, &item, &q)) {
+        size_t off = (size_t)(item.ptr - f[2].ptr);
+        if (!item.len || off < last_end || off + item.len > f[2].len || lit > f[2].len || lit < off + item.len)
+            abort();
+        if (item.ptr[0] == ' ' || item.ptr[0] == '\t' || item.ptr[0] == ','
+            || item.ptr[item.len - 1] == ' ' || item.ptr[item.len - 1] == '\t')
+            abort();
+        if (q < 0 || q > 1000) abort();
+        last_end = lit;
+    }
+    int hq = http_header_q(x, "accept", type);
+    if (hq < 0 || hq > 1000 || http_header_q(x, "x-none", "a") != -1) abort();
+    (void)http_header_int(x, "accept", &n);
+
     /* JSON: the string as a key and as values, nested by the control field */
     http_json j;
     http_json_init(&j);
@@ -206,11 +227,14 @@ static const fz_seed fuzz_seeds[] FZ_UNUSED = {
     FZ_SEED("a=1&n=-42&a+b=%41%42&&k\0sid=abc; a=\"q\" ; b\0text/html, application/*;q=0.5, */*;q=0\0a=x&n=7\0sid\0value\0/app\0hello \"world\"\n\x01\xe2\x80\xa8\xff<>&"),
     FZ_SEED("n=99999999999999999999&n=1\0a=1;sid=\0*/*\0\0name\0a;b\0image/png\0\xc3\xa9\xf0\x9f\x98\x80"),
     FZ_SEED("%zz=%&+\0;;;=;\0application/json;q=0.001\0=&=\0k\0\x01\x02\x03\x04\0text/*\0\\u0000"),
+    /* lists: quoted commas, an unended quote, bad q-values, empty items */
+    FZ_SEED("\0\0text/html;level=\"a,b\";q=0.2 ,, \t*;q=1.000, a;q=1.5, b;q=, \"x\\\"y,\" ;Q=0.9, c;p=\"open\0\0\0\0text/html\0"),
 };
 static const fz_seed fuzz_dict[] FZ_UNUSED = {
     FZ_SEED("&"), FZ_SEED("="), FZ_SEED("%"), FZ_SEED("+"), FZ_SEED("; "), FZ_SEED("\""), FZ_SEED(";q="),
     FZ_SEED("*/*"), FZ_SEED("text/*"), FZ_SEED("\\"), FZ_SEED("\xe2\x80\xa8"), FZ_SEED("\xed\xa0\x80"),
     FZ_SEED("\xf4\x90\x80\x80"), FZ_SEED("\xc0\xaf"), FZ_SEED("<"), FZ_SEED("\0"),
+    FZ_SEED(","), FZ_SEED(";q=0."), FZ_SEED(";q=1.000"), FZ_SEED("\t"), FZ_SEED("br"), FZ_SEED("gzip"),
 };
 
 #include "fuzz_main.h"

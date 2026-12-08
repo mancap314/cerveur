@@ -373,34 +373,104 @@ void http_redirect(http_ctx* x, int status, const char* location) {
     http_respond(x, status, "text/plain", "redirect\n", 9);
 }
 
-/* One media range of an Accept header: "type/sub;q=0.5;...". Its q in
-   thousandths (1000 if none), and how specific it is for `type`: 3 exact,
-   2 "type/x", 1 "x/x", 0 no match. */
-static int accept_match(http_str range, const char* type, int* q) {
-    const char* p = range.ptr;
-    const char* end = p + range.len;
-    const char* semi = memchr(p, ';', range.len);
-    const char* me = semi ? semi : end;
-    while (p < me && *p == ' ') ++p;
-    while (me > p && me[-1] == ' ') --me;
-    *q = 1000;
-    for (const char* a = semi; a && a < end; ) {         /* parameters: only q counts */
-        ++a;
-        while (a < end && *a == ' ') ++a;
-        if (end - a >= 2 && (a[0] == 'q' || a[0] == 'Q') && a[1] == '=') {
-            a += 2;
-            int v = 0, scale = 1000;
-            if (a < end && (*a == '0' || *a == '1')) { v = (*a - '0') * 1000; ++a; }
-            else { *q = 0; break; }
-            if (a < end && *a == '.') {
-                ++a;
-                for (int k = 0; k < 3 && a < end && *a >= '0' && *a <= '9'; ++k, ++a) { scale /= 10; v += (*a - '0') * scale; }
-            }
-            *q = v > 1000 ? 1000 : v;
-        }
-        a = memchr(a, ';', (size_t)(end - a));
+/* ======================================================================== */
+/* Header lists and q-values                                                */
+/* ======================================================================== */
+
+static bool list_ows(char ch) { return ch == ' ' || ch == '\t'; }
+
+/* Past a quoted string starting at p ("..." with \-escapes); an unended one
+   runs to the end. */
+static size_t list_skip_quoted(const char* v, size_t i, size_t n) {
+    for (++i; i < n; ++i) {
+        if (v[i] == '\\') ++i;
+        else if (v[i] == '"') return i + 1;
     }
-    size_t mlen = (size_t)(me - p), tlen = strlen(type);
+    return n;
+}
+
+/* A qvalue (RFC 9110 12.4.2): "0", "0.5", "1", "1.000"; anything else, or
+   anything after it, refuses (0). In thousandths. */
+static int list_qvalue(const char* p, const char* e) {
+    while (e > p && list_ows(e[-1])) --e;
+    if (p == e || (*p != '0' && *p != '1')) return 0;
+    int v = (*p - '0') * 1000, scale = 1000;
+    ++p;
+    if (p < e && *p == '.') {
+        ++p;
+        for (int k = 0; k < 3 && p < e && *p >= '0' && *p <= '9'; ++k, ++p) {
+            scale /= 10;
+            v += (*p - '0') * scale;
+        }
+    }
+    if (p != e || v > 1000) return 0;
+    return v;
+}
+
+bool http_list_next(http_str value, size_t* it, http_str* item, int* q) {
+    const char* v = value.ptr;
+    size_t n = v ? value.len : 0, i = *it;
+    for (;;) {
+        while (i < n && (list_ows(v[i]) || v[i] == ',')) ++i;     /* (empty items are skipped) */
+        if (i >= n) {
+            *it = n;
+            return false;
+        }
+        size_t a = i;
+        while (i < n && v[i] != ',' && v[i] != ';') i = v[i] == '"' ? list_skip_quoted(v, i, n) : i + 1;
+        size_t b = i;
+        while (b > a && list_ows(v[b - 1])) --b;
+        int qv = 1000;
+        while (i < n && v[i] == ';') {                  /* parameters: only q counts */
+            ++i;
+            while (i < n && list_ows(v[i])) ++i;
+            size_t ps = i;
+            while (i < n && v[i] != ',' && v[i] != ';') i = v[i] == '"' ? list_skip_quoted(v, i, n) : i + 1;
+            if (i - ps >= 2 && (v[ps] == 'q' || v[ps] == 'Q') && v[ps + 1] == '=')
+                qv = list_qvalue(v + ps + 2, v + i);
+        }
+        if (b == a) continue;                           /* (";q=1" alone: no item) */
+        *item = (http_str){v + a, b - a};
+        *q = qv;
+        *it = i;
+        return true;
+    }
+}
+
+int http_header_q(const http_ctx* x, const char* name, const char* token) {
+    size_t nl = strlen(name), tl = strlen(token);
+    int exact = -1, star = -1;
+    bool any = false;
+    for (int i = 0; i < x->nheaders; ++i) {
+        const http_header* h = &x->headers[i];
+        if (h->name.len != nl || strncasecmp(h->name.ptr, name, nl) != 0) continue;
+        any = true;
+        size_t it = 0;
+        http_str item;
+        int q;
+        while (http_list_next(h->value, &it, &item, &q)) {
+            if (item.len == tl && strncasecmp(item.ptr, token, tl) == 0) { if (q > exact) exact = q; }
+            else if (item.len == 1 && item.ptr[0] == '*') { if (q > star) star = q; }
+        }
+    }
+    if (!any) return -1;
+    return exact >= 0 ? exact : star >= 0 ? star : 0;
+}
+
+bool http_header_int(const http_ctx* x, const char* name, long long* out) {
+    http_str v = http_header_get(x, name);
+    char buf[24];
+    if (!v.ptr || v.len >= sizeof buf) return false;
+    memcpy(buf, v.ptr, v.len);
+    buf[v.len] = 0;
+    return parse_ll(buf, out);
+}
+
+/* How specifically one media range ("type/sub", without parameters) names
+   `type`: 3 exact, 2 "type/x", 1 "x/x", 0 no match. */
+static int accept_match(http_str range, const char* type) {
+    const char* p = range.ptr;
+    size_t mlen = range.len, tlen = strlen(type);
     const char* slash = strchr(type, '/');
     size_t tmajor = slash ? (size_t)(slash - type) : tlen;
     if (mlen == 3 && memcmp(p, "*/*", 3) == 0) return 1;
@@ -416,14 +486,12 @@ bool http_accepts(const http_ctx* x, const char* type) {
         const http_header* h = &x->headers[i];
         if (h->name.len != 6 || strncasecmp(h->name.ptr, "accept", 6) != 0) continue;
         any = true;
-        const char* p = h->value.ptr;
-        const char* end = p + h->value.len;
-        while (p < end) {
-            const char* comma = memchr(p, ',', (size_t)(end - p));
-            const char* stop = comma ? comma : end;
-            int q, m = accept_match((http_str){p, (size_t)(stop - p)}, type, &q);
+        size_t it = 0;
+        http_str range;
+        int q;
+        while (http_list_next(h->value, &it, &range, &q)) {
+            int m = accept_match(range, type);
             if (m > best || (m == best && m && q > best_q)) { best = m; best_q = q; }
-            p = stop + (comma ? 1 : 0);
         }
     }
     return !any || (best > 0 && best_q > 0);       /* no Accept header: anything goes */

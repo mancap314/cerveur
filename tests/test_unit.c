@@ -1351,6 +1351,201 @@ static void test_waiting_hooks(void) {
     CHECK(http_test_start(&cfg, bad2) == NULL);
 }
 
+/* ---- multipart/form-data uploads ---- */
+static char g_mp_file[400000];            /* the data of the last part with a filename */
+static size_t g_mp_file_len;
+static int g_mp_final;
+/* Answers one line per part: "name=data" for fields, "name(filename,type)=length"
+   for files; the error's status and text on an error. */
+struct mp_task { HTTP_TASK; http_multipart* m; http_str d; int ev; bool file; char out[2048]; size_t on; };
+static void mp_out(struct mp_task* t, const char* s, size_t n) {
+    if (t->on + n < sizeof t->out) memcpy(t->out + t->on, s, n), t->on += n;
+}
+static int s_mp(void* p) {
+    struct mp_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->m = http_multipart_begin(x, http_route_data(x));
+        if (!t->m) { http_respond(x, 400, "text/plain", "not multipart", 13); cco_return; }
+        for (;;) {
+            cco_await(http_multipart_ready(x, t->m));
+            t->ev = http_multipart_next(t->m, &t->d);
+            if (t->ev == HTTP_MP_PART) {
+                if (t->on) mp_out(t, "\n", 1);
+                http_str n = http_multipart_name(t->m), f = http_multipart_filename(t->m);
+                mp_out(t, n.ptr, n.len);
+                t->file = f.ptr != NULL;
+                if (t->file) {
+                    http_str ct = http_multipart_content_type(t->m);
+                    mp_out(t, "(", 1);
+                    mp_out(t, f.ptr, f.len);
+                    mp_out(t, ",", 1);
+                    mp_out(t, ct.ptr ? ct.ptr : "-", ct.ptr ? ct.len : 1);
+                    mp_out(t, ")", 1);
+                    g_mp_file_len = 0;
+                }
+                mp_out(t, "=", 1);
+            } else if (t->ev == HTTP_MP_DATA) {
+                if (t->file) {
+                    if (g_mp_file_len + t->d.len <= sizeof g_mp_file)
+                        memcpy(g_mp_file + g_mp_file_len, t->d.ptr, t->d.len);
+                    g_mp_file_len += t->d.len;
+                } else {
+                    mp_out(t, t->d.ptr, t->d.len);
+                }
+            } else {
+                break;
+            }
+        }
+        if (t->ev == HTTP_MP_ERROR) {
+            http_respondf(x, http_multipart_status(t->m), "text/plain", "%s", http_multipart_error(t->m));
+        } else {
+            if (t->file) {
+                char n[32];
+                int k = snprintf(n, sizeof n, "%lu", (unsigned long)g_mp_file_len);
+                mp_out(t, n, (size_t)k);
+            }
+            http_respond(x, 200, "text/plain", t->out, t->on);
+        }
+    cco_finalize:
+        ++g_mp_final;
+    }
+    return cco_DONE;
+}
+static void h_mp_field(http_ctx* x) {
+    char a[16], b[16];
+    bool ha = http_multipart_field(x, "a", a, sizeof a), hb = http_multipart_field(x, "b", b, sizeof b);
+    http_respondf(x, 200, "text/plain", "%s|%s", ha ? a : "(none)", hb ? b : "(none)");
+}
+static const http_multipart_options g_mp_small = {.max_parts = 2, .max_header_size = 100, .max_body = 2000};
+
+static size_t mp_body(char* buf, size_t cap, const char* parts) {   /* parts: already formatted */
+    return (size_t)snprintf(buf, cap, "%s", parts);
+}
+
+static void test_multipart(void) {
+    static const http_route mp_routes[] = {
+        {"POST", "/up",    .stream = s_mp, .task_size = sizeof(struct mp_task)},
+        {"POST", "/small", .stream = s_mp, .task_size = sizeof(struct mp_task), .data = (void*)&g_mp_small},
+        {"POST", "/field", .handle = h_mp_field},
+        {0},
+    };
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    http_test* t = http_test_start(&cfg, mp_routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+    static const char ct[] = "Content-Type: multipart/form-data; boundary=XyZ\r\n";
+    static const char form[] =
+        "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n"
+        "--XyZ\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nline1\r\nline2\r\n--Xy\r\n"
+        "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+        "file data\r\n--XyZ--\r\nignored epilogue";
+    static const char want[] = "a=hello\nb=line1\r\nline2\r\n--Xy\nf(x.txt,text/plain)=9";
+
+    /* whole */
+    CHECK(http_test_request(t, "POST", "/up", ct, form, sizeof form - 1, &res) == 200);
+    CHECK_STR(res.body, want);
+    CHECK(g_mp_file_len == 9 && memcmp(g_mp_file, "file data", 9) == 0);
+    /* chunked, a few bytes at a time */
+    for (size_t step = 1; step <= 3; ++step) {
+        http_test_conn* c = http_test_connect(t, NULL);
+        static const char head[] = "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n"
+                                   "Content-Type: multipart/form-data; boundary=XyZ\r\n\r\n";
+        http_test_send(c, head, sizeof head - 1);
+        for (size_t i = 0; i < sizeof form - 1; i += step) {
+            size_t n = sizeof form - 1 - i < step ? sizeof form - 1 - i : step;
+            char chunk[16];
+            int k = snprintf(chunk, sizeof chunk, "%lx\r\n", (unsigned long)n);
+            http_test_send(c, chunk, (size_t)k);
+            http_test_send(c, form + i, n);
+            http_test_send(c, "\r\n", 2);
+        }
+        http_test_send(c, "0\r\n\r\n", 5);
+        CHECK(http_test_next(c, &res) == 1);
+        CHECK(res.status == 200);
+        CHECK_STR(res.body, want);
+        http_test_close(c);
+    }
+
+    /* a large file full of near-boundaries */
+    static char big[350000];
+    size_t bl = 0;
+    bl += (size_t)snprintf(big + bl, sizeof big - bl, "--XyZ\r\nContent-Disposition: form-data; name=\"up\"; "
+                           "filename=\"../../etc/passwd\"\r\n\r\n");
+    size_t data_at = bl, dl = 300000;
+    for (size_t i = 0; i < dl; ++i) {
+        size_t r = i % 1000;
+        big[bl + i] = r < 7 ? "\r\n--XyY"[r] : r >= 500 && r < 504 ? "\r\n--"[r - 500] : g_big[i % sizeof g_big];
+    }
+    bl += dl;
+    bl += (size_t)snprintf(big + bl, sizeof big - bl, "\r\n--XyZ--\r\n");
+    CHECK(http_test_request(t, "POST", "/up", ct, big, bl, &res) == 200);
+    CHECK_STR(res.body, "up(../../etc/passwd,-)=300000");
+    CHECK(g_mp_file_len == dl && memcmp(g_mp_file, big + data_at, dl) == 0);
+
+    /* errors and limits */
+    static const struct { const char* path; const char* ctype; const char* body; int status; const char* says; } bad[] = {
+        {"/up", "Content-Type: text/plain\r\n", "x", 400, "not multipart"},
+        {"/up", "Content-Type: multipart/form-data\r\n", "x", 400, "not multipart"},
+        {"/up", "Content-Type: multipart/form-data; boundary=\"\"\r\n", "x", 400, "not multipart"},
+        {"/up", "Content-Type: multipart/form-data; boundary=a\rb\r\n", "x", 400, NULL},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nno end", 400, "before the closing boundary"},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: attachment; name=a\r\n\r\nx\r\n--XyZ--", 400, "isn't form-data"},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: form-data\r\n\r\nx\r\n--XyZ--", 400, "no Content-Disposition name"},
+        {"/up", ct, "--XyZ\r\nContent-Type: multipart/mixed; boundary=q\r\nContent-Disposition: form-data; name=a\r\n\r\n"
+                    "--q--\r\n--XyZ--", 400, "itself multipart"},
+        {"/up", ct, "--XyZ\r\n Content-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--", 400, "folded"},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: form-data; name=a\r\nBad Name: 1\r\n\r\nx\r\n--XyZ--", 400, "isn't a token"},
+        {"/up", ct, "--XyZX\r\n\r\n", 400, "after the boundary"},
+        {"/up", ct, "--XyZ\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--", 400, "something after"},
+        {"/small", ct, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n--XyZ\r\nContent-Disposition: form-data; "
+                       "name=b\r\n\r\n2\r\n--XyZ\r\nContent-Disposition: form-data; name=c\r\n\r\n3\r\n--XyZ--", 413, "too many parts"},
+        {"/small", ct, "--XyZ\r\nContent-Disposition: form-data; name=a; filename=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\r\n\r\nx\r\n--XyZ--", 400, "too large"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        int st = http_test_request(t, "POST", bad[i].path, bad[i].ctype, bad[i].body, strlen(bad[i].body), &res);
+        bool ok = st == bad[i].status && (!bad[i].says || str_has(res.body, bad[i].says));
+        if (!ok) fprintf(stderr, "  multipart case %d -> %d %.*s\n", (int)i, st, (int)res.body.len, res.body.ptr);
+        CHECK(ok);
+    }
+    /* max_body: 2000 bytes on /small */
+    static char over[3000];
+    size_t ol = (size_t)snprintf(over, sizeof over, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n");
+    memset(over + ol, 'x', 2500);
+    ol += 2500;
+    ol += (size_t)snprintf(over + ol, sizeof over - ol, "\r\n--XyZ--");
+    CHECK(http_test_request(t, "POST", "/small", ct, over, ol, &res) == 413);
+
+    /* the client stops in the middle: the handler is stopped */
+    int finals = g_mp_final;
+    http_test_conn* c = http_test_connect(t, NULL);
+    static const char part_head[] = "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 1000\r\n"
+                                    "Content-Type: multipart/form-data; boundary=XyZ\r\n\r\n"
+                                    "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nsome";
+    http_test_send(c, part_head, sizeof part_head - 1);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_close(c);
+    http_test_advance(t, 10);
+    CHECK(g_mp_final == finals + 1);
+
+    /* buffered handlers: one field */
+    CHECK(http_test_request(t, "POST", "/field", ct, form, sizeof form - 1, &res) == 200);
+    CHECK_STR(res.body, "hello|(none)");                  /* (b doesn't fit in 16 bytes) */
+    CHECK(http_test_request(t, "POST", "/field", "Content-Type: text/plain\r\n", "a=1", 3, &res) == 200);
+    CHECK_STR(res.body, "(none)|(none)");
+    char small_form[256];
+    size_t sl = mp_body(small_form, sizeof small_form,
+                        "--XyZ\r\nContent-Disposition: form-data; name=b\r\n\r\nshort\r\n"
+                        "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n--XyZ--");
+    CHECK(http_test_request(t, "POST", "/field", ct, small_form, sl, &res) == 200);
+    CHECK_STR(res.body, "|short");                        /* an empty field */
+    http_test_stop(t);
+}
+
 /* ---- HTTP client against a canned server (a thread with real sockets) ---- */
 
 static tsock g_up_lfd;
@@ -1614,7 +1809,7 @@ int main(void) {
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
         {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
-        {"waiting_hooks", test_waiting_hooks},
+        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

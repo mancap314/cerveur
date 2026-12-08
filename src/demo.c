@@ -87,6 +87,61 @@ static int s_count(void* p) {
     return cco_DONE;
 }
 
+/* POST /parts - multipart/form-data read as a stream: for each part its name,
+   filename, size and checksum, in constant memory whatever the file sizes. */
+struct parts_task { HTTP_TASK; http_multipart* m; http_json j; uint64_t bytes, hash; bool open; };
+static void parts_close(struct parts_task* t) {
+    if (!t->open) return;
+    http_json_key(&t->j, "bytes"); http_json_int(&t->j, (long long)t->bytes);
+    char h[17];
+    snprintf(h, sizeof h, "%016llx", (unsigned long long)t->hash);
+    http_json_key(&t->j, "fnv1a"); http_json_string(&t->j, h);
+    http_json_end(&t->j);
+    t->open = false;
+}
+static int s_parts(void* p) {
+    struct parts_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->m = http_multipart_begin(x, NULL);
+        if (!t->m) {
+            static const char msg[] = "expected multipart/form-data with a boundary\n";
+            http_respond(x, 400, "text/plain", msg, sizeof msg - 1);
+            cco_return;
+        }
+        http_json_init(&t->j);
+        http_json_array(&t->j);
+        for (;;) {
+            cco_await(http_multipart_ready(x, t->m));
+            http_str d;
+            int ev = http_multipart_next(t->m, &d);
+            if (ev == HTTP_MP_PART) {
+                parts_close(t);
+                http_json_object(&t->j);
+                http_str n = http_multipart_name(t->m), f = http_multipart_filename(t->m);
+                http_json_key(&t->j, "name"); http_json_stringn(&t->j, n.ptr, n.len);
+                http_json_key(&t->j, "filename");
+                if (f.ptr) http_json_stringn(&t->j, f.ptr, f.len); else http_json_null(&t->j);
+                t->bytes = 0, t->hash = APP_FNV_OFFSET, t->open = true;
+            } else if (ev == HTTP_MP_DATA) {
+                t->bytes += d.len;
+                t->hash = fnv1a(t->hash, d.ptr, d.len);
+            } else if (ev == HTTP_MP_END) {
+                parts_close(t);
+                http_json_end(&t->j);
+                http_json_respond(x, 200, &t->j);
+                break;
+            } else {
+                http_respondf(x, http_multipart_status(t->m), "text/plain", "%s\n", http_multipart_error(t->m));
+                break;
+            }
+        }
+    cco_finalize:
+        http_json_free(&t->j);
+    }
+    return cco_DONE;
+}
+
 /* GET /stream?n=N - streaming generator: N lines, chunked, paced by the client. */
 struct numbers_task { HTTP_TASK; long i, n; };
 static int s_numbers(void* p) {
@@ -623,6 +678,8 @@ static const http_route app_routes[] = {
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},
     {.pattern = "/api/",      .group = api_routes, .hooks = api_hooks, .data = "api-group"},
+    /* last, so the perf gate's routes are matched as before */
+    {"POST", "/parts",        .stream = s_parts,   .task_size = sizeof(struct parts_task)},
     {0},
 };
 

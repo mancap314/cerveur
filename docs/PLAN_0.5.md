@@ -85,20 +85,22 @@ or another service ends up in every handler.
 
 ## 3. Multipart uploads, read as a stream (D1)
 
-- [ ] `multipart/form-data` parser that works on pieces of the body as they
+- [x] `multipart/form-data` parser that works on pieces of the body as they
       arrive: a streaming handler receives each part's headers (name,
       filename, content type), then its data in chunks, so a large upload
       never sits in memory.
-- [ ] A small helper for buffered handlers: small forms (no files) read like
+- [x] A small helper for buffered handlers: small forms (no files) read like
       `http_form()`.
-- [ ] Limits, each a setting: number of parts, size of a part's headers,
+- [x] Limits, each a setting: number of parts, size of a part's headers,
       length of the boundary (70 bytes per RFC 2046), total size (the body
       limit). Filenames are returned as sent, never used as paths: the
-      documentation says to make your own name.
-- [ ] Fuzz target `fuzz_multipart`, fed in pieces of every size: boundaries
+      documentation says to make your own name. (The boundary is checked
+      against RFC 2046's 70 characters always; the others are
+      `http_multipart_options`.)
+- [x] Fuzz target `fuzz_multipart`, fed in pieces of every size: boundaries
       split across pieces, a boundary-like text inside data, missing final
       boundary, nested multipart refused.
-- [ ] Tests: uploads through the real loop (chunked and with a length), a
+- [x] Tests: uploads through the real loop (chunked and with a length), a
       client that stops mid-upload, limits reached in each place.
 
 ## 4. Router (P2)

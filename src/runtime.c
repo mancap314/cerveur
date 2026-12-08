@@ -402,6 +402,7 @@ struct http_ctx {
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
     void* json_doc;            /* http_json_body()'s document (yyjson), freed with the request */
+    struct http_multipart* multipart;   /* http_multipart_begin()'s parser, freed with the request */
     bool xhdr_bad;             /* a header or content type with CR, LF or another control
                                   character (it would split the response): a 500 too */
 
@@ -704,6 +705,7 @@ static void ctx_release(struct conn* c) {
 #ifdef HTTP_YYJSON
     if (x->json_doc) yyjson_doc_free(x->json_doc);
 #endif
+    free(x->multipart);
     if (x->out != x->out_small) free(x->out);
     struct reactor* r = c->r;
     if (r->nctx_cache < CTX_CACHE) r->ctx_cache[r->nctx_cache++] = x;

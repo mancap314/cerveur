@@ -428,6 +428,48 @@ void        http_redirect(http_ctx* x, int status, const char* location);   /* 3
    and q-values count (q=0 refuses); no Accept header allows anything. */
 bool        http_accepts(const http_ctx* x, const char* type);
 
+/* multipart/form-data uploads (RFC 7578), read as a stream in a streaming
+   handler: each part's headers, then its data in pieces, so a large upload
+   never sits in memory.
+       struct upload_task { HTTP_TASK; http_multipart* m; http_str d; };
+       ...
+       t->m = http_multipart_begin(x, NULL);     // NULL: not multipart/form-data
+       if (!t->m) { http_respond(x, 400, ...); cco_return; }
+       for (;;) {
+           cco_await(http_multipart_ready(x, t->m));
+           int ev = http_multipart_next(t->m, &t->d);
+           if (ev == HTTP_MP_PART) ...          // a new part: http_multipart_name() etc.
+           else if (ev == HTTP_MP_DATA) ...     // t->d: the next piece of its data
+           else break;                          // HTTP_MP_END, or HTTP_MP_ERROR
+       }
+   A piece, and the part's name, filename and headers, are valid until the
+   next http_multipart_ready(). The filename is as the client sent it: never
+   use it as a path (make your own name). Quoted names and filenames are
+   returned as sent, backslashes included (browsers send a '"' as %22, and
+   older ones sent whole Windows paths). On HTTP_MP_ERROR, answer
+   http_multipart_status() (400 or 413). The parser is freed with the
+   request. Nested multipart parts are refused. */
+typedef struct {
+    int max_parts;             /* 0: 100 */
+    size_t max_header_size;    /* one part's headers; 0: 8 KB (at most 64 KB) */
+    uint64_t max_body;         /* the whole body; 0: 64 MiB (UINT64_MAX: no limit) */
+} http_multipart_options;
+typedef struct http_multipart http_multipart;
+enum { HTTP_MP_PART, HTTP_MP_DATA, HTTP_MP_END, HTTP_MP_ERROR };
+http_multipart* http_multipart_begin(http_ctx* x, const http_multipart_options* o);
+bool        http_multipart_ready(http_ctx* x, http_multipart* m);           /* await */
+int         http_multipart_next(http_multipart* m, http_str* data);
+http_str    http_multipart_name(const http_multipart* m);          /* the form field's name */
+http_str    http_multipart_filename(const http_multipart* m);      /* {NULL, 0}: not a file */
+http_str    http_multipart_content_type(const http_multipart* m);  /* {NULL, 0}: none given */
+http_str    http_multipart_header(const http_multipart* m, const char* name);   /* any case */
+const char* http_multipart_error(const http_multipart* m);         /* after HTTP_MP_ERROR */
+int         http_multipart_status(const http_multipart* m);        /* ... 400 or 413 */
+/* Buffered handlers: the first field with this name of a multipart/form-data
+   body, whole (decoded nowhere: as sent), NUL-terminated; false if missing,
+   if it doesn't fit, or if the body isn't valid multipart/form-data. */
+bool        http_multipart_field(const http_ctx* x, const char* name, char* buf, size_t cap);
+
 /* Typed headers. http_header_int: the first such header, a whole decimal
    integer (no spaces, no sign but "-"), else false. */
 bool        http_header_int(const http_ctx* x, const char* name, long long* out);

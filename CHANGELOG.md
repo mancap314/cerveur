@@ -24,6 +24,13 @@ change the API).
 - Route timeouts: `http_route.timeout_ms` (on a route or a group): `503` if
   waiting hooks and a streaming handler haven't started the response in
   time; counted as `route_timeout` in `cerveur_limit_events_total`.
+- File uploads: `multipart/form-data` (RFC 7578) read as a stream in a
+  streaming handler (`http_multipart_begin`, `_ready`, `_next`), each part's
+  name, filename, content type and headers, then its data in pieces, in
+  constant memory. Limits in `http_multipart_options`: parts (100), one
+  part's headers (8 KB), the whole body (64 MiB). `http_multipart_field()`
+  for one field in a buffered handler. A new fuzz target, `fuzz_multipart`,
+  feeds bodies whole and in pieces and compares the two. Demo: `POST /parts`.
 - CI: Linux ARM64 (tests, ThreadSanitizer, the suites under
   `--seccomp=client`), and the HTTP client tested under `--seccomp=client`,
   refused under `--seccomp`, and `--seccomp=log` checked to log. The demo's

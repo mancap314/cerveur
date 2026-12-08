@@ -97,6 +97,18 @@ print("streaming bodies")
 data = os.urandom(20_000_000)
 _, (st, h, b) = req("POST", "/count", data); check("stream-count 20 MB (Content-Length)", st == 200 and fnv(data).encode() in b and b'"bytes":20000000' in b, b)
 _, (st, h, b) = req("POST", "/count", data, chunked=True); check("stream-count 20 MB (chunked)", st == 200 and fnv(data).encode() in b, b)
+print("multipart uploads")
+filedata = os.urandom(3_000_000)
+mp = (b"--Bnd42\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nholiday\r\n"
+      b"--Bnd42\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"photo 1.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+      + filedata + b"\r\n--Bnd42--\r\n")
+mph = "Content-Type: multipart/form-data; boundary=Bnd42\r\n"
+want = (b'[{"name":"title","filename":null,"bytes":7,"fnv1a":"' + fnv(b"holiday").encode() + b'"},'
+        b'{"name":"photo","filename":"photo 1.jpg","bytes":3000000,"fnv1a":"' + fnv(filedata).encode() + b'"}]')
+_, (st, h, b) = req("POST", "/parts", mp, headers=mph); check("multipart 3 MB (Content-Length)", st == 200 and b == want, b[:200])
+_, (st, h, b) = req("POST", "/parts", mp, headers=mph, chunked=True); check("multipart 3 MB (chunked)", st == 200 and b == want, b[:200])
+_, (st, h, b) = req("POST", "/parts", b"x", headers="Content-Type: text/plain\r\n"); check("multipart: not multipart -> 400", st == 400, b)
+_, (st, h, b) = req("POST", "/parts", mp[:-30], headers=mph); check("multipart: no closing boundary -> 400", st == 400 and b"closing boundary" in b, b)
 # full-duplex echo: send and receive concurrently
 c = Conn(); echo_in = os.urandom(8_000_000)
 c.send(f"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-test\r\nContent-Length: {len(echo_in)}\r\n\r\n".encode())

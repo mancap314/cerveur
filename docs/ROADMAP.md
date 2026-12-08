@@ -52,8 +52,9 @@ llhttp handles most of this, but nothing proves our use of it is safe.
       the corpus is minimised and kept in the Actions cache.
 - [x] Coverage report of the fuzz targets (the nightly job's summary and an
       HTML report).
-- [ ] Add targets for whatever untrusted input they don't reach (cookies and
+- [x] Add targets for whatever untrusted input they don't reach (cookies and
       forms from §D1, multipart, static file paths from §F1, when they exist).
+      0.4: `fuzz_helpers`, `fuzz_static`; 0.5: `fuzz_multipart`.
 
 ### S4. Hardening the build and the process (S)
 
@@ -280,10 +281,10 @@ Every one of these parses untrusted input: each gets a fuzz target and limits.
       `https`, `SameSite=Lax`). 0.4.
 - [x] Forms: `application/x-www-form-urlencoded` body fields
       (`http_form(x, key, buf, cap)`, the same shape as `http_query`). 0.4.
-- [ ] Multipart (`multipart/form-data`) as a stream: a streaming handler
+- [x] Multipart (`multipart/form-data`) as a stream: a streaming handler
       receives each part's headers, then its data in chunks, so large
       uploads never sit in memory. Limits on the number of parts and header
-      size.
+      size. 0.5.
 - [x] JSON: no built-in parser; documented integration with yyjson (fast,
       MIT), with an example reading a request and writing a response, and a
       small helper to write escaped JSON strings with the built-in

@@ -146,3 +146,41 @@ groups:
 Metrics are always counted (about 40 instructions per request, 1% of a
 minimal request, measured in CI against a build without them): one writer per counter, no locks, added up when `/metrics` is
 read.
+
+## Many open connections
+
+Memory per connection, measured in CI on Linux x86-64 with 100,000
+connections of each kind (`bench/memory.py`, job `memory`; resident memory
+of the server divided by the connections):
+
+| Connection | Memory |
+|---|---|
+| Idle keep-alive connection | 4.7 KB |
+| Open WebSocket, waiting for a message | 21.0 KB |
+| Open event stream, waiting to send | 20.9 KB |
+
+An idle connection allocates about 17 KB (its 16 KB input buffer and its
+state), but only the pages written are resident: its state, and none of the
+buffer until a request arrives. An open stream adds its request context
+(the request's headers, the response headers, a response buffer) and the
+handler's task struct; again only the pages written count. So 100,000 open
+WebSockets take about 2 GB, and a million idle connections about 4.7 GB.
+
+What helps when connections run into the hundreds of thousands:
+
+- **File descriptors:** one per connection; `LimitNOFILE=1048576` (the
+  systemd unit) and `--max-connections` if the default (90% of the limit)
+  is too many for the memory.
+- **Smaller buffers:** `--read-buffer=4096` and `--response-buffer=8192`
+  bound what a busy connection can touch, at the cost of more system calls
+  for large requests and responses (both still grow while moving bulk
+  data). `--header-buffer` bounds the request head (`431` beyond).
+- **Timeouts:** `--keepalive` (75 s) closes idle keep-alive connections;
+  WebSockets are pinged after `--ws-ping` (20 s) and closed if the peer
+  stops answering, and event streams get a comment line after
+  `--sse-keepalive` (20 s), so dead peers are found.
+- **Kernel memory:** each socket also has kernel buffers, outside the
+  server's resident memory; `net.ipv4.tcp_rmem` and `tcp_wmem` set their
+  sizes, and `net.ipv4.tcp_mem` the total.
+- **Load-based rebalancing** moves busy connections between cores; idle
+  ones cost nothing to keep where they are.

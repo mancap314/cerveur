@@ -124,20 +124,33 @@ or another service ends up in every handler.
 
 ## 5. Memory per connection (P3, P6)
 
-- [ ] Measure first: memory per idle connection, per idle WebSocket and per
+- [x] Measure first: memory per idle connection, per idle WebSocket and per
       SSE stream at 100,000 connections on Linux. The numbers go in the
-      README.
-- [ ] Runtime buffer sizes (P3): `IN_CAP`, `OUT_CAP` and the header arena
+      README. `bench/memory.py`, CI job `memory`: 4.7 KB idle, 20.9 KB per
+      WebSocket and per event stream (resident memory).
+- [x] Runtime buffer sizes (P3): `IN_CAP`, `OUT_CAP` and the header arena
       become settings. `struct conn` and `http_ctx` are allocated with their
       buffers in one block of a size computed at startup. `HTTP_SEND_MAX`
       (a public macro based on `OUT_CAP`) becomes a function or stays the
-      default's value: decide, and note it in the changelog.
-- [ ] WebSocket and SSE streams start with a smaller output buffer and grow
-      only when they send in bulk, as the input buffer already does.
+      default's value: decide, and note it in the changelog. Done: it keeps
+      its value, and a send that can't fit grows the buffer.
+- [x] WebSocket and SSE streams start with a smaller output buffer and grow
+      only when they send in bulk, as the input buffer already does. Done
+      the other way round, after measuring: a waiting stream whose buffer
+      held more than 4 KB swaps it for a 4 KB one. Swapping every waiting
+      stream's buffer saved no resident memory (pages never written aren't
+      resident) and cost 0.8 KB per stream in allocator overhead.
 - [ ] Free the 44 KB request context while a streaming handler only waits on
       timers or pub/sub mail with nothing left to send (most long-lived SSE
-      streams), if the measurement shows it's worth it.
-- [ ] Measure again and publish the difference. The gate stays green.
+      streams), if the measurement shows it's worth it. Not done: of the
+      ~16 KB a waiting stream adds to an idle connection, most is pages the
+      handler can still use (the request's headers and parameters in the
+      context, its task struct), so freeing the context would mean copying
+      them out first. Left in the roadmap (P6).
+- [x] Measure again and publish the difference. The gate stays green.
+      Resident memory: 4.7 KB idle (unchanged), 21.0 KB per WebSocket and
+      20.9 KB per event stream (+0.4%). The gate: `newconn` −4% (closed
+      connections' blocks are now recycled per reactor), `keepalive` +2%.
 
 ## 6. Trace context (S6)
 
@@ -153,21 +166,21 @@ or another service ends up in every handler.
 
 ## 7. Documentation (D5, O3)
 
-- [ ] An API reference generated from `server.h`, one page per area (server
+- [x] An API reference generated from `server.h`, one page per area (server
       and config, routes and hooks, requests, responses, streaming and
       WebSockets, jobs, HTTP client, testing, static files). Generated in
       CI so it can't drift.
-- [ ] Guides: deploying behind nginx, Caddy and HAProxy; writing a
+- [x] Guides: deploying behind nginx, Caddy and HAProxy; writing a
       streaming handler (and its pitfalls); using a database (the worker
       pool, the HTTP client); securing an application (limits, hooks,
       headers, seccomp); handling uploads.
-- [ ] Production checklist (O3): limits, proxy settings, log output and
+- [x] Production checklist (O3): limits, proxy settings, log output and
       rotation, metrics and alerts, file descriptor limits, the systemd
       unit, kernel settings (`somaxconn`, `tcp_max_syn_backlog`, port ranges
       for outbound connections).
-- [ ] The README gets shorter: details move to the reference and guides, and
+- [x] The README gets shorter: details move to the reference and guides, and
       it links to them.
 
 ## Release
 
-- [ ] README, CHANGELOG, ROADMAP ticks; version 0.5.0; PR, tag, release.
+- [x] README, CHANGELOG, ROADMAP ticks; version 0.5.0; PR, tag, release.

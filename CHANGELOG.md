@@ -7,7 +7,18 @@ change the API).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+Real applications: hooks that wait, file uploads, a router whose cost
+doesn't grow with the routes, buffer sizes as settings, trace context, and
+documentation (an API reference, guides, a production checklist).
+
 ### Added
+- Documentation: an API reference generated from `server.h`
+  (`docs/api/`, by `docs/gen_api.py`; CI checks it matches the header);
+  guides (`docs/guides/`: streaming handlers, hooks, uploads, static files,
+  databases and other services, proxies, security and limits, operations);
+  a production checklist (`docs/PRODUCTION.md`).
 - Precompressed static files: with `.precompressed` in
   `http_static_options`, `file.br` or `file.gz` is served for `file` when
   `Accept-Encoding` takes it, with `Content-Encoding`, its own `ETag`, and
@@ -64,9 +75,12 @@ change the API).
 - `http_accepts()` uses the same list parser: a comma inside a quoted
   parameter no longer splits a media range, and a malformed q-value
   (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.
-- A WebSocket or event stream waiting with nothing to send keeps a 4 KB
-  response buffer instead of 32 KB; it grows back to send. `HTTP_SEND_MAX`
-  keeps its value: a send larger than the buffer grows it.
+- A WebSocket or event stream waiting with nothing to send, whose response
+  buffer held more than 4 KB, keeps a 4 KB one instead (it grows back to
+  send). `HTTP_SEND_MAX` keeps its value: a send larger than the buffer
+  grows it.
+- The README is shorter: the details moved to the guides, and it links to
+  them.
 - Each reactor keeps up to 16 closed connections' blocks for the next ones,
   as it does for request contexts.
 - HTTP client: when a seccomp filter refuses its socket, the error says so
@@ -326,7 +340,8 @@ First release.
   UndefinedBehaviorSanitizer, ThreadSanitizer, fuzzing, proxy tests) and
   Windows.
 
-[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/mancap314/cerveur/releases/tag/v0.5.0
 [0.4.0]: https://github.com/mancap314/cerveur/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mancap314/cerveur/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mancap314/cerveur/releases/tag/v0.2.0

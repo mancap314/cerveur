@@ -156,10 +156,12 @@ static int s_events(void* p) {
 }
 ```
 
-An event stream or a WebSocket that waits with nothing left to send keeps a
-4 KB response buffer instead of the usual 32 KB, and gets the larger one
-back when it sends again: tens of thousands of open streams don't each hold
-a full response buffer.
+An open event stream or WebSocket takes about 21 KB of memory (measured
+with 100,000 of them on Linux: the pages written for its request and
+response). One whose response buffer held more than 4 KB, after sending a
+large message, swaps it for a 4 KB one while it waits, and gets the larger
+one back when it sends again: streams that send in bulk now and then don't
+each keep a large buffer. See [Many open connections](operations.md#many-open-connections).
 
 ## WebSocket and pub/sub
 

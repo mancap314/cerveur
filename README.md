@@ -91,11 +91,15 @@ spreads new connections. On Windows every reactor has an I/O completion port;
 reactor 0 accepts with `AcceptEx` and deals connections out round-robin.
 
 **One coroutine per connection.** A connection is an STC stackless coroutine:
-a plain struct plus a `switch`-based resume point. An idle connection costs
-about 17 KB (its 16 KB input buffer and ~660 bytes of state); a request in
-progress adds a 44 KB context (header space and response buffer), recycled
-between requests. A WebSocket or event stream waiting with nothing to send
-keeps a 4 KB response buffer instead of 32 KB. The three sizes are settings:
+a plain struct plus a `switch`-based resume point. An idle connection
+allocates about 17 KB (its 16 KB input buffer and ~800 bytes of state); a
+request in progress adds a 48 KB context (header space and response
+buffer), recycled between requests. Only the pages written count in
+memory: measured in CI on Linux with 100,000 connections of each kind
+(`bench/memory.py`), an idle connection takes 4.7 KB, and an open WebSocket
+or event stream waiting for something to send about 21 KB. A stream whose
+response buffer held more than 4 KB swaps it for a 4 KB one while it waits.
+The three sizes are settings:
 `--read-buffer` (4–64 KB), `--response-buffer` (8–128 KB) and
 `--header-buffer` (2–64 KB; a request head larger than it gets `431`). A
 send larger than the response buffer grows it, so `HTTP_SEND_MAX` doesn't
@@ -168,7 +172,7 @@ Options: `CERVEUR_BUILD_SHARED`, `CERVEUR_BUILD_STATIC`, `CERVEUR_BUILD_DEMO`,
 `meson test` runs the C tests.
 A program then uses it through either:
 
-    find_package(cerveur 0.4 REQUIRED)                  # CMake
+    find_package(cerveur 0.5 REQUIRED)                  # CMake
     target_link_libraries(app PRIVATE cerveur::cerveur)
 
     cc app.c $(pkg-config --cflags --libs cerveur)      # anything else
@@ -359,7 +363,7 @@ provenance attestation:
     cosign verify-blob --bundle SHA256SUMS.sigstore.json \
         --certificate-identity-regexp '^https://github.com/mancap314/cerveur/.github/workflows/release.yml@refs/tags/v' \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-    gh attestation verify cerveur-0.4.0-linux-x86_64.tar.gz --repo mancap314/cerveur
+    gh attestation verify cerveur-0.5.0-linux-x86_64.tar.gz --repo mancap314/cerveur
 
 The release also carries an SPDX SBOM (`cerveur-VERSION.spdx.json`) listing
 the dependencies at their pinned versions.

@@ -80,10 +80,11 @@ llhttp handles most of this, but nothing proves our use of it is safe.
 
 ### S6. Request ID and trace propagation (S)
 
-- [ ] W3C `traceparent`/`tracestate`: taken from trusted proxies only,
+- [x] W3C `traceparent`/`tracestate`: taken from trusted proxies only,
       checked, passed to the access log and available to handlers
       (`http_trace_id(x)`), so a request can be followed from the proxy into
-      the application.
+      the application. 0.5, with the HTTP client passing it on and
+      `HTTP_REQUEST_ID_TRACE_HOOKS`.
 
 ---
 
@@ -122,15 +123,19 @@ The Linux build has had no performance work yet; Windows did.
 
 ### P3. Runtime buffer sizes (M)
 
-- [ ] Make `IN_CAP`, `OUT_CAP`, `HDR_ARENA`, `MAX_HEADERS` and `MAX_PARAMS`
+- [x] Make `IN_CAP`, `OUT_CAP`, `HDR_ARENA`, `MAX_HEADERS` and `MAX_PARAMS`
       runtime settings: allocate `struct conn` and `http_ctx` with their
       buffers in one block of a size computed at startup, instead of fixed
       arrays. This lets people use larger output buffers (about 10% less CPU
-      for large bodies) without recompiling.
-- [ ] Give WebSocket and SSE streams a smaller output buffer than
+      for large bodies) without recompiling. 0.5: `--read-buffer`,
+      `--response-buffer`, `--header-buffer`; `MAX_HEADERS` and
+      `MAX_PARAMS` stay compile-time (arrays in the context, rarely changed).
+- [x] Give WebSocket and SSE streams a smaller output buffer than
       request/response traffic (today every open stream keeps a full
       `OUT_CAP`), growing only when they send in bulk, as the input buffer
-      already does.
+      already does. 0.5: a waiting stream whose buffer held more than 4 KB
+      keeps a 4 KB one; one that never did keeps its buffer (its unused
+      pages aren't resident).
 
 ### P4. io_uring backend on Linux (L)
 
@@ -151,9 +156,10 @@ The Linux build has had no performance work yet; Windows did.
 
 ### P6. Memory per connection (S)
 
-- [ ] Measure memory per idle connection, per idle WebSocket and per SSE
+- [x] Measure memory per idle connection, per idle WebSocket and per SSE
       stream at 100,000 connections, and publish the numbers in the README
-      (a common question for anyone comparing with nginx).
+      (a common question for anyone comparing with nginx). 0.5:
+      `bench/memory.py`, the CI job `memory`.
 - [ ] Free the 44 KB request context when a streaming handler is only
       waiting on timers or pub/sub mail with nothing left to send (most
       long-lived SSE streams).
@@ -332,10 +338,12 @@ get a bug with this library.
 
 ### D5. Documentation (M)
 
-- [ ] An API reference generated from `server.h` (one page per area).
-- [ ] Guides: deploying behind each proxy, writing a streaming handler, using
+- [x] An API reference generated from `server.h` (one page per area). 0.5:
+      `docs/gen_api.py`, checked in CI.
+- [x] Guides: deploying behind each proxy, writing a streaming handler, using
       a database (worker pool and outbound TCP), securing an application
-      (limits, hooks, headers), tuning for many idle connections.
+      (limits, hooks, headers), tuning for many idle connections. 0.5:
+      `docs/guides/`.
 
 ---
 
@@ -368,10 +376,11 @@ get a bug with this library.
 
 ### O3. Production checklist (S)
 
-- [ ] A README page listing what to set before going to production: limits,
+- [x] A README page listing what to set before going to production: limits,
       proxy settings, log output and rotation, metrics and alerts, file
       descriptor limits, systemd unit, kernel settings (`somaxconn`,
-      `tcp_max_syn_backlog`, port ranges for outbound connections).
+      `tcp_max_syn_backlog`, port ranges for outbound connections). 0.5:
+      [PRODUCTION.md](PRODUCTION.md).
 
 ---
 

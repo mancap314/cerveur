@@ -36,11 +36,10 @@ deployment actually runs with.
       unit (as in [deploy/cerveur.service](../deploy/cerveur.service)), or
       `ulimit -n`. The server raises its soft limit to the hard limit at
       startup and accepts up to 90% of it (`--max-connections`).
-- [ ] Memory: about 17 KB per idle connection, plus about 44 KB for each
-      request in progress; an event stream or WebSocket waiting with nothing
-      to send holds a 4 KB response buffer instead of 32 KB.
-      `--read-buffer`, `--response-buffer` and `--header-buffer` change
-      these.
+- [ ] Memory: about 5 KB per idle connection and 21 KB per open WebSocket
+      or event stream (measured at 100,000 of each on Linux), plus up to
+      48 KB for each request in progress. See
+      [Many open connections](guides/operations.md#many-open-connections).
 - [ ] `--blocking-threads` (16) matches the blocking work: it is also the
       number of database connections when each worker keeps one
       ([Databases](guides/databases.md)).

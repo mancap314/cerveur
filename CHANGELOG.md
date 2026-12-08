@@ -25,6 +25,9 @@ change the API).
 - `http_accepts()` uses the same list parser: a comma inside a quoted
   parameter no longer splits a media range, and a malformed q-value
   (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.
+- HTTP client: when a seccomp filter refuses its socket, the error says so
+  ("socket not allowed (the HTTP client needs --seccomp=client)") instead of
+  "connection refused".
 
 ## [0.4.0] - 2026-12-05
 

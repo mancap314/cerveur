@@ -325,7 +325,16 @@ static const char* cl_connect(struct http_client* c) {
     if (until > c->deadline) until = c->deadline;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
         sock_t s = socket(ai->ai_family, SOCK_STREAM, 0);
-        if (s == BAD_SOCK) continue;
+        if (s == BAD_SOCK) {
+#ifndef _WIN32
+            if (errno == EPERM || errno == EACCES) {     /* (a seccomp filter, an LSM) */
+                err = "socket not allowed (the HTTP client needs --seccomp=client)";
+                continue;
+            }
+#endif
+            err = "could not open a socket";
+            continue;
+        }
         cl_nonblock(s);
         int r = connect(s, ai->ai_addr, (socklen_t)ai->ai_addrlen);
         if (r != 0 && cl_last_error_inprogress()) {

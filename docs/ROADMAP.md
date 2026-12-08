@@ -264,8 +264,8 @@ deployments:
 - [ ] macOS and FreeBSD with kqueue; CI on macOS.
 - [ ] MSVC (Visual Studio) builds next to MinGW: replace GNU extensions and
       `getopt`, test on CI.
-- [ ] ARM64 Linux in CI (the atomics and memory orderings have only been
-      tested on x86, which forgives more).
+- [x] ARM64 Linux in CI (the atomics and memory orderings have only been
+      tested on x86, which forgives more). 0.5: job `arm64`, with ThreadSanitizer.
 
 ---
 

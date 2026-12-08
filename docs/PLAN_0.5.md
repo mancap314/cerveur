@@ -21,13 +21,13 @@ Items are listed in the order they are built. Rules for all of them, as in
 
 Small items, done first so they don't drag on.
 
-- [ ] `--seccomp=client` tested at run time on Linux: a handler that calls a
+- [x] `--seccomp=client` tested at run time on Linux: a handler that calls a
       local server through `http_client_request()` works under the filter,
       and a system call outside it (in `log` mode) is reported. (Demo route
       `GET /client-probe`, which fetches the server's own `/`, by address and
       through a name lookup; the hardened CI job runs it under `client`,
       `on` and `log`.)
-- [ ] ARM64 Linux in CI (F8): the C tests and the Python suites on an ARM64
+- [x] ARM64 Linux in CI (F8): the C tests and the Python suites on an ARM64
       runner, with ThreadSanitizer if the runner supports it. The atomics
       and memory orderings (`inflight`, the job pool, pub/sub, the log
       queue) have only been tested on x86, and we ship ARM64 builds. (Job

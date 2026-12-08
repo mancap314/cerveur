@@ -322,7 +322,7 @@ static struct http_multipart* mp_new(http_str ctype, const http_multipart_option
     if (cap > 65535) cap = 65535;               /* (header offsets are 16-bit) */
     struct http_multipart* m = calloc(1, sizeof *m + cap);
     if (!m) return NULL;
-    memcpy(m->delim, "\r\n--", 4);
+    m->delim[0] = '\r', m->delim[1] = '\n', m->delim[2] = '-', m->delim[3] = '-';   /* (bytes, no NUL) */
     memcpy(m->delim + 4, b, blen);
     m->dlen = 4 + blen;
     m->hdr_cap = cap;

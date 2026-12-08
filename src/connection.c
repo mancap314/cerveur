@@ -80,22 +80,27 @@ static void task_end(struct conn* c) {
 }
 
 /* The route's timeout_ms (or its innermost group's): the response must start
-   by x->until. */
-static void route_timeout_start(http_ctx* x) {
-    int ms = x->route ? x->route->timeout_ms : 0;
-    for (int i = x->nchain - 1; !ms && i >= 0; --i) ms = x->chain[i]->timeout_ms;
-    x->until = ms > 0 ? x->head_at + ms : 0;
+   by x->until. Only worked out when a hook or handler first waits, so that
+   requests that don't pay nothing for it. */
+static int64_t route_until(http_ctx* x) {
+    if (!x->until_known) {
+        x->until_known = true;
+        int ms = !g_route_timeouts ? 0 : x->route ? x->route->timeout_ms : 0;
+        for (int i = x->nchain - 1; g_route_timeouts && !ms && i >= 0; --i) ms = x->chain[i]->timeout_ms;
+        x->until = ms > 0 ? x->head_at + ms : 0;
+    }
+    return x->until;
 }
 /* Has it passed without a response? Then 503 (the caller stops the task). */
 static bool route_timed_out(http_ctx* x) {
-    if (!x->until || x->head_sent || x->c->r->now < x->until) return false;
+    if (x->head_sent || !route_until(x) || x->c->r->now < x->until) return false;
     x->route_timeout = true;
     LIMSTAT(x->c->r, LIM_ROUTE_TIMEOUT);
     return true;
 }
 /* About to wait: wake up when it passes. */
 static void route_timer_arm(http_ctx* x) {
-    if (x->until && !x->head_sent) timer_arm(x->c, x->until);
+    if (!x->head_sent && route_until(x)) timer_arm(x->c, x->until);
 }
 
 /* The `before` hooks, when some of them wait (before_async): runs them from
@@ -227,9 +232,8 @@ static int conn_run(struct conn* c) {
             if (!x->err) dispatch(x);
             if (!x->err && x->route && x->route->rate_limit) rate_limit_check(x, x->route);
             hooks_route(x);
-            if (g_route_timeouts) route_timeout_start(x);
             if (x->nhooks && (!x->err || (x->err == 405 && x->preflight))) {
-                if (!g_async_hooks) {                   /* none waits: just call them */
+                if (!x->hooks_wait) {                   /* none waits: just call them */
                     for (int i = 0; i < x->nhooks; ++i)
                         if (hook_before(x, x->hooks[i]) == HTTP_DONE) { x->hook_done = true; break; }
                 } else {

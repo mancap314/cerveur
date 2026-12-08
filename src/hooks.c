@@ -16,8 +16,10 @@
  */
 
 static void hooks_add(http_ctx* x, const http_hooks* const* list) {
-    for (; list && *list; ++list)
+    for (; list && *list; ++list) {
         if (x->nhooks < MAX_HOOKS) x->hooks[x->nhooks++] = *list;   /* (checked at startup) */
+        if ((*list)->before_async) x->hooks_wait = true;
+    }
 }
 
 /* The request's head arrived (or was refused): it counts from now on. */
@@ -134,11 +136,8 @@ static bool hooks_have_after(const http_hooks* const* list) {
 
 /* Hook sets that wait need room for their task. */
 static bool hooks_check(const http_hooks* const* list) {
-    for (; list && *list; ++list) {
-        if (!(*list)->before_async) continue;
-        g_async_hooks = true;
-        if ((*list)->before_task_size < sizeof(struct http_task)) return false;
-    }
+    for (; list && *list; ++list)
+        if ((*list)->before_async && (*list)->before_task_size < sizeof(struct http_task)) return false;
     return true;
 }
 

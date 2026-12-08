@@ -103,7 +103,6 @@ struct rl_cache {
     .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0 }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
 static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
-static bool    g_async_hooks;              /* ... a before_async hook */
 static bool    g_route_timeouts;           /* ... a route or group has a timeout_ms */
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
@@ -388,7 +387,10 @@ struct http_ctx {
     int hook_i;                /* the `before` hook running (they may wait: before_async) */
     int hook_fail;             /* a waiting hook failed: this error status instead */
     int64_t until;             /* the route's timeout_ms: the response must start by
-                                  then (ms, like r->now); 0: no limit */
+                                  then (ms, like r->now); 0: no limit. Worked out
+                                  when something first waits (until_known). */
+    bool until_known;
+    bool hooks_wait;           /* one of hooks[] has a before_async */
     bool route_timeout;        /* ... and it didn't: 503 */
     bool after_done, in_head_hooks, in_error_page;
     int forced_status;         /* error page: the status it must keep */

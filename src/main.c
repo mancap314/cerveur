@@ -611,7 +611,7 @@ static int app_setup(const http_server_config* cfg, const http_route* routes) {
     if (!config_check(cfg)) return 2;
     g_cfg = *cfg;               /* from here on read-only, shared by every thread */
     g_after_hooks = hooks_have_after(g_cfg.hooks);
-    g_async_hooks = g_route_timeouts = false;  /* (set by the checks below) */
+    g_route_timeouts = false;                  /* (set by the checks below) */
     if (count_hooks(g_cfg.hooks) > MAX_HOOKS) {
         fprintf(stderr, "invalid settings: more than %d server hook sets\n", MAX_HOOKS);
         return 2;

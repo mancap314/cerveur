@@ -420,6 +420,26 @@ jobs:
               --scenarios keepalive --reference /tmp/no-reference.json --port 18310 || true
           python3 bench/gate.py --server /tmp/ref/server --profile --reference /tmp/no-reference.json --port 18320 || true
 
+  memory:
+    # Resident memory per idle keep-alive connection, WebSocket and event
+    # stream, at 100,000 of each (bench/memory.py; for information).
+    name: Memory per connection
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Dependencies
+        run: deploy/fetch_deps.sh
+      - name: Build
+        run: gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
+      - name: Measure
+        run: |
+          sudo prlimit --pid $$ --nofile=1100000:1100000
+          ulimit -n
+          python3 bench/memory.py --server ./server --conns 100000
+
   axum:
     # The server bench.py compares cerveur with (bench/axum): it must build
     # and answer the endpoints the benchmark measures. Not part of cerveur.

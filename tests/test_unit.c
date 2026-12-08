@@ -1546,6 +1546,78 @@ static void test_multipart(void) {
     http_test_stop(t);
 }
 
+/* ---- the router (the route index, and its fallback) ---- */
+static void h_rt(http_ctx* x) {
+    static const char* const names[] = {"p", "id", "org", "rest", "a0", "a69"};
+    char out[256];
+    size_t n = (size_t)snprintf(out, sizeof out, "%s", (const char*)http_route_data(x));
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        http_str v = http_param(x, names[i]);
+        if (v.ptr) n += (size_t)snprintf(out + n, sizeof out - n, " %s=%.*s", names[i], (int)v.len, v.ptr);
+    }
+    http_respond(x, 200, "text/plain", out, n);
+}
+static void test_router(void) {
+    static const http_route org_routes[] = {
+        {"GET", "/x",      .handle = h_rt, .data = "org-x"},
+        {NULL,  "/*rest",  .handle = h_rt, .data = "org-rest"},
+        {0},
+    };
+    static http_route routes[80];
+    static char pats[70][8];
+    int n = 0;
+    routes[n++] = (http_route){"GET", "/files/*p", .handle = h_rt, .data = "files-rest"};
+    routes[n++] = (http_route){"GET", "/files", .handle = h_rt, .data = "files"};
+    routes[n++] = (http_route){"POST", "/u/:id", .handle = h_rt, .data = "u-post"};
+    routes[n++] = (http_route){"PUT", "/u/:id", .handle = h_rt, .data = "u-put"};
+    routes[n++] = (http_route){.pattern = "/g/:org/", .group = org_routes};
+    routes[n++] = (http_route){"GET", "/", .handle = h_rt, .data = "root"};
+    for (int i = 0; i < 70; ++i) {          /* a one-segment path has the shape of all 70 */
+        snprintf(pats[i], sizeof pats[i], "/:a%d", i);
+        routes[n++] = (http_route){i == 69 ? "DELETE" : "GET", pats[i], .handle = h_rt, .data = "a"};
+    }
+    routes[n] = (http_route){0};
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    http_test* t = http_test_start(&cfg, routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+    static const struct { const char* method; const char* path; int status; const char* body; } cases[] = {
+        {"GET",    "/files",        200, "files"},
+        {"GET",    "/files/",       200, "files-rest p="},
+        {"GET",    "/files/a/b%20", 200, "files-rest p=a/b "},
+        {"GET",    "/filesx",       200, "a a0=filesx"},         /* (one segment: the 70) */
+        {"GET",    "/u/7",          405, NULL},
+        {"POST",   "/u/7",          200, "u-post id=7"},
+        {"PUT",    "/u/%37",        200, "u-put id=7"},
+        {"POST",   "/u/%zz",        200, "u-post id=%zz"},       /* (an invalid escape stays as it is) */
+        {"POST",   "/u/",           404, NULL},                  /* a parameter isn't empty */
+        {"GET",    "/g/acme/x",     200, "org-x org=acme"},
+        {"POST",   "/g/acme/x",     200, "org-rest org=acme rest=x"},
+        {"GET",    "/g/acme/",      200, "org-rest org=acme rest="},
+        {"GET",    "/g/acme",       404, NULL},
+        {"GET",    "/",             200, "root"},
+        {"HEAD",   "/",             200, ""},
+        {"DELETE", "/zzz",          200, "a a69=zzz"},           /* past 64 candidates: the fallback */
+        {"POST",   "/zzz",          405, NULL},
+        {"GET",    "/a/b/c",        404, NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        int st = http_test_request(t, cases[i].method, cases[i].path, NULL, NULL, 0, &res);
+        bool ok = st == cases[i].status && (!cases[i].body || http_str_eq(res.body, cases[i].body));
+        if (!ok) fprintf(stderr, "  router case %d: %s %s -> %d %.*s\n", (int)i, cases[i].method, cases[i].path,
+                         st, (int)res.body.len, res.body.ptr);
+        CHECK(ok);
+    }
+    CHECK(http_test_request(t, "DELETE", "/u/7", NULL, NULL, 0, &res) == 405);
+    CHECK_STR(http_test_header(&res, "allow"), "POST, PUT");
+    CHECK(http_test_request(t, "POST", "/zzz", NULL, NULL, 0, &res) == 405);
+    CHECK_STR(http_test_header(&res, "allow"), "GET, DELETE");
+    http_test_stop(t);
+}
+
 /* ---- HTTP client against a canned server (a thread with real sockets) ---- */
 
 static tsock g_up_lfd;
@@ -1809,7 +1881,7 @@ int main(void) {
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
         {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
-        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart},
+        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart}, {"router", test_router},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

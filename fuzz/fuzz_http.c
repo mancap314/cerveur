@@ -61,6 +61,7 @@ static const http_route fz_routes[] = {
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     fz_init_common();
     g_routes = fz_routes;
+    if (!g_rt_ready) rt_index_build(fz_routes);
     if (size < 1) return 0;
     uint8_t ctl = data[0];
     ++data, --size;

@@ -112,13 +112,13 @@ The Linux build has had no performance work yet; Windows did.
 
 ### P2. Router (S)
 
-- [ ] `dispatch()` (`src/http.c`) compares the path with every route in
+- [x] `dispatch()` (`src/http.c`) compares the path with every route in
       order. Build a tree (radix tree on path segments) at startup, so
       routing cost no longer grows with the number of routes. Keep the
       current behaviour exactly: first match in table order, `405` with the
       right `Allow`, `HEAD` on `GET`. The fuzzer compares the old and new
-      routers on random tables and paths.
-- [ ] Benchmark with 10, 100 and 1,000 routes.
+      routers on random tables and paths. 0.5 (`fuzz_router`).
+- [x] Benchmark with 10, 100 and 1,000 routes. 0.5 (`bench/router.c`).
 
 ### P3. Runtime buffer sizes (M)
 

@@ -367,6 +367,10 @@ jobs:
           gcc -std=gnu11 -O2 -pthread -Illhttp/include -DIO_STATS -o server_io server.c $LLHTTP
       - name: Compare with the reference
         run: python3 bench/gate.py --server ./server --iostats-server ./server_io
+      - name: Routing cost with 10, 100 and 1,000 routes (for information)
+        run: |
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include bench/router.c $LLHTTP -o router
+          ./router
       - name: Cost of optional features (for information, never fails)
         run: |
           for opts in "--access-log=/dev/null" "--access-log=/dev/null --log-format=text" "--rate-limit=1000000 --rate-burst=1000000" "--defer-accept"; do
@@ -474,7 +478,7 @@ jobs:
         run: deploy/fetch_deps.sh
       - name: Build the fuzz targets
         run: |
-          for t in http ws proxy fmt limits log helpers static client multipart; do
+          for t in http ws proxy fmt limits log helpers static client multipart router; do
             # standalone build, only to write the target's seeds as a starting corpus
             gcc -std=gnu11 -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o seeds_$t
             mkdir -p corpus/$t && ./seeds_$t --write-seeds corpus/$t
@@ -484,7 +488,7 @@ jobs:
       - name: Fuzz each target for 60 s
         run: |
           status=0
-          for t in http ws proxy fmt limits log helpers static client multipart; do
+          for t in http ws proxy fmt limits log helpers static client multipart router; do
             echo "=== fuzz_$t"
             ./fuzz_$t -max_total_time=60 -timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
                 -artifact_prefix=crash-$t- corpus/$t || status=1
@@ -573,7 +577,7 @@ jobs:
           FAULT_SERVER=./server_fault.exe python test_limits.py ./server.exe 18700
       - name: Fuzz each target for 30 s (standalone driver)
         run: |
-          for t in http ws proxy fmt limits log helpers static client multipart; do
+          for t in http ws proxy fmt limits log helpers static client multipart router; do
             gcc -std=gnu11 -g -O1 -w -DFUZZ_STANDALONE -pthread -Illhttp/include fuzz/fuzz_$t.c $LLHTTP -o fuzz_$t.exe -lws2_32
             FUZZ_SECONDS=30 ./fuzz_$t.exe
           done

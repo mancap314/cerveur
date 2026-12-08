@@ -21,7 +21,9 @@ your own C or C++ program.
   requests, lingering close so error responses reach clients that are still
   uploading.
 - **Router** with `:name` path parameters and a trailing `*name` wildcard;
-  `404`, and `405` with an `Allow` header; `HEAD` served by `GET` routes.
+  `404`, and `405` with an `Allow` header; `HEAD` served by `GET` routes. The
+  first matching route in table order wins; a tree built at startup finds it
+  at the same cost for 10 routes or 1,000.
 - **Three kinds of handlers**: buffered (the whole body is read first),
   streaming (a coroutine that reads the body chunk by chunk and writes the
   response as it goes, with backpressure in both directions), and WebSocket.
@@ -876,6 +878,22 @@ noise in either direction. On Linux, three alternating rounds put
 throughput and CPU per request within 1.5% of 0.1.0 in every scenario,
 with mixed signs between rounds: the new features cost nothing measurable.
 
+**Routing.** A route is found through a tree on path segments, built at
+startup, rather than by trying every route in order (as up to 0.4).
+`bench/router.c` times both on tables like a REST API (`GET /resN` and
+`GET /resN/:id`, every route asked for in turn, plus one path in ten that
+matches nothing), on the Windows laptop above, best of 5:
+
+| Routes | Index (ns per request) | Walking the table (ns per request) |
+|---|---|---|
+| 10 | 41 | 50 |
+| 100 | 52 | 387 |
+| 1,000 | 80 | 3,264 |
+
+CI prints the same on Linux (the performance gate's job). The gate also
+counts instructions for a request to the last of 100 extra routes in the
+demo (`routes`), next to `GET /` (`keepalive`).
+
 **Running the benchmark yourself:**
 
     python bench.py --oha path/to/oha --save before.json
@@ -972,7 +990,7 @@ On Windows, `deploy/build_test_server.sh` works from Git Bash, but
 **Sanitizers.** Build with Clang and `-fsanitize=address,undefined` (or
 `-fsanitize=thread`) and run `deploy/run_tests.sh` on the result.
 
-**Fuzzing.** `fuzz/` has ten targets for the code that handles untrusted input:
+**Fuzzing.** `fuzz/` has eleven targets for the code that handles untrusted input:
 requests (`fuzz_http.c`: parser callbacks, router, bodies, query decoding,
 `X-Forwarded-For`), WebSocket frames (`fuzz_ws.c`), PROXY protocol headers and
 address parsing (`fuzz_proxy.c`), the formatter checked against the C
@@ -981,7 +999,9 @@ log escaping (`fuzz_log.c`), the request and response helpers (`fuzz_helpers.c`:
 queries, forms, cookies, `Accept`, the JSON writer) and static files
 (`fuzz_static.c`: the path check, `Range`, `If-None-Match`, dates), the HTTP
 client's response parser and its url and header checks (`fuzz_client.c`) and
-multipart bodies, fed whole and in pieces (`fuzz_multipart.c`). With Clang they build with libFuzzer:
+multipart bodies, fed whole and in pieces (`fuzz_multipart.c`), and the
+router, checked against a plain walk through the table on random tables and
+paths (`fuzz_router.c`). With Clang they build with libFuzzer:
 
     clang -g -O1 -fsanitize=fuzzer,address,undefined -Illhttp/include fuzz/fuzz_http.c \
         llhttp/src/api.c llhttp/src/http.c llhttp/src/llhttp.c -pthread -o fuzz_http

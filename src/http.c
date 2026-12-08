@@ -1263,6 +1263,21 @@ struct route_search {
     int path_depth;
 };
 
+/* A method for the Allow header of a 405, once. */
+static void allow_add(struct route_search* s, const char* method) {
+    if (!method) return;
+    size_t m = strlen(method);
+    for (const char* p = s->allow; *p; ) {      /* "GET, POST": already there? */
+        const char* e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len == m && memcmp(p, method, m) == 0) return;
+        p = e ? e + 2 : p + len;
+    }
+    if (s->alen + m + 3 < sizeof s->allow)
+        s->alen += (size_t)snprintf(s->allow + s->alen, sizeof s->allow - s->alen, "%s%s",
+                                    s->alen ? ", " : "", method);
+}
+
 /* Search a route table (and the groups in it) for the request, matching from
    path offset `off`. The groups it went through are x->chain[0 .. depth). */
 static const http_route* find_route(http_ctx* x, const http_route* table, size_t off, int depth,
@@ -1289,9 +1304,244 @@ static const http_route* find_route(http_ctx* x, const http_route* table, size_t
             s->path_depth = depth;
             memcpy(s->path_chain, x->chain, (size_t)depth * sizeof x->chain[0]);
         }
-        if (rt->method && s->alen + strlen(rt->method) + 3 < sizeof s->allow)
-            s->alen += (size_t)snprintf(s->allow + s->alen, sizeof s->allow - s->alen, "%s%s",
-                                        s->alen ? ", " : "", rt->method);
+        allow_add(s, rt->method);
+        x->nparams = param_mark;
+        x->arena_len = arena_mark;
+    }
+    return NULL;
+}
+
+/* The route index: a tree on path segments, built at startup, so that
+   finding a route doesn't cost more with more routes. Every route (groups
+   flattened in table order: an entry's index is its place in that order) is
+   put in the tree by the segments of its whole pattern, its groups' prefixes
+   included. A literal segment is an edge labelled with its text, ":name" is
+   the node's one parameter edge (any non-empty segment), and "*name" puts the
+   route in the node's wildcard list (the rest of the path, if a segment is
+   left, even an empty one). A request walks the tree once to collect the
+   routes whose shape its path has, then checks those in table order exactly
+   as find_route() does: groups, parameters (decoded by match_pattern), the
+   method, Allow. So the result is the same; fuzz_router compares the two.
+   find_route() is still used when a path has the shape of more than
+   RT_CAND_MAX routes, or if the index couldn't be built (out of memory). */
+#define RT_CAND_MAX 64
+
+struct rt_entry {
+    const http_route* rt;
+    const http_route* chain[MAX_GROUP_DEPTH];
+    int depth;
+    bool literal;               /* no parameter anywhere: the tree's match is the match */
+};
+struct rt_edge { const char* s; size_t len; int child; };
+struct rt_list { int* v; int n, cap; };
+struct rt_node {
+    struct rt_edge* lit;        /* sorted by (length, bytes), for a binary search */
+    int nlit, caplit;
+    int param;                  /* the ":name" child, or -1 */
+    struct rt_list term;        /* routes that end here */
+    struct rt_list wild;        /* "*name" routes whose rest starts here */
+};
+static struct rt_entry* g_rt;
+static int g_nrt, g_caprt;
+static struct rt_node* g_rtn;
+static int g_nrtn, g_caprtn;
+static bool g_rt_ready;
+
+static void rt_index_free(void) {
+    for (int i = 0; i < g_nrtn; ++i) {
+        free(g_rtn[i].lit);
+        free(g_rtn[i].term.v);
+        free(g_rtn[i].wild.v);
+    }
+    free(g_rtn);
+    free(g_rt);
+    g_rtn = NULL, g_rt = NULL;
+    g_nrtn = g_caprtn = g_nrt = g_caprt = 0;
+    g_rt_ready = false;
+}
+
+static bool rt_grow(void** v, int* cap, int need, size_t elem) {
+    if (need <= *cap) return true;
+    int c = *cap ? *cap * 2 : 4;
+    while (c < need) c *= 2;
+    void* p = realloc(*v, (size_t)c * elem);
+    if (!p) return false;
+    *v = p, *cap = c;
+    return true;
+}
+
+static int rt_node_new(void) {
+    if (!rt_grow((void**)&g_rtn, &g_caprtn, g_nrtn + 1, sizeof *g_rtn)) return -1;
+    memset(&g_rtn[g_nrtn], 0, sizeof *g_rtn);
+    g_rtn[g_nrtn].param = -1;
+    return g_nrtn++;
+}
+
+static bool rt_list_add(struct rt_list* l, int v) {
+    if (!rt_grow((void**)&l->v, &l->cap, l->n + 1, sizeof *l->v)) return false;
+    l->v[l->n++] = v;
+    return true;
+}
+
+/* Down from node n by the segments of [s, end) ("/a/:b": "a", then a
+   parameter), adding what's missing; the text is empty or starts with '/'.
+   A "*name" segment ends it: *wild is set, and the node it starts at is
+   returned. -1: out of memory. */
+static int rt_descend(int n, const char* s, const char* end, bool* wild) {
+    while (s < end) {                           /* *s == '/' */
+        const char* seg = s + 1;
+        const char* e = seg;
+        while (e < end && *e != '/') ++e;
+        size_t len = (size_t)(e - seg);
+        s = e;
+        if (len && *seg == '*') { *wild = true; return n; }
+        if (len && *seg == ':') {
+            if (g_rtn[n].param < 0) {
+                int c = rt_node_new();
+                if (c < 0) return -1;
+                g_rtn[n].param = c;
+            }
+            n = g_rtn[n].param;
+            continue;
+        }
+        int next = -1;
+        for (int i = 0; i < g_rtn[n].nlit; ++i)
+            if (g_rtn[n].lit[i].len == len && memcmp(g_rtn[n].lit[i].s, seg, len) == 0) {
+                next = g_rtn[n].lit[i].child;
+                break;
+            }
+        if (next < 0) {
+            if ((next = rt_node_new()) < 0) return -1;
+            if (!rt_grow((void**)&g_rtn[n].lit, &g_rtn[n].caplit, g_rtn[n].nlit + 1, sizeof(struct rt_edge)))
+                return -1;
+            g_rtn[n].lit[g_rtn[n].nlit++] = (struct rt_edge){seg, len, next};
+        }
+        n = next;
+    }
+    return n;
+}
+
+static bool rt_add(const http_route* table, const http_route** chain, int depth) {
+    for (const http_route* rt = table; rt->pattern; ++rt) {
+        if (rt->group) {
+            if (depth == MAX_GROUP_DEPTH) continue;     /* (skipped by find_route too; routes_check refuses it) */
+            chain[depth] = rt;
+            if (!rt_add(rt->group, chain, depth + 1)) return false;
+            continue;
+        }
+        if (!rt_grow((void**)&g_rt, &g_caprt, g_nrt + 1, sizeof *g_rt)) return false;
+        struct rt_entry* e = &g_rt[g_nrt];
+        e->rt = rt;
+        e->depth = depth;
+        memcpy(e->chain, chain, (size_t)depth * sizeof chain[0]);
+        e->literal = !strpbrk(rt->pattern, ":*");
+        /* the groups' prefixes without their last '/' (the next pattern
+           starts with it), then the route's own pattern */
+        int n = 0;
+        bool wild = false;
+        for (int d = 0; d < depth && n >= 0; ++d) {
+            const char* gp = chain[d]->pattern;
+            if (strpbrk(gp, ":*")) e->literal = false;
+            n = rt_descend(n, gp, gp + strlen(gp) - 1, &wild);
+        }
+        if (n >= 0 && !wild) n = rt_descend(n, rt->pattern, rt->pattern + strlen(rt->pattern), &wild);
+        if (n < 0) return false;
+        if (!rt_list_add(wild ? &g_rtn[n].wild : &g_rtn[n].term, g_nrt)) return false;
+        ++g_nrt;
+    }
+    return true;
+}
+
+static int rt_edge_cmp(const void* a, const void* b) {
+    const struct rt_edge* x = a;
+    const struct rt_edge* y = b;
+    if (x->len != y->len) return x->len < y->len ? -1 : 1;
+    return memcmp(x->s, y->s, x->len);
+}
+
+/* Build the index of a route table (checked by routes_check). If it can't be
+   built, routing falls back to find_route() (slower, same result). */
+static void rt_index_build(const http_route* routes) {
+    rt_index_free();
+    const http_route* chain[MAX_GROUP_DEPTH];
+    if (rt_node_new() != 0 || !rt_add(routes, chain, 0)) {
+        rt_index_free();
+        return;
+    }
+    for (int i = 0; i < g_nrtn; ++i)
+        if (g_rtn[i].nlit > 1) qsort(g_rtn[i].lit, (size_t)g_rtn[i].nlit, sizeof(struct rt_edge), rt_edge_cmp);
+    g_rt_ready = true;
+}
+
+struct rt_cands { int v[RT_CAND_MAX]; int n; bool over; };
+
+static void rt_take(struct rt_cands* c, const struct rt_list* l) {
+    if (c->n + l->n > RT_CAND_MAX) { c->over = true; return; }
+    memcpy(c->v + c->n, l->v, (size_t)l->n * sizeof l->v[0]);
+    c->n += l->n;
+}
+
+/* The routes whose shape the path has, from node n: seg is where the next
+   segment starts (after a '/'), or NULL if the path has no segment left. */
+static void rt_walk(int n, const char* seg, const char* pend, struct rt_cands* c) {
+    const struct rt_node* nd = &g_rtn[n];
+    if (!seg) { if (nd->term.n) rt_take(c, &nd->term); return; }
+    if (nd->wild.n) rt_take(c, &nd->wild);
+    const char* e = seg;
+    while (e < pend && *e != '/') ++e;
+    const char* next = e < pend ? e + 1 : NULL;
+    size_t len = (size_t)(e - seg);
+    int lo = 0, hi = nd->nlit;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        const struct rt_edge* ed = &nd->lit[mid];
+        int d = ed->len != len ? (ed->len < len ? -1 : 1) : memcmp(ed->s, seg, len);
+        if (d == 0) { rt_walk(ed->child, next, pend, c); break; }
+        if (d < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (nd->param >= 0 && len) rt_walk(nd->param, next, pend, c);
+}
+
+/* find_route(), with the index: the same route, x->chain/nchain, params and
+   route_search. */
+static const http_route* find_route_indexed(http_ctx* x, struct route_search* s) {
+    struct rt_cands c;
+    c.n = 0, c.over = false;
+    const char* p = x->path.ptr;
+    const char* pend = p + x->path.len;
+    if (x->path.len && *p == '/') rt_walk(0, p + 1, pend, &c);
+    if (c.over) return find_route(x, g_routes, 0, 0, s);
+    for (int i = 1; i < c.n; ++i)               /* (table order; usually one or two) */
+        for (int j = i; j > 0 && c.v[j - 1] > c.v[j]; --j) {
+            int t = c.v[j]; c.v[j] = c.v[j - 1]; c.v[j - 1] = t;
+        }
+    for (int i = 0; i < c.n; ++i) {
+        const struct rt_entry* e = &g_rt[c.v[i]];
+        const http_route* rt = e->rt;
+        int param_mark = x->nparams, arena_mark = x->arena_len;
+        if (!e->literal) {
+            size_t off = 0;
+            bool ok = true;
+            for (int d = 0; d < e->depth && ok; ++d)
+                ok = match_pattern(x, e->chain[d]->pattern, off, true, &off);
+            if (!ok || !match_pattern(x, rt->pattern, off, false, NULL)) {
+                x->nparams = param_mark;
+                x->arena_len = arena_mark;
+                continue;
+            }
+        }
+        if (method_matches(rt, x)) {
+            memcpy(x->chain, e->chain, (size_t)e->depth * sizeof x->chain[0]);
+            x->nchain = e->depth;
+            return rt;
+        }
+        if (!s->path_match) {
+            s->path_match = rt;
+            s->path_depth = e->depth;
+            memcpy(s->path_chain, e->chain, (size_t)e->depth * sizeof e->chain[0]);
+        }
+        allow_add(s, rt->method);
         x->nparams = param_mark;
         x->arena_len = arena_mark;
     }
@@ -1304,7 +1554,7 @@ static void dispatch(http_ctx* x) {
     s.allow[0] = 0;
     s.alen = 0;
     s.path_match = NULL;
-    x->route = find_route(x, g_routes, 0, 0, &s);
+    x->route = g_rt_ready ? find_route_indexed(x, &s) : find_route(x, g_routes, 0, 0, &s);
     if (!x->route) {
         x->err = s.path_match ? 405 : 404;
         if (s.alen && (size_t)(HDR_ARENA - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */

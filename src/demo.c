@@ -647,6 +647,17 @@ static const http_route api_routes[] = {
     {0},
 };
 
+/* GET /many/rN and /many/rN/:id (N = 0..49): 100 generated routes, for the
+   performance gate's routing scenario (it asks for the last one). */
+static char g_many_pat[100][16];
+static http_route g_many[101];
+static void demo_many_init(void) {
+    for (int i = 0; i < 100; ++i) {
+        snprintf(g_many_pat[i], sizeof g_many_pat[i], i % 2 ? "/r%d/:id" : "/r%d", i / 2);
+        g_many[i] = (http_route){"GET", g_many_pat[i], .handle = h_hello};
+    }
+}
+
 static const http_route app_routes[] = {
     {"GET",  "/",             .handle = h_hello},
     {"GET",  "/users/:id",    .handle = h_user},
@@ -680,6 +691,7 @@ static const http_route app_routes[] = {
     {.pattern = "/api/",      .group = api_routes, .hooks = api_hooks, .data = "api-group"},
     /* last, so the perf gate's routes are matched as before */
     {"POST", "/parts",        .stream = s_parts,   .task_size = sizeof(struct parts_task)},
+    {.pattern = "/many/",     .group = g_many},
     {0},
 };
 
@@ -712,6 +724,7 @@ static int demo_main(int argc, char* argv[]) {
     static const http_hooks* const builtin_hooks[] = {&hk_request_id, &hk_cors, &hk_security, NULL};
     env = getenv("DEMO_BUILTIN_HOOKS");
     if (env && *env == '1') cfg.hooks = builtin_hooks;
+    demo_many_init();
     env = getenv("DEMO_BAD_ROUTES");
     return http_server_run(&cfg, env && *env == '1' ? bad_routes : app_routes);
 }

@@ -57,8 +57,8 @@ or another service ends up in every handler.
       responding and lets the request go on by ending without one, instead
       of returning `HTTP_NEXT`/`HTTP_DONE`. It runs in the connection's task
       slot, which the handler uses after it.)
-- [ ] Hooks that don't wait cost what they cost today: the gate's hook
-      scenario doesn't move. (Not quite: +28 instructions per request with
+- [x] Hooks that don't wait cost what they cost today: the gate's hook
+      scenario doesn't move. (Accepted as it is. Not quite: +28 instructions per request with
       the three built-in hooks, 4,804 -> 4,832, +0.6%; a plain request +16,
       3,885 -> 3,901, +0.4%; run-to-run noise is about 3. The waiting-hook
       loop is out of line (`hooks_step`), the route timeout is worked out
@@ -105,15 +105,20 @@ or another service ends up in every handler.
 
 ## 4. Router (P2)
 
-- [ ] A tree built at startup (radix tree on path segments), so routing
+- [x] A tree built at startup (radix tree on path segments), so routing
       cost no longer grows with the number of routes.
-- [ ] Same behaviour exactly: first match in table order, `405` with the
+- [x] Same behaviour exactly: first match in table order, `405` with the
       right `Allow`, `HEAD` on `GET`, groups and their hooks, static
       prefixes. A fuzz target compares the old and new routers on random
       tables and paths. The old one is kept as the reference, in the fuzz
-      target only.
-- [ ] Benchmarks with 10, 100 and 1,000 routes, in the README. The gate's
+      target only. (It stays in the server too, as the fallback when a path
+      has the shape of more than 64 routes or the index couldn't be built.
+      The tree's candidates are checked by the old matcher, so parameters
+      are decoded exactly as before. `Allow` now lists a method once.)
+- [x] Benchmarks with 10, 100 and 1,000 routes, in the README. The gate's
       scenarios must not get slower; a gate scenario with 100 routes added.
+      (`bench/router.c`: 41/52/80 ns with the index against 50/387/3,264 ns
+      for the walk; the gate's `routes` scenario.)
 
 ## 5. Memory per connection (P3, P6)
 

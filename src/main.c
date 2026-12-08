@@ -653,6 +653,7 @@ static int app_setup(const http_server_config* cfg, const http_route* routes) {
         }
     }
     g_routes = routes;
+    rt_index_build(routes);
     return 0;
 }
 

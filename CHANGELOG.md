@@ -31,12 +31,21 @@ change the API).
   part's headers (8 KB), the whole body (64 MiB). `http_multipart_field()`
   for one field in a buffered handler. A new fuzz target, `fuzz_multipart`,
   feeds bodies whole and in pieces and compares the two. Demo: `POST /parts`.
+- Benchmarks: `bench/router.c` (routing cost with 10, 100 and 1,000 routes),
+  and a `routes` scenario in the performance gate (a request to the last of
+  100 extra routes in the demo, `GET /many/...`).
 - CI: Linux ARM64 (tests, ThreadSanitizer, the suites under
   `--seccomp=client`), and the HTTP client tested under `--seccomp=client`,
   refused under `--seccomp`, and `--seccomp=log` checked to log. The demo's
   `GET /client-probe` fetches the server's own `/`.
 
 ### Changed
+- Routing goes through a tree on path segments built at startup, instead of
+  trying every route in order: the cost no longer grows with the number of
+  routes (80 ns against 3.3 µs with 1,000 routes). The result is the same:
+  the first matching route in table order, `405` and its `Allow`, `HEAD` on
+  `GET`, groups and their hooks. A new fuzz target, `fuzz_router`, checks
+  that against the previous router on random tables and paths.
 - `http_hooks` and `http_route` have new fields at the end: tables written
   with positional initializers (`{f, g, NULL, arg}`) still work, but
   `-Wextra` warns about the missing fields; designated initializers
@@ -48,6 +57,11 @@ change the API).
 - HTTP client: when a seccomp filter refuses its socket, the error says so
   ("socket not allowed (the HTTP client needs --seccomp=client)") instead of
   "connection refused".
+
+### Fixed
+- `Allow` (on a `405`) named a method once per route: several `GET` routes
+  of the same shape gave `GET, GET, ...`, and past 128 characters later
+  methods were left out. Each method is now listed once.
 
 ## [0.4.0] - 2026-12-05
 

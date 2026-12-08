@@ -432,13 +432,21 @@ jobs:
           python-version: "3.12"
       - name: Dependencies
         run: deploy/fetch_deps.sh
-      - name: Build
-        run: gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
+      - name: Build (this commit, and 0.5's before the memory work, to compare)
+        run: |
+          gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP
+          git fetch -q --depth=1 origin 54509f21b65a4afa2c7fd5fde38e8b2f7cf163bd
+          git worktree add -q /tmp/base FETCH_HEAD
+          cp -r llhttp /tmp/base/
+          (cd /tmp/base && gcc -std=gnu11 -O2 -pthread -Illhttp/include -o server server.c $LLHTTP)
       - name: Measure
         run: |
-          sudo prlimit --pid $$ --nofile=1100000:1100000
+          sudo prlimit --pid $$ --nofile=1048576:1048576
           ulimit -n
+          echo "=== this commit"
           python3 bench/memory.py --server ./server --conns 100000
+          echo "=== before the memory work (54509f2)"
+          python3 bench/memory.py --server /tmp/base/server --conns 100000 --port 18600
 
   axum:
     # The server bench.py compares cerveur with (bench/axum): it must build

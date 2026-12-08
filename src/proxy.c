@@ -191,7 +191,7 @@ static int proxy_header_parse(struct conn* c) {
         int ver = p[12] >> 4, cmd = p[12] & 0x0F, fam = p[13];
         size_t len = (size_t)p[14] << 8 | p[15];
         if (ver != 2 || cmd > 1) return -1;
-        if (16 + len > IN_CAP) return -1;
+        if (16 + len > g_in_cap) return -1;
         if (n < 16 + len) return 0;
         const uint8_t* a = p + 16;
         if (cmd == 1) {                                     /* PROXY (cmd 0 = LOCAL: keep the peer) */

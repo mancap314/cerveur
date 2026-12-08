@@ -193,11 +193,14 @@
 #include "src/platform.c"
 
 /* ---- Limits fixed at compile time (they size structures) ---- */
-#define IN_CAP        16384    /* socket read buffer per connection */
+#define IN_CAP        16384    /* socket read buffer per connection (default; --read-buffer) */
 #define IN_BIG_CAP    65536    /* ... grown to this while it receives bulk data */
 #define OUT_BIG_CAP   131072   /* response buffer (OUT_CAP) grown to this while a
                                   streamed response produces bulk data */
-#define HDR_ARENA     8192     /* request line + headers; beyond this -> 431 */
+#define HDR_ARENA     8192     /* request line + headers; beyond this -> 431 (default;
+                                  --header-buffer) */
+#define STREAM_OUT_CAP 4096    /* a WebSocket or event stream's response buffer while it
+                                  waits with nothing to send (it grows back to send) */
 #define MAX_HEADERS   64
 #define MAX_PARAMS    8
 #define MAX_DRAIN     (1u << 20)        /* unread body we'll discard to keep a connection */

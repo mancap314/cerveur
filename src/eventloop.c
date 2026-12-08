@@ -603,7 +603,11 @@ static void* reactor_run(void* arg) {
     }
     free(r->acc);
 #endif
-    while (r->nctx_cache) free(r->ctx_cache[--r->nctx_cache]);
+    while (r->nctx_cache) {
+        http_ctx* x = r->ctx_cache[--r->nctx_cache];
+        free(x->out);
+        free(x);
+    }
     free(r->heap);
     poll_close(r->ep);
     return NULL;

@@ -100,8 +100,12 @@ struct rl_cache {
     .max_buffered_total = (size_t)256 << 20,                                \
     .rate_limit = 0, .rate_burst = 20,                                      \
     .access_log = NULL, .error_log = "stderr", .log_format = HTTP_LOG_JSON, \
-    .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0 }
+    .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0,    \
+    .in_buffer_size = IN_CAP, .out_buffer_size = OUT_CAP,                   \
+    .header_buffer_size = HDR_ARENA }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
+/* The buffer sizes (from g_cfg, set by app_setup; the defaults until then). */
+static int g_in_cap = IN_CAP, g_out_cap = OUT_CAP, g_hdr_cap = HDR_ARENA;
 static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
 static bool    g_route_timeouts;           /* ... a route or group has a timeout_ms */
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
@@ -439,12 +443,13 @@ struct http_ctx {
     const http_hooks* hooks[MAX_HOOKS];
     char request_id[65];       /* HTTP_REQUEST_ID_HOOKS; request_id[0] is cleared */
     char xhdr[4096];           /* extra response headers from http_set_header() */
-    int arena_len;
-    char arena[HDR_ARENA];
     int out_off, out_len;
-    int out_cap;               /* size of out: OUT_CAP, or OUT_BIG_CAP once grown (out_grow) */
-    char* out;                 /* out_small, or a heap buffer for the rest of this request */
-    char out_small[OUT_CAP];
+    int out_cap;               /* size of out: g_out_cap; OUT_BIG_CAP once grown (out_grow);
+                                  STREAM_OUT_CAP while a stream waits (out_stream_shrink) */
+    char* out;                 /* the response buffer (heap; kept with the context in the
+                                  reactor's cache when it is g_out_cap long), or NULL */
+    int arena_len;
+    char arena[];              /* g_hdr_cap bytes (allocated with the context): last */
 };
 
 /* Connection task. Everything that must survive a suspension point lives
@@ -521,9 +526,10 @@ cco_task_struct (conn) {
     struct job* jobs;          /* blocking jobs the current handler is waiting for */
     llhttp_t parser;
     int in_off, in_len;        /* unparsed input is in[in_off .. in_len) */
-    int in_cap;                /* size of in: IN_CAP, or IN_BIG_CAP while grown (in_grow) */
+    int in_cap;                /* size of in: g_in_cap, or IN_BIG_CAP while grown (in_grow) */
     char* in;                  /* in_small, or a heap buffer while receiving bulk data */
-    char in_small[IN_CAP];     /* last: not zeroed on accept */
+    char in_small[];           /* g_in_cap bytes (allocated with the connection): last, not
+                                  zeroed on accept */
 };
 
 #define conn_of(lnk) c_container_of(lnk, struct conn, link)
@@ -676,15 +682,20 @@ static void timer_arm(struct conn* c, int64_t when) {
 
 static http_ctx* ctx_acquire(struct conn* c) {
     struct reactor* r = c->r;
-    http_ctx* x = r->nctx_cache ? r->ctx_cache[--r->nctx_cache] : malloc(sizeof *x);
-    if (!x) return NULL;
+    http_ctx* x;
+    if (r->nctx_cache) {
+        x = r->ctx_cache[--r->nctx_cache];      /* (usually with its response buffer) */
+    } else {
+        if (!(x = malloc(sizeof *x + (size_t)g_hdr_cap))) return NULL;
+        x->out = NULL;
+    }
+    if (!x->out && !(x->out = malloc((size_t)g_out_cap))) { free(x); return NULL; }
     memset(x, 0, offsetof(http_ctx, xhdr));    /* not the buffers: their lengths say what's valid */
     x->c = c;
     x->content_length = -1;
     x->open_chunk = -1;
     x->arena_len = x->out_off = x->out_len = 0;
-    x->out = x->out_small;
-    x->out_cap = OUT_CAP;
+    x->out_cap = g_out_cap;
     x->request_id[0] = 0;
     x->rx_start = c->rx_total - (uint64_t)(c->in_len - c->in_off);  /* already buffered: ours */
     x->mig_start = c->nmig;
@@ -706,9 +717,16 @@ static void ctx_release(struct conn* c) {
     if (x->json_doc) yyjson_doc_free(x->json_doc);
 #endif
     free(x->multipart);
-    if (x->out != x->out_small) free(x->out);
+    if (x->out_cap != g_out_cap) {             /* grown or shrunk: not kept */
+        free(x->out);
+        x->out = NULL;
+    }
     struct reactor* r = c->r;
-    if (r->nctx_cache < CTX_CACHE) r->ctx_cache[r->nctx_cache++] = x;
-    else free(x);
+    if (r->nctx_cache < CTX_CACHE) {
+        r->ctx_cache[r->nctx_cache++] = x;     /* with its response buffer */
+    } else {
+        free(x->out);
+        free(x);
+    }
     c->x = NULL;
 }

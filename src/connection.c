@@ -348,6 +348,7 @@ static int conn_run(struct conn* c) {
                     set_interest(c, (x->want_body ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup ? 0 : EPOLLRDHUP));
                     x->wait_from = c->r->now;
+                    if (x->sse && fr == 1) out_stream_shrink(x);
                     cco_await(c->ready || c->timed_out || c->woken);
                     if (c->timed_out) cco_return;
                     if (x->want_body) x->body_wait_ms += c->r->now - x->wait_from;
@@ -397,6 +398,7 @@ static int conn_run(struct conn* c) {
                         && !x->ws_pong_pending && !x->ws_close_pending) cco_return;  /* waits on nothing */
                     set_interest(c, (ws_reading(x) ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup || ws_reading(x) ? 0 : EPOLLRDHUP));
+                    if (fr == 1) out_stream_shrink(x);
                     cco_await(c->ready || c->timed_out || c->woken);
                     if (c->timed_out) cco_return;
                     /* locals don't survive the await, so re-derive from state */

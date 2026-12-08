@@ -82,11 +82,11 @@ static bool hand_off_new(struct reactor* to, struct conn* c);
 
 /* A connection for an accepted socket, not started yet (conn_start). */
 static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr* sa) {
-    struct conn* c = malloc(sizeof *c);
+    struct conn* c = malloc(sizeof *c + (size_t)g_in_cap);
     if (!c) return NULL;
-    memset(c, 0, offsetof(struct conn, in_small));   /* the 16 KiB buffer needn't be zeroed */
+    memset(c, 0, offsetof(struct conn, in_small));   /* the input buffer needn't be zeroed */
     c->in = c->in_small;
-    c->in_cap = IN_CAP;
+    c->in_cap = g_in_cap;
     c->base.func = conn_run;
     c->r = r;
     c->fd = fd;

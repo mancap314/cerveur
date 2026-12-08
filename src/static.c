@@ -512,7 +512,7 @@ static void static_read_job(void* arg) {
 
 /* Directory without its "/": redirect there, keeping the query. */
 static void static_redirect(http_ctx* x) {
-    char loc[HDR_ARENA];
+    char loc[4096];             /* (a Location header longer than xhdr couldn't be sent) */
     size_t n = 0;
     http_str p = http_path(x);
     if (p.len + 2 + x->query.len >= sizeof loc) {

@@ -565,7 +565,11 @@ void http_test_stop(http_test* t) {
         free(m);
         m = next;
     }
-    while (r->nctx_cache) free(r->ctx_cache[--r->nctx_cache]);
+    while (r->nctx_cache) {
+        http_ctx* x = r->ctx_cache[--r->nctx_cache];
+        free(x->out);
+        free(x);
+    }
     free(r->heap);
     for (int k = 0; k < r->nwq; ++k) ps_sub_unref(r->wq[k]);
     free(r->wq);

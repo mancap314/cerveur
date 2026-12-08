@@ -200,7 +200,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     g_routes = table;
     rt_index_build(table);
-    int arena0 = flags & 2 ? HDR_ARENA - 6 : 0;
+    int arena0 = flags & 2 ? g_hdr_cap - 6 : 0;
     unsigned salt = flags >> 2;
     fz_derive(table, "", 0, arena0, &salt);
     char path[256];

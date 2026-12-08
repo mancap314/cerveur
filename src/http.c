@@ -12,7 +12,7 @@
 static http_ctx* parser_ctx(llhttp_t* p) { return ((struct conn*)p->data)->x; }
 
 static int arena_append(http_ctx* x, const char* at, size_t n) {
-    if (x->arena_len + n > HDR_ARENA) { x->err = 431; return -1; }
+    if (x->arena_len + n > g_hdr_cap) { x->err = 431; return -1; }
     memcpy(x->arena + x->arena_len, at, n);
     x->arena_len += (int)n;
     return 0;
@@ -184,13 +184,14 @@ static int feed(struct conn* c) {
     return 0;
 }
 
-/* The input buffer starts as the 16 KiB one inside the connection. A read that
+/* The input buffer starts as the one inside the connection (16 KiB by default). A read that
    fills it completely means more is waiting (a large body, a busy WebSocket),
    so it grows to IN_BIG_CAP: each recv() then moves 4x as much, and streaming
    handlers are resumed 4x less often, which matters most on Windows where each
    socket call costs more. It shrinks back once the connection sits idle
    between requests (in_shrink), so idle keep-alive connections stay small. */
 static void in_grow(struct conn* c) {
+    if (g_in_cap >= IN_BIG_CAP) return;         /* (already as large) */
     char* big = malloc(IN_BIG_CAP);
     if (!big) return;                           /* keep working with the small one */
     memcpy(big, c->in, (size_t)c->in_len);
@@ -199,11 +200,11 @@ static void in_grow(struct conn* c) {
 }
 
 static void in_shrink(struct conn* c) {
-    if (c->in == c->in_small || c->in_len - c->in_off > IN_CAP || in_busy(c)) return;
+    if (c->in == c->in_small || c->in_len - c->in_off > g_in_cap || in_busy(c)) return;
     memcpy(c->in_small, c->in + c->in_off, (size_t)(c->in_len - c->in_off));
     free(c->in);
     c->in = c->in_small;
-    c->in_cap = IN_CAP;
+    c->in_cap = g_in_cap;
     c->in_len -= c->in_off;
     c->in_off = 0;
 }
@@ -657,14 +658,40 @@ static void out_compact(http_ctx* x) {
    OUT_BIG_CAP for the rest of the request, so that bulk output goes out in
    fewer, larger writes (an echo of 64 KB took 4 writes with 32 KB, 2 with
    128 KB). Not while the kernel may still be reading the buffer (Windows). */
-static bool out_grow(http_ctx* x) {
-    if (x->out_cap != OUT_CAP || out_busy(x->c)) return false;
-    char* big = malloc(OUT_BIG_CAP);
-    if (!big) return false;
-    memcpy(big, x->out, (size_t)x->out_len);   /* offsets (out_off, open_chunk) stay valid */
-    x->out = big;
-    x->out_cap = OUT_BIG_CAP;
+static bool out_resize(http_ctx* x, int cap) {
+    if (out_busy(x->c)) return false;
+    char* b = malloc((size_t)cap);
+    if (!b) return false;
+    memcpy(b, x->out, (size_t)x->out_len);     /* offsets (out_off, open_chunk) stay valid */
+    free(x->out);
+    x->out = b;
+    x->out_cap = cap;
     return true;
+}
+/* (Also: room for `need` bytes that can't fit at all, as a stream's small
+   buffer or a small out_buffer_size may not: the usual size if that's
+   enough, else OUT_BIG_CAP.) */
+static bool out_grow(http_ctx* x, size_t need) {
+    int cap = x->out_cap < g_out_cap && need <= (size_t)g_out_cap ? g_out_cap : OUT_BIG_CAP;
+    return cap > x->out_cap && out_resize(x, cap);
+}
+
+/* Room for `need` more bytes once what's queued is out: false means wait
+   for a flush. Grows the buffer if they could never fit, or (bulk) if a
+   large send finds output still queued. */
+static bool out_make_room(http_ctx* x, size_t need, size_t len) {
+    if (need > (size_t)x->out_cap) return out_grow(x, need);  /* (even an empty buffer is too small) */
+    return len >= 4096 && x->out_len > x->out_off && out_grow(x, 0);
+}
+
+/* A WebSocket or event stream waiting with nothing to send: keep a small
+   response buffer meanwhile (the usual one is freed; it grows back to send). */
+static void out_stream_shrink(http_ctx* x) {
+    if (x->out_cap <= STREAM_OUT_CAP || x->out_off != x->out_len || x->ext_off != x->ext_len
+        || x->open_chunk >= 0 || !(x->ws || x->sse))
+        return;
+    x->out_off = x->out_len = 0;
+    out_resize(x, STREAM_OUT_CAP);
 }
 
 static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* value, size_t vl) {
@@ -896,8 +923,7 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
     size_t need = len;
     if (x->chunked_out) need += (x->open_chunk < 0 ? 10 : 0) + 2 + 5;  /* size, CRLF, room for end */
     if (need > (size_t)(x->out_cap - x->out_len)) out_compact(x);
-    if (need > (size_t)(x->out_cap - x->out_len)
-        && !(len >= 4096 && x->out_len > x->out_off && out_grow(x))) {    /* bulk: grow */
+    if (need > (size_t)(x->out_cap - x->out_len) && !out_make_room(x, need, len)) {
         x->want_write = true;
         return false;
     }
@@ -960,8 +986,7 @@ static char* out_room(http_ctx* x, size_t min, size_t* room) {
     bool open = x->chunked_out && x->open_chunk < 0;
     size_t frame = x->chunked_out ? (open ? 10 : 0) + 2 + 5 : 0;
     if ((size_t)(x->out_cap - x->out_len) < frame + min) out_compact(x);
-    if ((size_t)(x->out_cap - x->out_len) < frame + min
-        && !(min >= 4096 && x->out_len > x->out_off && out_grow(x))) {
+    if ((size_t)(x->out_cap - x->out_len) < frame + min && !out_make_room(x, frame + min, min)) {
         *room = 0;
         return NULL;
     }
@@ -1222,7 +1247,7 @@ static bool match_pattern(http_ctx* x, const char* pat, size_t off, bool prefix,
             else while (p < pend && *p != '/') ++p;
             if (!rest && p == seg) goto fail;   /* ":param" must not be empty */
             if (x->nparams == MAX_PARAMS) goto fail;
-            int cap = HDR_ARENA - x->arena_len;
+            int cap = g_hdr_cap - x->arena_len;
             int n = url_decode((http_str){seg, (size_t)(p - seg)}, x->arena + x->arena_len,
                                (size_t)cap, false);
             if (n < 0) goto fail;
@@ -1639,7 +1664,7 @@ static void dispatch(http_ctx* x) {
     x->route = g_rt_ready ? find_route_indexed(x, &s) : find_route(x, g_routes, 0, 0, &s);
     if (!x->route) {
         x->err = s.path_match ? 405 : 404;
-        if (s.alen && (size_t)(HDR_ARENA - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */
+        if (s.alen && (size_t)(g_hdr_cap - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */
             memcpy(x->arena + x->arena_len, s.allow, s.alen + 1);
             x->allow = (http_str){x->arena + x->arena_len, s.alen};
             x->arena_len += (int)s.alen + 1;

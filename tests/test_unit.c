@@ -1618,6 +1618,99 @@ static void test_router(void) {
     http_test_stop(t);
 }
 
+/* ---- buffer sizes: the smallest allowed, and streams that wait (their buffer shrinks) ---- */
+static char g_bulk[30000];
+struct bulk_task { HTTP_TASK; };
+static int s_bulk(void* p) {                    /* one send of HTTP_SEND_MAX bytes */
+    struct bulk_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        memset(g_bulk, 'q', sizeof g_bulk);
+        http_start(x, 200, "text/plain");
+        static char big[HTTP_SEND_MAX];
+        memset(big, 'z', sizeof big);
+        cco_await(http_send(x, big, sizeof big));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+struct sse2_task { HTTP_TASK; http_timer tm; int i; };
+static int s_sse2(void* p) {                    /* an event, a wait, a 20 KB event, a wait, an event */
+    struct sse2_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_start(x, 200, "text/event-stream");
+        cco_await(http_send(x, "data: one\n\n", 11));
+        http_sleep(x, &t->tm, 100);
+        cco_await(http_send(x, "data: ", 6));
+        cco_await(http_send(x, g_bulk, 20000));
+        cco_await(http_send(x, "\n\n", 2));
+        http_sleep(x, &t->tm, 100);
+        cco_await(http_sendf(x, "data: %s\n\n", "three"));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+static void test_buffers(void) {
+    static const http_route routes[] = {
+        {"GET", "/h",    .handle = h_hello},
+        {"GET", "/bulk", .stream = s_bulk, .task_size = sizeof(struct bulk_task)},
+        {"GET", "/sse",  .stream = s_sse2, .task_size = sizeof(struct sse2_task)},
+        {"GET", "/ws",   .websocket = ws_echo, .task_size = sizeof(struct wsecho_task)},
+        {0},
+    };
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.in_buffer_size = 4096;
+    cfg.out_buffer_size = 8192;
+    cfg.header_buffer_size = 2048;
+    http_test* t = http_test_start(&cfg, routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/h", NULL, NULL, 0, &res) == 200);
+    char hdr[3100];
+    snprintf(hdr, sizeof hdr, "X-Long: %02990d\r\n", 7);
+    CHECK(http_test_request(t, "GET", "/h", hdr, NULL, 0, &res) == 431);     /* past 2 KB */
+    CHECK(http_test_request(t, "GET", "/bulk", NULL, NULL, 0, &res) == 200);
+    CHECK(res.body.len == HTTP_SEND_MAX && res.body.ptr[0] == 'z' && res.body.ptr[HTTP_SEND_MAX - 1] == 'z');
+
+    http_test_conn* c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/sse", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 150);
+    http_test_advance(t, 150);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 200 && res.body.len == 11 + 6 + 20000 + 2 + 13);
+    CHECK(res.body.len > 20000 && memcmp(res.body.ptr + 17, g_bulk, 20000) == 0);
+    CHECK(res.body.len > 13 && memcmp(res.body.ptr + res.body.len - 13, "data: three\n\n", 13) == 0);
+    http_test_close(c);
+
+    c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/ws", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 1 && res.status == 101);
+    ws_message m;
+    static const size_t sizes[] = {5, 3000, 10000, 70000, 7};
+    static char msg[70000];
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        memset(msg, 'a' + (int)i, sizes[i]);
+        http_test_ws_send(c, 2, msg, sizes[i]);
+        CHECK(http_test_ws_recv(c, &m) == 1);
+        CHECK(m.opcode == 2 && m.len == sizes[i] && m.data[0] == 'a' + (int)i && m.data[m.len - 1] == 'a' + (int)i);
+        http_test_advance(t, 10);                   /* (it waits: the buffer shrinks) */
+    }
+    http_test_close(c);
+    http_test_stop(t);
+
+    /* out of range */
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.out_buffer_size = 4096;
+    CHECK(http_test_start(&cfg, routes) == NULL);
+}
+
 /* ---- HTTP client against a canned server (a thread with real sockets) ---- */
 
 static tsock g_up_lfd;
@@ -1881,7 +1974,7 @@ int main(void) {
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
         {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
-        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart}, {"router", test_router},
+        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart}, {"router", test_router}, {"buffers", test_buffers},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

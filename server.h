@@ -249,6 +249,15 @@ typedef struct http_server_config {
        the one running there, which then drains (drain_ms) and exits. Also:
        systemd socket activation (LISTEN_FDS) is used when present. */
     const char* handoff;
+
+    /* Buffers (sizes in bytes). Smaller ones cost less memory per connection:
+       in_buffer_size for every open connection, out_buffer_size and
+       header_buffer_size for each request in progress (a WebSocket or event
+       stream that waits with nothing to send keeps a 4 KB response buffer). */
+    size_t in_buffer_size;     /* socket reads (16 KB; 4 KB to 64 KB); grows to 64 KB for bulk input */
+    size_t out_buffer_size;    /* the response (32 KB; 8 KB to 128 KB); grows to 128 KB for bulk output */
+    size_t header_buffer_size; /* the request line and headers, and parameters (8 KB; 2 KB to
+                                  64 KB): a larger request head gets 431 */
 } http_server_config;
 
 enum { HTTP_SECCOMP_OFF, HTTP_SECCOMP_ON, HTTP_SECCOMP_LOG,             /* seccomp */
@@ -317,7 +326,7 @@ void        http_start(http_ctx* x, int status, const char* ctype);    /* stream
 bool        http_send(http_ctx* x, const void* data, size_t len);      /* await: all-or-nothing */
 bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
-#define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
+#define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() (whatever out_buffer_size is) */
 /* A streamed body whose length is known up front: Content-Length instead of
    chunked encoding (a file, a download). The sends after it may add up to
    `length` bytes; more is dropped, and a body that ends short closes the

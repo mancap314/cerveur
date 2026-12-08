@@ -58,7 +58,13 @@ or another service ends up in every handler.
       of returning `HTTP_NEXT`/`HTTP_DONE`. It runs in the connection's task
       slot, which the handler uses after it.)
 - [ ] Hooks that don't wait cost what they cost today: the gate's hook
-      scenario doesn't move.
+      scenario doesn't move. (Not quite: +28 instructions per request with
+      the three built-in hooks, 4,804 -> 4,832, +0.6%; a plain request +16,
+      3,885 -> 3,901, +0.4%; run-to-run noise is about 3. The waiting-hook
+      loop is out of line (`hooks_step`), the route timeout is worked out
+      only when something waits, and whether a request's hooks wait is noted
+      per request. What remains: the larger context reset, the per-hook
+      check, and `on_response_head` keeping the running hook's arg.)
 - [x] While a hook waits, the idle timeout still applies (the header timeout
       has ended: the head is in). A client that leaves is noticed (a
       request without a body is complete, so its FIN means gone), and the

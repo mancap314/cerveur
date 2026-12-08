@@ -1332,7 +1332,7 @@ struct rt_entry {
     int depth;
     bool literal;               /* no parameter anywhere: the tree's match is the match */
 };
-struct rt_edge { const char* s; size_t len; int child; };
+struct rt_edge { const char* s; size_t len; int child; unsigned char c0; /* s[0], or 0 */ };
 struct rt_list { int* v; int n, cap; };
 struct rt_node {
     struct rt_edge* lit;        /* sorted by (length, bytes), for a binary search */
@@ -1346,6 +1346,10 @@ static int g_nrt, g_caprt;
 static struct rt_node* g_rtn;
 static int g_nrtn, g_caprtn;
 static bool g_rt_ready;
+struct rt_lit { const char* s; size_t len; int entry; };
+static struct rt_lit* g_rtl;
+static size_t g_rtl_mask;       /* (size - 1; size a power of two) */
+static size_t g_rtl_maxlen;
 
 static void rt_index_free(void) {
     for (int i = 0; i < g_nrtn; ++i) {
@@ -1355,6 +1359,10 @@ static void rt_index_free(void) {
     }
     free(g_rtn);
     free(g_rt);
+    if (g_rtl)
+        for (size_t i = 0; i <= g_rtl_mask; ++i) free((void*)g_rtl[i].s);
+    free(g_rtl);
+    g_rtl = NULL, g_rtl_mask = 0, g_rtl_maxlen = 0;
     g_rtn = NULL, g_rt = NULL;
     g_nrtn = g_caprtn = g_nrt = g_caprt = 0;
     g_rt_ready = false;
@@ -1414,7 +1422,7 @@ static int rt_descend(int n, const char* s, const char* end, bool* wild) {
             if ((next = rt_node_new()) < 0) return -1;
             if (!rt_grow((void**)&g_rtn[n].lit, &g_rtn[n].caplit, g_rtn[n].nlit + 1, sizeof(struct rt_edge)))
                 return -1;
-            g_rtn[n].lit[g_rtn[n].nlit++] = (struct rt_edge){seg, len, next};
+            g_rtn[n].lit[g_rtn[n].nlit++] = (struct rt_edge){seg, len, next, len ? (unsigned char)*seg : 0};
         }
         n = next;
     }
@@ -1459,6 +1467,8 @@ static int rt_edge_cmp(const void* a, const void* b) {
     return memcmp(x->s, y->s, x->len);
 }
 
+static bool rt_lits_build(void);
+
 /* Build the index of a route table (checked by routes_check). If it can't be
    built, routing falls back to find_route() (slower, same result). */
 static void rt_index_build(const http_route* routes) {
@@ -1470,46 +1480,118 @@ static void rt_index_build(const http_route* routes) {
     }
     for (int i = 0; i < g_nrtn; ++i)
         if (g_rtn[i].nlit > 1) qsort(g_rtn[i].lit, (size_t)g_rtn[i].nlit, sizeof(struct rt_edge), rt_edge_cmp);
+    if (!rt_lits_build()) {
+        rt_index_free();
+        return;
+    }
     g_rt_ready = true;
 }
 
 struct rt_cands { int v[RT_CAND_MAX]; int n; bool over; };
 
-static void rt_take(struct rt_cands* c, const struct rt_list* l) {
+static inline void rt_take(struct rt_cands* c, const struct rt_list* l) {
     if (c->n + l->n > RT_CAND_MAX) { c->over = true; return; }
-    memcpy(c->v + c->n, l->v, (size_t)l->n * sizeof l->v[0]);
+    for (int i = 0; i < l->n; ++i) c->v[c->n + i] = l->v[i];
     c->n += l->n;
 }
 
 /* The routes whose shape the path has, from node n: seg is where the next
-   segment starts (after a '/'), or NULL if the path has no segment left. */
+   segment starts (after a '/'), or NULL if the path has no segment left.
+   Down literal edges in a loop; a parameter edge is a recursive call. */
 static void rt_walk(int n, const char* seg, const char* pend, struct rt_cands* c) {
-    const struct rt_node* nd = &g_rtn[n];
-    if (!seg) { if (nd->term.n) rt_take(c, &nd->term); return; }
-    if (nd->wild.n) rt_take(c, &nd->wild);
-    const char* e = seg;
-    while (e < pend && *e != '/') ++e;
-    const char* next = e < pend ? e + 1 : NULL;
-    size_t len = (size_t)(e - seg);
-    int lo = 0, hi = nd->nlit;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        const struct rt_edge* ed = &nd->lit[mid];
-        int d = ed->len != len ? (ed->len < len ? -1 : 1) : memcmp(ed->s, seg, len);
-        if (d == 0) { rt_walk(ed->child, next, pend, c); break; }
-        if (d < 0) lo = mid + 1;
-        else hi = mid;
+    for (;;) {
+        const struct rt_node* nd = &g_rtn[n];
+        if (!seg) { if (nd->term.n) rt_take(c, &nd->term); return; }
+        if (nd->wild.n) rt_take(c, &nd->wild);
+        const char* e = seg;
+        while (e < pend && *e != '/') ++e;
+        const char* next = e < pend ? e + 1 : NULL;
+        size_t len = (size_t)(e - seg);
+        if (nd->param >= 0 && len) rt_walk(nd->param, next, pend, c);
+        int lo = 0, hi = nd->nlit, child = -1;
+        unsigned char c0 = len ? (unsigned char)*seg : 0;
+        while (lo < hi) {           /* (the order of rt_edge_cmp: length, then bytes) */
+            int mid = (lo + hi) / 2;
+            const struct rt_edge* ed = &nd->lit[mid];
+            int d = ed->len != len ? (ed->len < len ? -1 : 1)
+                  : ed->c0 != c0 ? (ed->c0 < c0 ? -1 : 1)
+                  : len > 1 ? memcmp(ed->s + 1, seg + 1, len - 1) : 0;
+            if (d == 0) { child = ed->child; break; }
+            if (d < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (child < 0) return;
+        n = child, seg = next;
     }
-    if (nd->param >= 0 && len) rt_walk(nd->param, next, pend, c);
+}
+
+/* Literal routes by their whole path: a route without parameters that comes
+   first, in table order, of all the routes its path has the shape of (so
+   nothing before it could match), found without walking the tree. */
+
+static inline uint32_t rt_hash(const char* s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) h = (h ^ (unsigned char)s[i]) * 16777619u;
+    return h;
+}
+
+/* (Called by rt_index_build once the tree is complete.) */
+static bool rt_lits_build(void) {
+    int nlit = 0;
+    for (int i = 0; i < g_nrt; ++i) nlit += g_rt[i].literal;
+    size_t size = 4;
+    while (size < (size_t)nlit * 2) size *= 2;
+    g_rtl = calloc(size, sizeof *g_rtl);
+    if (!g_rtl) return false;
+    g_rtl_mask = size - 1;
+    for (int i = 0; i < g_nrt; ++i) {
+        const struct rt_entry* e = &g_rt[i];
+        if (!e->literal) continue;
+        char path[1024];
+        size_t len = 0;
+        bool fits = true;
+        for (int d = 0; d <= e->depth && fits; ++d) {    /* the groups' prefixes, then the route's pattern */
+            const char* p = d < e->depth ? e->chain[d]->pattern : e->rt->pattern;
+            size_t n = strlen(p) - (d < e->depth);
+            if (len + n >= sizeof path) fits = false;
+            else memcpy(path + len, p, n), len += n;
+        }
+        if (!fits) continue;
+        struct rt_cands c;
+        c.n = 0, c.over = false;
+        rt_walk(0, path + 1, path + len, &c);
+        int first = INT_MAX;
+        for (int k = 0; k < c.n; ++k) if (c.v[k] < first) first = c.v[k];
+        if (c.over || first != i) continue;                 /* something before it could match */
+        char* s = malloc(len ? len : 1);
+        if (!s) return false;
+        memcpy(s, path, len);
+        size_t h = rt_hash(s, len) & g_rtl_mask;
+        while (g_rtl[h].s) h = (h + 1) & g_rtl_mask;
+        g_rtl[h] = (struct rt_lit){s, len, i};
+        if (len > g_rtl_maxlen) g_rtl_maxlen = len;
+    }
+    return true;
 }
 
 /* find_route(), with the index: the same route, x->chain/nchain, params and
    route_search. */
 static const http_route* find_route_indexed(http_ctx* x, struct route_search* s) {
-    struct rt_cands c;
-    c.n = 0, c.over = false;
     const char* p = x->path.ptr;
     const char* pend = p + x->path.len;
+    if (x->path.len <= g_rtl_maxlen) {          /* a literal route that comes first for its path */
+        size_t h = rt_hash(p, x->path.len) & g_rtl_mask;
+        for (; g_rtl[h].s; h = (h + 1) & g_rtl_mask)
+            if (g_rtl[h].len == x->path.len && memcmp(g_rtl[h].s, p, x->path.len) == 0) {
+                const struct rt_entry* e = &g_rt[g_rtl[h].entry];
+                if (!method_matches(e->rt, x)) break;    /* (the tree: 405, or a later route) */
+                memcpy(x->chain, e->chain, (size_t)e->depth * sizeof x->chain[0]);
+                x->nchain = e->depth;
+                return e->rt;
+            }
+    }
+    struct rt_cands c;
+    c.n = 0, c.over = false;
     if (x->path.len && *p == '/') rt_walk(0, p + 1, pend, &c);
     if (c.over) return find_route(x, g_routes, 0, 0, s);
     for (int i = 1; i < c.n; ++i)               /* (table order; usually one or two) */

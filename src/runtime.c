@@ -421,6 +421,8 @@ struct http_ctx {
     bool client_known;         /* ... once this is set */
     char client_ip[INET6_ADDRSTRLEN];   /* resolved http_client_ip(), cached */
     bool sse;                  /* response is text/event-stream */
+    int out_peak;              /* the most the response buffer has held (flush): a waiting
+                                  stream gives back a buffer only if it was used */
     bool sse_keepalive_due;    /* reactor asks for a keepalive comment */
 
     /* WebSocket */

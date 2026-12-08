@@ -40,7 +40,7 @@ change the API).
   (a new span ID); `HTTP_REQUEST_ID_TRACE_HOOKS` uses the trace ID as the
   request ID; `trace_id` in the access log.
 - Buffer sizes as settings: `--read-buffer` (`in_buffer_size`, 16 KB),
-  `--response-buffer` (`out_buffer_size`, 16 KB), `--header-buffer`
+  `--response-buffer` (`out_buffer_size`, 32 KB), `--header-buffer`
   (`header_buffer_size`, 8 KB). Fixed until a restart (a reload keeps them).
 - CI: a `memory` job measures resident memory per idle connection, open
   WebSocket and event stream, 100,000 of each (`bench/memory.py`).
@@ -65,7 +65,7 @@ change the API).
   parameter no longer splits a media range, and a malformed q-value
   (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.
 - A WebSocket or event stream waiting with nothing to send keeps a 4 KB
-  response buffer instead of 16 KB; it grows back to send. `HTTP_SEND_MAX`
+  response buffer instead of 32 KB; it grows back to send. `HTTP_SEND_MAX`
   keeps its value: a send larger than the buffer grows it.
 - Each reactor keeps up to 16 closed connections' blocks for the next ones,
   as it does for request contexts.

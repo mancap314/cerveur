@@ -26,6 +26,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: The API reference matches server.h
+        if: matrix.cc == 'gcc'
+        run: python3 docs/gen_api.py --check
       - name: Dependencies
         run: |
           deploy/fetch_deps.sh

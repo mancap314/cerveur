@@ -96,6 +96,7 @@ static void mem_write(struct conn* c, const void* p, size_t n) {
 static int mem_flush(struct conn* c) {
     http_ctx* x = c->x;
     close_chunk(x);
+    if (x->out_len > x->out_peak) x->out_peak = x->out_len;
     size_t a = (size_t)(x->out_len - x->out_off), b = x->ext_len - x->ext_off;
     if (a + b && c->mem->closed) return -1;             /* the client went away */
     if (a) mem_write(c, x->out + x->out_off, a);

@@ -690,8 +690,11 @@ static void out_stream_shrink(http_ctx* x) {
     if (x->out_cap <= STREAM_OUT_CAP || x->out_off != x->out_len || x->ext_off != x->ext_len
         || x->open_chunk >= 0 || !(x->ws || x->sse))
         return;
+    /* Only a buffer that held more than the small one would: the pages of a
+       buffer never written past its start aren't resident anyway. */
+    if (x->out_cap == g_out_cap && x->out_peak <= STREAM_OUT_CAP) return;
     x->out_off = x->out_len = 0;
-    out_resize(x, STREAM_OUT_CAP);
+    if (out_resize(x, STREAM_OUT_CAP)) x->out_peak = 0;
 }
 
 static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* value, size_t vl) {
@@ -1106,6 +1109,7 @@ static int flush(struct conn* c) {
         if (c->wr.state == IO_PENDING) return 0;
         if (c->wr.state == IO_DONE && wr_take(c) < 0) return -1;
         close_chunk(x);
+        if (x->out_len > x->out_peak) x->out_peak = x->out_len;
         size_t a = (size_t)(x->out_len - x->out_off), b = x->ext_len - x->ext_off;
         if (a + b == 0) break;
         if (a > SEND_STEP) a = SEND_STEP;
@@ -1173,6 +1177,7 @@ static int flush(struct conn* c) {
     http_ctx* x = c->x;
     if (!x) return 1;
     close_chunk(x);
+    if (x->out_len > x->out_peak) x->out_peak = x->out_len;
     size_t off = (size_t)x->out_off;
     int r = send_from(c, x->out, (size_t)x->out_len, &off);
     x->out_off = (int)off;

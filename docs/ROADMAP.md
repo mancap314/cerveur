@@ -392,7 +392,7 @@ get a bug with this library.
 | 0.3 | S1, S2, S3, S4, S5, O1, O2 (signed releases) | Security hardening, reproducible builds |
 | 0.4 | D4, D1, D3, F1, F7, F2 | Usability: test client, helpers (JSON, cookies, query and forms), safer handlers, static files, zero-downtime reload, HTTP client |
 | 0.5 | D2, D1 (multipart, typed headers), P2, P3, P6, S6, D5, O3, F8 (ARM64 CI) ([PLAN_0.5.md](PLAN_0.5.md)) | Real applications: waiting hooks, uploads, router, memory per connection, trace context, documentation |
-| 0.6 | P1, P5 | Linux performance |
+| 0.6 | P1, P5, O2 (container image) ([PLAN_0.6.md](PLAN_0.6.md)) | Linux performance |
 | 0.7 | F4, F5, F8 | Optional TLS, compression, macOS/FreeBSD/MSVC |
 | 1.0 | O2 (API promise), the rest of S3 | Stable API |
 | Later | F3, P4, F6 | Reverse proxy, io_uring, HTTP/2: only if users need them |

@@ -16,8 +16,10 @@
  */
 
 static void hooks_add(http_ctx* x, const http_hooks* const* list) {
-    for (; list && *list; ++list)
+    for (; list && *list; ++list) {
         if (x->nhooks < MAX_HOOKS) x->hooks[x->nhooks++] = *list;   /* (checked at startup) */
+        if ((*list)->before_async) x->hooks_wait = true;
+    }
 }
 
 /* The request's head arrived (or was refused): it counts from now on. */
@@ -34,15 +36,12 @@ static void hooks_route(http_ctx* x) {
     hooks_add(x, rt->hooks);
 }
 
-/* Run the `before` hooks in order; HTTP_DONE if one responded. */
-static http_hook_result hooks_before(http_ctx* x) {
-    http_hook_result r = HTTP_NEXT;
-    for (int i = 0; i < x->nhooks && r == HTTP_NEXT; ++i) {
-        const http_hooks* h = x->hooks[i];
-        if (!h->before) continue;
-        x->hook_arg = h->arg;
-        r = h->before(x);
-    }
+/* Run one hook set's `before` (its before_async, if any, is run by the
+   connection loop, src/connection.c); HTTP_DONE if it responded. */
+static http_hook_result hook_before(http_ctx* x, const http_hooks* h) {
+    if (!h->before) return HTTP_NEXT;
+    x->hook_arg = h->arg;
+    http_hook_result r = h->before(x);
     x->hook_arg = NULL;
     return r;
 }
@@ -51,13 +50,14 @@ static http_hook_result hooks_before(http_ctx* x) {
 static void hooks_head(http_ctx* x, int status) {
     if (!x->nhooks || x->in_head_hooks || x->head_sent) return;
     x->in_head_hooks = true;                    /* (a hook that responds doesn't recurse) */
+    const void* running = x->hook_arg;          /* (a hook responding: its arg, kept) */
     for (int i = 0; i < x->nhooks; ++i) {
         const http_hooks* h = x->hooks[i];
         if (!h->on_response_head) continue;
         x->hook_arg = h->arg;
         h->on_response_head(x, status);
     }
-    x->hook_arg = NULL;
+    x->hook_arg = running;
     x->in_head_hooks = false;
 }
 
@@ -134,6 +134,13 @@ static bool hooks_have_after(const http_hooks* const* list) {
     return false;
 }
 
+/* Hook sets that wait need room for their task. */
+static bool hooks_check(const http_hooks* const* list) {
+    for (; list && *list; ++list)
+        if ((*list)->before_async && (*list)->before_task_size < sizeof(struct http_task)) return false;
+    return true;
+}
+
 /* Check a route table (recursively): every mistake is reported, so a bad
    table stops the server at startup rather than misrouting requests. Also
    notes whether any `after` hook exists. `where` names the enclosing groups,
@@ -154,6 +161,10 @@ static bool routes_check(const http_route* table, int depth, int nhooks, const c
         }
         int n = nhooks + count_hooks(rt->hooks);
         if (n > MAX_HOOKS) ROUTE_ERR("more than %d hook sets apply here", MAX_HOOKS);
+        if (!hooks_check(rt->hooks)) ROUTE_ERR("a hook set with before_async needs before_task_size "
+                                               "(at least the HTTP_TASK fields)");
+        if (rt->timeout_ms < 0) ROUTE_ERR("timeout_ms can't be negative");
+        if (rt->timeout_ms > 0) g_route_timeouts = true;
         if (hooks_have_after(rt->hooks)) g_after_hooks = true;
         if (rt->group) {
             if (handlers || rt->method) ROUTE_ERR("a group has no method or handler of its own");

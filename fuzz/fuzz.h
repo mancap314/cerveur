@@ -57,10 +57,10 @@ static void fz_init_common(void) {
 /* A fresh connection that isn't attached to any socket. */
 static struct conn* fz_conn(void) {
     static struct conn* c;
-    if (!c && !(c = malloc(sizeof *c))) abort();
+    if (!c && !(c = malloc(sizeof *c + (size_t)g_in_cap))) abort();
     memset(c, 0, offsetof(struct conn, in_small));
     c->in = c->in_small;
-    c->in_cap = IN_CAP;
+    c->in_cap = g_in_cap;
     c->r = &fz_reactor;
     c->fd = BAD_SOCK;
     c->heap_idx = -1;

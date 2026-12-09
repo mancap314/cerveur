@@ -87,6 +87,61 @@ static int s_count(void* p) {
     return cco_DONE;
 }
 
+/* POST /parts - multipart/form-data read as a stream: for each part its name,
+   filename, size and checksum, in constant memory whatever the file sizes. */
+struct parts_task { HTTP_TASK; http_multipart* m; http_json j; uint64_t bytes, hash; bool open; };
+static void parts_close(struct parts_task* t) {
+    if (!t->open) return;
+    http_json_key(&t->j, "bytes"); http_json_int(&t->j, (long long)t->bytes);
+    char h[17];
+    snprintf(h, sizeof h, "%016llx", (unsigned long long)t->hash);
+    http_json_key(&t->j, "fnv1a"); http_json_string(&t->j, h);
+    http_json_end(&t->j);
+    t->open = false;
+}
+static int s_parts(void* p) {
+    struct parts_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->m = http_multipart_begin(x, NULL);
+        if (!t->m) {
+            static const char msg[] = "expected multipart/form-data with a boundary\n";
+            http_respond(x, 400, "text/plain", msg, sizeof msg - 1);
+            cco_return;
+        }
+        http_json_init(&t->j);
+        http_json_array(&t->j);
+        for (;;) {
+            cco_await(http_multipart_ready(x, t->m));
+            http_str d;
+            int ev = http_multipart_next(t->m, &d);
+            if (ev == HTTP_MP_PART) {
+                parts_close(t);
+                http_json_object(&t->j);
+                http_str n = http_multipart_name(t->m), f = http_multipart_filename(t->m);
+                http_json_key(&t->j, "name"); http_json_stringn(&t->j, n.ptr, n.len);
+                http_json_key(&t->j, "filename");
+                if (f.ptr) http_json_stringn(&t->j, f.ptr, f.len); else http_json_null(&t->j);
+                t->bytes = 0, t->hash = APP_FNV_OFFSET, t->open = true;
+            } else if (ev == HTTP_MP_DATA) {
+                t->bytes += d.len;
+                t->hash = fnv1a(t->hash, d.ptr, d.len);
+            } else if (ev == HTTP_MP_END) {
+                parts_close(t);
+                http_json_end(&t->j);
+                http_json_respond(x, 200, &t->j);
+                break;
+            } else {
+                http_respondf(x, http_multipart_status(t->m), "text/plain", "%s\n", http_multipart_error(t->m));
+                break;
+            }
+        }
+    cco_finalize:
+        http_json_free(&t->j);
+    }
+    return cco_DONE;
+}
+
 /* GET /stream?n=N - streaming generator: N lines, chunked, paced by the client. */
 struct numbers_task { HTTP_TASK; long i, n; };
 static int s_numbers(void* p) {
@@ -380,6 +435,46 @@ static void h_sandbox_probe(http_ctx* x) {
     else http_respondf(x, 200, "text/plain", "socket: ok\n");
 }
 
+/* GET /client-probe[?host=localhost] - fetches this server's own "/" with the
+   HTTP client, at 127.0.0.1 (or "localhost", to go through a name lookup) and
+   the port this connection came in on. Only this server: never a URL from the
+   request. --seccomp refuses the connection, --seccomp=client allows it (CI
+   checks both). */
+/* The port this request came in on: the demo calls itself with it. */
+static int demo_own_port(http_ctx* x) {
+    struct sockaddr_storage la;
+    socklen_t lal = sizeof la;
+    if (getsockname(x->c->fd, (struct sockaddr*)&la, &lal) != 0) return 0;
+    return la.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6*)&la)->sin6_port)
+                                    : ntohs(((struct sockaddr_in*)&la)->sin_port);
+}
+
+struct probe_task { HTTP_TASK; http_client* c; };
+static int s_client_probe(void* p) {
+    struct probe_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        {
+            int port = demo_own_port(x);
+            char host[16], url[64];
+            if (http_query(x, "host", host, sizeof host) && strcmp(host, "localhost") == 0)
+                snprintf(url, sizeof url, "http://localhost:%d/", port);
+            else
+                snprintf(url, sizeof url, "http://127.0.0.1:%d/", port);
+            t->c = http_client_request(x, &(http_client_options){.url = url, .timeout_ms = 5000});
+        }
+        cco_await(http_client_done(x, t->c));
+        if (http_client_status(t->c) == 200)
+            http_respondf(x, 200, "text/plain", "client: ok (%d bytes)\n", (int)http_client_body(t->c).len);
+        else
+            http_respondf(x, 200, "text/plain", "client: failed (%s)\n",
+                          http_client_error(t->c) ? http_client_error(t->c) : "no error given");
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+
 /* GET /work - burns WORK_US of CPU to simulate an expensive request. */
 static void h_work(http_ctx* x) {
     int64_t end = now_ns() + (int64_t)WORK_US * 1000;
@@ -432,6 +527,55 @@ static http_hook_result demo_auth(http_ctx* x) {
     http_local_set(x, g_user_key, (void*)"demo-user");
     return HTTP_NEXT;
 }
+/* ---- A hook that waits (before_async): GET /account asks an auth service
+        whether the token is good, with the HTTP client, before the handler
+        runs. The "service" is this server's own GET /auth/check. ---- */
+
+/* GET /auth/check - stands in for an auth service: 200 for "Bearer demo". */
+static void h_auth_check(http_ctx* x) {
+    if (http_str_eq(http_header_get(x, "authorization"), "Bearer demo"))
+        http_respond(x, 200, "text/plain", "demo-user", 9);
+    else
+        http_respond(x, 401, "text/plain", "no", 2);
+}
+struct session_task { HTTP_TASK; http_client* c; };
+static int demo_session(void* p) {
+    struct session_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        {
+            char url[64], hdr[300];
+            http_str token = http_header_get(x, "authorization");
+            snprintf(url, sizeof url, "http://127.0.0.1:%d/auth/check", demo_own_port(x));
+            /* (a header value can't hold CR or LF: llhttp refuses them) */
+            if (token.ptr && token.len < 256) snprintf(hdr, sizeof hdr, "Authorization: %.*s\r\n", (int)token.len, token.ptr);
+            else hdr[0] = 0;
+            t->c = http_client_request(x, &(http_client_options){.url = url, .headers = hdr, .timeout_ms = 2000});
+        }
+        cco_await(http_client_done(x, t->c));
+        if (http_client_status(t->c) == 200) {
+            http_local_set(x, g_user_key, (void*)"demo-user");      /* the request goes on */
+        } else if (http_client_status(t->c) == 401) {
+            static const char msg[] = "{\"error\":\"unauthorized\"}\n";
+            http_set_header(x, "WWW-Authenticate", "Bearer");
+            http_respond(x, 401, "application/json", msg, sizeof msg - 1);
+        } else {
+            static const char msg[] = "{\"error\":\"auth service unavailable\"}\n";
+            http_respond(x, 502, "application/json", msg, sizeof msg - 1);
+        }
+    cco_finalize:
+        http_client_free(t->c);
+    }
+    return cco_DONE;
+}
+static const http_hooks hk_session = {.before_async = demo_session, .before_task_size = sizeof(struct session_task)};
+static const http_hooks* const session_hooks[] = {&hk_session, NULL};
+/* GET /account - only once the session hook agreed. */
+static void h_account(http_ctx* x) {
+    const char* user = http_local_get(x, g_user_key);
+    http_respondf(x, 200, "application/json", "{\"user\":\"%s\"}\n", user ? user : "");
+}
+
 /* JSON errors under /api/, the built-in text elsewhere. */
 static void demo_error_page(http_ctx* x, int status) {
     http_str p = http_path(x);
@@ -482,10 +626,10 @@ static const http_hooks hk_request_id = HTTP_REQUEST_ID_HOOKS;
 static const http_hooks hk_cors = HTTP_CORS_HOOKS(&demo_cors);
 static const http_hooks hk_security = HTTP_SECURITY_HEADERS_HOOKS(&demo_security);
 static const http_hooks hk_auth = {.before = demo_auth};
-static const http_hooks hk_trace_server = {demo_trace_before, demo_trace_head, demo_count, "server"};
-static const http_hooks hk_trace_api = {demo_trace_before, demo_trace_head, demo_count, "api"};
-static const http_hooks hk_trace_v2 = {demo_trace_before, demo_trace_head, NULL, "v2"};
-static const http_hooks hk_trace_route = {demo_trace_before, demo_trace_head, NULL, "route"};
+static const http_hooks hk_trace_server = {demo_trace_before, demo_trace_head, demo_count, "server", NULL, 0};
+static const http_hooks hk_trace_api = {demo_trace_before, demo_trace_head, demo_count, "api", NULL, 0};
+static const http_hooks hk_trace_v2 = {demo_trace_before, demo_trace_head, NULL, "v2", NULL, 0};
+static const http_hooks hk_trace_route = {demo_trace_before, demo_trace_head, NULL, "route", NULL, 0};
 /* Order matters: CORS answers preflights before the token check refuses them. */
 static const http_hooks* const api_hooks[] = {&hk_request_id, &hk_cors, &hk_security, &hk_trace_api, &hk_auth, NULL};
 static const http_hooks* const v2_hooks[] = {&hk_trace_v2, NULL};
@@ -504,6 +648,17 @@ static const http_route api_routes[] = {
     {.pattern = "/v2/",       .group = api_v2_routes, .hooks = v2_hooks, .data = "v2-group"},
     {0},
 };
+
+/* GET /many/rN and /many/rN/:id (N = 0..49): 100 generated routes, for the
+   performance gate's routing scenario (it asks for the last one). */
+static char g_many_pat[100][16];
+static http_route g_many[101];
+static void demo_many_init(void) {
+    for (int i = 0; i < 100; ++i) {
+        snprintf(g_many_pat[i], sizeof g_many_pat[i], i % 2 ? "/r%d/:id" : "/r%d", i / 2);
+        g_many[i] = (http_route){"GET", g_many_pat[i], .handle = h_hello};
+    }
+}
 
 static const http_route app_routes[] = {
     {"GET",  "/",             .handle = h_hello},
@@ -529,10 +684,16 @@ static const http_route app_routes[] = {
     {"GET",  "/headers",      .handle = h_headers},
     {"GET",  "/set-header",   .handle = h_set_header},
     {"GET",  "/sandbox-probe", .handle = h_sandbox_probe},
+    {"GET",  "/client-probe",  .stream = s_client_probe, .task_size = sizeof(struct probe_task)},
+    {"GET",  "/auth/check",   .handle = h_auth_check},
+    {"GET",  "/account",      .handle = h_account, .hooks = session_hooks, .timeout_ms = 5000},
     /* its own rate limit (2 per second, bursts of 3), on top of --rate-limit */
     {"GET",  "/limited",      .handle = h_hello, .rate_limit = 2, .rate_burst = 3},
     {"GET",  "/hooks-stats",  .handle = h_hooks_stats},
     {.pattern = "/api/",      .group = api_routes, .hooks = api_hooks, .data = "api-group"},
+    /* last, so the perf gate's routes are matched as before */
+    {"POST", "/parts",        .stream = s_parts,   .task_size = sizeof(struct parts_task)},
+    {.pattern = "/many/",     .group = g_many},
     {0},
 };
 
@@ -565,6 +726,7 @@ static int demo_main(int argc, char* argv[]) {
     static const http_hooks* const builtin_hooks[] = {&hk_request_id, &hk_cors, &hk_security, NULL};
     env = getenv("DEMO_BUILTIN_HOOKS");
     if (env && *env == '1') cfg.hooks = builtin_hooks;
+    demo_many_init();
     env = getenv("DEMO_BAD_ROUTES");
     return http_server_run(&cfg, env && *env == '1' ? bad_routes : app_routes);
 }

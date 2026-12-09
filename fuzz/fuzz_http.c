@@ -61,6 +61,7 @@ static const http_route fz_routes[] = {
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     fz_init_common();
     g_routes = fz_routes;
+    if (!g_rt_ready) rt_index_build(fz_routes);
     if (size < 1) return 0;
     uint8_t ctl = data[0];
     ++data, --size;
@@ -81,10 +82,13 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 hooks_begin(x);
                 dispatch(x);
                 hooks_route(x);
-                if ((!x->err || (x->err == 405 && x->preflight)) && hooks_before(x) == HTTP_DONE) {
-                    x->err = 0;
-                    x->body_mode = BODY_DISCARD;
-                }
+                if (!x->err || (x->err == 405 && x->preflight))
+                    for (int i = 0; i < x->nhooks; ++i)       /* (the fuzz tables' hooks don't wait) */
+                        if (hook_before(x, x->hooks[i]) == HTTP_DONE) {
+                            x->err = 0;
+                            x->body_mode = BODY_DISCARD;
+                            break;
+                        }
                 if (x->err) { respond_error(x); break; }
                 send_continue(x);
                 if (x->ws && ws_handshake(x)) break;

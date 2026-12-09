@@ -181,7 +181,7 @@ static http_hook_result guard_before(http_ctx* x) {
     }
     return HTTP_NEXT;
 }
-static const http_hooks guard = {guard_before, NULL, NULL, NULL};
+static const http_hooks guard = {.before = guard_before};
 static const http_hooks* const guard_list[] = {&guard, NULL};
 
 static void h_secret(http_ctx* x) { http_respond(x, 200, "text/plain", "secret", 6); }
@@ -268,6 +268,20 @@ static void h_sum(http_ctx* x) {
 }
 #endif
 static void h_redirect(http_ctx* x) { http_redirect(x, 303, "/elsewhere"); }
+/* X-N as an integer; the q of "b" in X-List; X-List's items with their q */
+static void h_hdr(http_ctx* x) {
+    long long n = 0;
+    bool ok = http_header_int(x, "x-n", &n);
+    char out[512];
+    int len = snprintf(out, sizeof out, "%d:%lld|%d|", ok, n, http_header_q(x, "x-list", "b"));
+    size_t it = 0;
+    http_str item;
+    int q;
+    while (http_list_next(http_header_get(x, "x-list"), &it, &item, &q) && len < 400)
+        len += snprintf(out + len, sizeof out - (size_t)len, "[%.*s %d]", (int)item.len, item.ptr, q);
+    http_respond(x, 200, "text/plain", out, (size_t)len);
+}
+
 static void h_accept(http_ctx* x) {
     http_respondf(x, 200, "text/plain", "%d%d%d", http_accepts(x, "application/json"),
                   http_accepts(x, "text/html"), http_accepts(x, "image/png"));
@@ -378,10 +392,12 @@ static int s_client(void* p) {
 /* ---- Static files: a directory made in main() ---- */
 static http_static_options g_files = {.index = true};
 static http_static_options g_files_noindex = {.cache_control = "public, max-age=60"};
+static http_static_options g_files_pre = {.index = true, .precompressed = true};
 
 static const http_route routes[] = {
     HTTP_STATIC("/s/", &g_files),
     HTTP_STATIC("/n/", &g_files_noindex),
+    HTTP_STATIC("/z/", &g_files_pre),
 #ifdef HTTP_DEBUG
     {"GET",  "/stale",       .stream = s_stale,  .task_size = sizeof(struct stale_task)},
 #endif
@@ -408,6 +424,7 @@ static const http_route routes[] = {
     {"POST", "/sum",         .handle = h_sum},
 #endif
     {"GET",  "/accept",      .handle = h_accept},
+    {"GET",  "/hdr",         .handle = h_hdr},
     {"GET",  "/big",         .stream = s_big,    .task_size = sizeof(struct big_task)},
     {"GET",  "/rows",        .stream = s_rows,   .task_size = sizeof(struct rows_task)},
     {.pattern = "/admin/", .group = admin_routes, .hooks = guard_list},
@@ -688,6 +705,41 @@ static void test_helpers(void) {
     CHECK_STR(res.body, "110");
     CHECK(http_test_request(t, "GET", "/accept", "Accept: */*, text/html;q=0\r\n", NULL, 0, &res) == 200);
     CHECK_STR(res.body, "101");
+    CHECK(http_test_request(t, "GET", "/accept", "Accept: text/html;q=1.5, application/json;q=0.5x\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "000");                       /* malformed q-values refuse */
+    CHECK(http_test_request(t, "GET", "/accept", "Accept: text/html;level=\"a,b\";q=0.2\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "010");                       /* a comma in a quoted parameter */
+
+    /* typed headers and lists */
+    static const struct { const char* headers; const char* body; } hdr[] = {
+        {NULL, "0:0|-1|"},
+        {"X-N: 42\r\n", "1:42|-1|"},
+        {"X-N: -7\r\n", "1:-7|-1|"},
+        {"X-N: 9223372036854775807\r\n", "1:9223372036854775807|-1|"},
+        {"X-N: 9223372036854775808\r\n", "0:0|-1|"},
+        {"X-N: 4 2\r\n", "0:0|-1|"},
+        {"X-N: +4\r\n", "0:0|-1|"},
+        {"X-N: 0x10\r\n", "0:0|-1|"},
+        {"X-N:\r\n", "0:0|-1|"},
+        {"X-N: 1\r\nX-N: 2\r\n", "1:1|-1|"},
+        {"X-List: a, b;q=0.5 , c;x=1;q=0\r\n", "0:0|500|[a 1000][b 500][c 0]"},
+        {"X-List: ,, a ,,\t,b\r\n", "0:0|1000|[a 1000][b 1000]"},
+        {"X-List: *;q=0.25\r\n", "0:0|250|[* 250]"},
+        {"X-List: B;Q=0.125\r\n", "0:0|125|[B 125]"},
+        {"X-List: b;q=1.0001, b;q=0.9\r\n", "0:0|900|[b 0][b 900]"},
+        {"X-List: b;q=, b;q=.5, b;q=2\r\n", "0:0|0|[b 0][b 0][b 0]"},
+        {"X-List: a;p=\"x, y\", b\r\n", "0:0|1000|[a 1000][b 1000]"},
+        {"X-List: a;p=\"unended, b\r\n", "0:0|0|[a 1000]"},
+        {"X-List: ;q=1, \"q,b\"\r\n", "0:0|0|[\"q,b\" 1000]"},
+        {"X-List: a\r\nX-List: b;q=0.3\r\n", "0:0|300|[a 1000]"},
+    };
+    for (size_t i = 0; i < sizeof hdr / sizeof hdr[0]; ++i) {
+        CHECK(http_test_request(t, "GET", "/hdr", hdr[i].headers, NULL, 0, &res) == 200);
+        bool ok = http_str_eq(res.body, hdr[i].body);
+        if (!ok) fprintf(stderr, "  /hdr %s -> %.*s\n", hdr[i].headers ? hdr[i].headers : "(none)",
+                         (int)res.body.len, res.body.ptr);
+        CHECK(ok);
+    }
     http_test_stop(t);
 }
 
@@ -779,6 +831,8 @@ static char g_tmp[512], g_root[600];
 static const char* const g_made[] = {   /* created in this order, removed in reverse */
     "", "hello.txt", "index.html", "docs/", "docs/index.html", "nodir/", ".secret", "big.bin",
     "a b.txt", "empty.txt", "data.unknownext", "../outside.txt",
+    "hello.txt.gz", "hello.txt.br", "index.html.gz", "gzonly.txt", "gzonly.txt.gz", "orphan.txt.gz",
+    "dirvar.txt", "dirvar.txt.br/",
 #ifndef _WIN32
     "link_in", "link_out", "link_dir",
 #endif
@@ -828,6 +882,14 @@ static void files_setup(void) {
     put_file("empty.txt", "", 0);
     put_file("data.unknownext", "?", 1);
     put_file("../outside.txt", "secret", 6);
+    put_file("hello.txt.gz", "GZ-hello", 8);         /* (stand-ins: never decoded here) */
+    put_file("hello.txt.br", "BR-hello!", 9);
+    put_file("index.html.gz", "GZ-index", 8);
+    put_file("gzonly.txt", "plain", 5);
+    put_file("gzonly.txt.gz", "GZ-only", 7);
+    put_file("orphan.txt.gz", "GZ-orphan", 9);       /* no orphan.txt */
+    put_file("dirvar.txt", "plain", 5);
+    make_dir("dirvar.txt.br/");                      /* a directory, not a variant */
 #ifndef _WIN32
     char p[800];
     path_of(p, sizeof p, "link_in");
@@ -837,7 +899,7 @@ static void files_setup(void) {
     path_of(p, sizeof p, "link_dir");
     if (symlink("..", p) != 0) perror("symlink");
 #endif
-    g_files.root = g_files_noindex.root = g_root;
+    g_files.root = g_files_noindex.root = g_files_pre.root = g_root;
 }
 static void files_cleanup(void) {
     for (size_t i = sizeof g_made / sizeof g_made[0]; i-- > 0; ) {
@@ -993,6 +1055,744 @@ static void test_static(void) {
     CHECK(st == 200 || st == 404);
     if (st == 200) CHECK_STR(res.body, "hello world\n");
 #endif
+    http_test_stop(t);
+}
+
+/* Precompressed variants (file.br, file.gz) chosen by Accept-Encoding. */
+static void test_static_precompressed(void) {
+    http_test* t = start();
+    http_test_response res;
+    char h[256];
+
+    /* without the option, or without Accept-Encoding: the file itself, no Vary */
+    CHECK(get_h(t, "GET", "/s/hello.txt", "Accept-Encoding: gzip, br\r\n", &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(http_test_header(&res, "vary").ptr == NULL && http_test_header(&res, "content-encoding").ptr == NULL);
+    CHECK(get_h(t, "GET", "/z/hello.txt", NULL, &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK_STR(http_test_header(&res, "vary"), "Accept-Encoding");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    char plain_tag[64] = "";
+    http_str et = http_test_header(&res, "etag");
+    if (et.len < sizeof plain_tag) memcpy(plain_tag, et.ptr, et.len), plain_tag[et.len] = 0;
+
+    /* br preferred at equal q; q-values decide otherwise; q=0 refuses */
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: gzip, deflate, br\r\n", &res) == 200);
+    CHECK_STR(res.body, "BR-hello!");
+    CHECK_STR(http_test_header(&res, "content-encoding"), "br");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/plain; charset=utf-8");
+    CHECK_STR(http_test_header(&res, "content-length"), "9");
+    CHECK_STR(http_test_header(&res, "vary"), "Accept-Encoding");
+    et = http_test_header(&res, "etag");
+    CHECK(et.len > 4 && memcmp(et.ptr + et.len - 4, "-br\"", 4) == 0 && !http_str_eq(et, plain_tag));
+    char br_tag[64] = "";
+    if (et.len < sizeof br_tag) memcpy(br_tag, et.ptr, et.len), br_tag[et.len] = 0;
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: gzip;q=1, br;q=0.5\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK_STR(http_test_header(&res, "content-encoding"), "gzip");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br;q=0, gzip\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br;q=0, gzip;q=0\r\n", &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: *\r\n", &res) == 200);
+    CHECK_STR(res.body, "BR-hello!");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: *, br;q=0\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: identity\r\n", &res) == 200);
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: GZIP\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br;q=junk\r\n", &res) == 200);   /* bad q: refused */
+    CHECK_STR(res.body, "hello world\n");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: gzip;q=0.5\r\nAccept-Encoding: br\r\n", &res) == 200);
+    CHECK_STR(res.body, "BR-hello!");                /* (both lines count) */
+
+    /* conditional requests with the variant's own ETag; HEAD; Range: the file itself */
+    snprintf(h, sizeof h, "Accept-Encoding: br\r\nIf-None-Match: %s\r\n", br_tag);
+    CHECK(get_h(t, "GET", "/z/hello.txt", h, &res) == 304);
+    CHECK_STR(http_test_header(&res, "content-encoding"), "br");
+    snprintf(h, sizeof h, "Accept-Encoding: gzip\r\nIf-None-Match: %s\r\n", br_tag);
+    CHECK(get_h(t, "GET", "/z/hello.txt", h, &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(get_h(t, "HEAD", "/z/hello.txt", "Accept-Encoding: br\r\n", &res) == 200);
+    CHECK(res.body.len == 0);
+    CHECK_STR(http_test_header(&res, "content-length"), "9");
+    CHECK(get_h(t, "GET", "/z/hello.txt", "Accept-Encoding: br\r\nRange: bytes=0-4\r\n", &res) == 206);
+    CHECK_STR(res.body, "hello");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    CHECK_STR(http_test_header(&res, "vary"), "Accept-Encoding");
+
+    /* index.html; a variant of one encoding only; no original; a directory */
+    CHECK(get_h(t, "GET", "/z/", "Accept-Encoding: gzip, br\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-index");
+    CHECK_STR(http_test_header(&res, "content-type"), "text/html; charset=utf-8");
+    CHECK(get_h(t, "GET", "/z/gzonly.txt", "Accept-Encoding: br, gzip\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-only");
+    CHECK(get_h(t, "GET", "/z/gzonly.txt", "Accept-Encoding: br\r\n", &res) == 200);
+    CHECK_STR(res.body, "plain");
+    CHECK(get_h(t, "GET", "/z/orphan.txt", "Accept-Encoding: gzip\r\n", &res) == 404);
+    CHECK(get_h(t, "GET", "/z/dirvar.txt", "Accept-Encoding: br\r\n", &res) == 200);
+    CHECK_STR(res.body, "plain");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    /* the variant asked for by name: just a file, no Content-Encoding */
+    CHECK(get_h(t, "GET", "/z/hello.txt.gz", "Accept-Encoding: gzip\r\n", &res) == 200);
+    CHECK_STR(res.body, "GZ-hello");
+    CHECK(http_test_header(&res, "content-encoding").ptr == NULL);
+    /* no way out of the root through a variant */
+    CHECK(get_h(t, "GET", "/z/../outside.txt", "Accept-Encoding: gzip\r\n", &res) == 404);
+    http_test_stop(t);
+}
+
+/* ---- Hooks that wait (before_async) and route timeouts ---- */
+static char g_order[64];                 /* which hooks ran, in order */
+static int g_waiter_final, g_who_calls, g_user_key = -1;
+static void order_add(char ch) {
+    size_t n = strlen(g_order);
+    if (n + 1 < sizeof g_order) g_order[n] = ch, g_order[n + 1] = 0;
+}
+static http_hook_result hk_sync_a(http_ctx* x) { (void)x; order_add('a'); return HTTP_NEXT; }
+static http_hook_result hk_sync_b(http_ctx* x) { (void)x; order_add('b'); return HTTP_NEXT; }
+static void wait_job(void* arg) { *(long*)arg = 42; }
+
+/* Waits X-Wait-Ms (or for a job with X-Job), then refuses with 401 if X-Deny
+   is there, else passes the user on and lets the request go ahead. */
+struct waiter_task { HTTP_TASK; http_timer tm; http_job job; long v; };
+static int hk_waiter(void* p) {
+    struct waiter_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        order_add('W');
+        if (http_header_get(x, "x-job").ptr) {
+            http_offload(x, &t->job, wait_job, &t->v);
+            cco_await(http_job_done(x, &t->job));
+        } else {
+            long long ms = 0;
+            if (http_header_int(x, "x-wait-ms", &ms) && ms > 0) http_sleep(x, &t->tm, ms);
+        }
+        if (http_header_get(x, "x-deny").ptr) {
+            http_respond(x, 401, "text/plain", "denied", 6);
+            cco_return;
+        }
+        http_local_set(x, g_user_key, (void*)(intptr_t)(t->v ? t->v : 7));
+    cco_finalize:
+        ++g_waiter_final;
+    }
+    return cco_DONE;
+}
+/* A mistake: reading the body in a hook. */
+struct body_hook_task { HTTP_TASK; };
+static int hk_reads_body(void* p) {
+    struct body_hook_task* t = p;
+    cco_async (t) {
+        cco_await(http_body_ready(t->x));
+    }
+    return cco_DONE;
+}
+static const http_hooks hs_a = {.before = hk_sync_a};
+static const http_hooks hs_b = {.before = hk_sync_b};
+static const http_hooks hs_waiter = {.before_async = hk_waiter, .before_task_size = sizeof(struct waiter_task)};
+static const http_hooks hs_body = {.before_async = hk_reads_body, .before_task_size = sizeof(struct body_hook_task)};
+static const http_hooks* const wait_hooks[] = {&hs_a, &hs_waiter, &hs_b, NULL};
+static const http_hooks* const body_hooks[] = {&hs_body, NULL};
+
+static void h_who(http_ctx* x) {
+    ++g_who_calls;
+    http_respondf(x, 200, "text/plain", "user=%ld", (long)(intptr_t)http_local_get(x, g_user_key));
+}
+static void h_upload(http_ctx* x) {
+    http_str b = http_body(x);
+    http_respond(x, 200, "text/plain", b.ptr, b.len);
+}
+static const http_route timed_group[] = {
+    {"GET", "/later", .stream = s_later, .task_size = sizeof(struct later_task)},        /* the group's 200 ms */
+    {"GET", "/own", .stream = s_later, .task_size = sizeof(struct later_task), .timeout_ms = 2000},
+    {0},
+};
+static const http_route wait_routes[] = {
+    {"GET",  "/w",        .handle = h_who, .hooks = wait_hooks},
+    {"POST", "/upload",   .handle = h_upload, .hooks = wait_hooks},
+    {"GET",  "/t",        .handle = h_who, .hooks = wait_hooks, .timeout_ms = 100},
+    {"GET",  "/body",     .handle = h_who, .hooks = body_hooks},
+    {"GET",  "/slow",     .stream = s_later, .task_size = sizeof(struct later_task), .timeout_ms = 300},
+    {"GET",  "/fast",     .stream = s_later, .task_size = sizeof(struct later_task), .timeout_ms = 1500},
+    {.pattern = "/g/",    .group = timed_group, .timeout_ms = 200},
+    {0},
+};
+
+static void test_waiting_hooks(void) {
+    if (g_user_key < 0) g_user_key = http_local_key();
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    http_test* t = http_test_start(&cfg, wait_routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+
+    /* no wait: the hooks run in order, the value reaches the handler */
+    g_order[0] = 0;
+    CHECK(http_test_request(t, "GET", "/w", NULL, NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "user=7");
+    CHECK(strcmp(g_order, "aWb") == 0);
+    /* a job */
+    CHECK(http_test_request(t, "GET", "/w", "X-Job: 1\r\n", NULL, 0, &res) == 200);
+    CHECK_STR(res.body, "user=42");
+
+    /* waiting on a timer: nothing until the clock moves, and `b` only after it */
+    http_test_conn* c = http_test_connect(t, NULL);
+    g_order[0] = 0;
+    http_test_send_request(c, "GET", "/w", "X-Wait-Ms: 500\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    CHECK(strcmp(g_order, "aW") == 0);
+    http_test_advance(t, 499);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 1);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 200);
+    CHECK_STR(res.body, "user=7");
+    CHECK(strcmp(g_order, "aWb") == 0);
+    /* refusing after the wait: the handler and the later hooks don't run */
+    int calls = g_who_calls;
+    g_order[0] = 0;
+    http_test_send_request(c, "GET", "/w", "X-Wait-Ms: 100\r\nX-Deny: 1\r\n", NULL, 0);
+    http_test_advance(t, 100);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 401);
+    CHECK_STR(res.body, "denied");
+    CHECK(g_who_calls == calls && strcmp(g_order, "aW") == 0);
+    /* the connection is still usable */
+    CHECK(http_test_request(t, "GET", "/w", NULL, NULL, 0, &res) == 200);
+
+    /* the client leaves while the hook waits: it is stopped (finalize runs) */
+    int finals = g_waiter_final;
+    calls = g_who_calls;
+    http_test_conn* gone = http_test_connect(t, NULL);
+    http_test_send_request(gone, "GET", "/w", "X-Wait-Ms: 10000\r\n", NULL, 0);
+    http_test_close(gone);
+    http_test_advance(t, 10);
+    CHECK(g_waiter_final == finals + 1);
+    http_test_advance(t, 10000);
+    CHECK(g_waiter_final == finals + 1 && g_who_calls == calls);
+
+    /* Expect: 100-continue only once the hook agreed */
+    http_test_conn* up = http_test_connect(t, NULL);
+    static const char up_head[] = "POST /upload HTTP/1.1\r\nHost: t\r\nX-Wait-Ms: 100\r\n"
+                                  "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+    http_test_send(up, up_head, sizeof up_head - 1);
+    CHECK(http_test_received(up).len == 0);
+    http_test_advance(t, 100);
+    CHECK(str_has(http_test_received(up), "100 Continue"));
+    http_test_send(up, "hello", 5);
+    CHECK(http_test_next(up, &res) == 1);
+    CHECK(res.status == 200);
+    CHECK_STR(res.body, "hello");
+    http_test_conn* no = http_test_connect(t, NULL);
+    static const char no_head[] = "POST /upload HTTP/1.1\r\nHost: t\r\nX-Wait-Ms: 100\r\nX-Deny: 1\r\n"
+                                  "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n";
+    http_test_send(no, no_head, sizeof no_head - 1);
+    http_test_advance(t, 100);
+    CHECK(http_test_next(no, &res) == 1);
+    CHECK(res.status == 401);
+    CHECK(!str_has(http_test_received(no), "100 Continue"));
+
+    /* a hook that reads the body: 500 */
+    CHECK(http_test_request(t, "GET", "/body", NULL, NULL, 0, &res) == 500);
+
+    /* the route's timeout while a hook waits: 503, the hook stopped */
+    finals = g_waiter_final;
+    calls = g_who_calls;
+    http_test_conn* to = http_test_connect(t, NULL);
+    http_test_send_request(to, "GET", "/t", "X-Wait-Ms: 1000\r\n", NULL, 0);
+    http_test_advance(t, 99);
+    CHECK(http_test_next(to, &res) == 0);
+    http_test_advance(t, 1);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 503);
+    CHECK(str_has(res.body, "took too long"));
+    CHECK(g_waiter_final == finals + 1 && g_who_calls == calls);
+    /* ... and in time */
+    http_test_send_request(to, "GET", "/t", "X-Wait-Ms: 50\r\n", NULL, 0);
+    http_test_advance(t, 50);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 200);
+
+    /* the route's timeout on a streaming handler (sleeping 1000 ms) */
+    http_test_send_request(to, "GET", "/slow", NULL, NULL, 0);
+    http_test_advance(t, 300);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 503);
+    http_test_send_request(to, "GET", "/fast", NULL, NULL, 0);
+    http_test_advance(t, 1000);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 200);
+    /* a group's, and a route in it with its own */
+    http_test_send_request(to, "GET", "/g/later", NULL, NULL, 0);
+    http_test_advance(t, 200);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 503);
+    http_test_send_request(to, "GET", "/g/own", NULL, NULL, 0);
+    http_test_advance(t, 200);
+    CHECK(http_test_next(to, &res) == 0);
+    http_test_advance(t, 800);
+    CHECK(http_test_next(to, &res) == 1);
+    CHECK(res.status == 200);
+    /* counted */
+    static char m[256 * 1024];
+    size_t ml = http_metrics_write(m, sizeof m);
+    CHECK(ml < sizeof m && strstr(m, "cerveur_limit_events_total{event=\"route_timeout\"} 3\n"));
+    http_test_stop(t);
+
+    /* checked at startup: a waiting hook without its task size, a negative timeout */
+    static const http_hooks no_size = {.before_async = hk_waiter};
+    static const http_hooks* const no_size_list[] = {&no_size, NULL};
+    static const http_route bad1[] = {{"GET", "/", .handle = h_who, .hooks = no_size_list}, {0}};
+    static const http_route bad2[] = {{"GET", "/", .handle = h_who, .timeout_ms = -1}, {0}};
+    CHECK(http_test_start(&cfg, bad1) == NULL);
+    CHECK(http_test_start(&cfg, bad2) == NULL);
+}
+
+/* ---- multipart/form-data uploads ---- */
+static char g_mp_file[400000];            /* the data of the last part with a filename */
+static size_t g_mp_file_len;
+static int g_mp_final;
+/* Answers one line per part: "name=data" for fields, "name(filename,type)=length"
+   for files; the error's status and text on an error. */
+struct mp_task { HTTP_TASK; http_multipart* m; http_str d; int ev; bool file; char out[2048]; size_t on; };
+static void mp_out(struct mp_task* t, const char* s, size_t n) {
+    if (t->on + n < sizeof t->out) memcpy(t->out + t->on, s, n), t->on += n;
+}
+static int s_mp(void* p) {
+    struct mp_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        t->m = http_multipart_begin(x, http_route_data(x));
+        if (!t->m) { http_respond(x, 400, "text/plain", "not multipart", 13); cco_return; }
+        for (;;) {
+            cco_await(http_multipart_ready(x, t->m));
+            t->ev = http_multipart_next(t->m, &t->d);
+            if (t->ev == HTTP_MP_PART) {
+                if (t->on) mp_out(t, "\n", 1);
+                http_str n = http_multipart_name(t->m), f = http_multipart_filename(t->m);
+                mp_out(t, n.ptr, n.len);
+                t->file = f.ptr != NULL;
+                if (t->file) {
+                    http_str ct = http_multipart_content_type(t->m);
+                    mp_out(t, "(", 1);
+                    mp_out(t, f.ptr, f.len);
+                    mp_out(t, ",", 1);
+                    mp_out(t, ct.ptr ? ct.ptr : "-", ct.ptr ? ct.len : 1);
+                    mp_out(t, ")", 1);
+                    g_mp_file_len = 0;
+                }
+                mp_out(t, "=", 1);
+            } else if (t->ev == HTTP_MP_DATA) {
+                if (t->file) {
+                    if (g_mp_file_len + t->d.len <= sizeof g_mp_file)
+                        memcpy(g_mp_file + g_mp_file_len, t->d.ptr, t->d.len);
+                    g_mp_file_len += t->d.len;
+                } else {
+                    mp_out(t, t->d.ptr, t->d.len);
+                }
+            } else {
+                break;
+            }
+        }
+        if (t->ev == HTTP_MP_ERROR) {
+            http_respondf(x, http_multipart_status(t->m), "text/plain", "%s", http_multipart_error(t->m));
+        } else {
+            if (t->file) {
+                char n[32];
+                int k = snprintf(n, sizeof n, "%lu", (unsigned long)g_mp_file_len);
+                mp_out(t, n, (size_t)k);
+            }
+            http_respond(x, 200, "text/plain", t->out, t->on);
+        }
+    cco_finalize:
+        ++g_mp_final;
+    }
+    return cco_DONE;
+}
+static void h_mp_field(http_ctx* x) {
+    char a[16], b[16];
+    bool ha = http_multipart_field(x, "a", a, sizeof a), hb = http_multipart_field(x, "b", b, sizeof b);
+    http_respondf(x, 200, "text/plain", "%s|%s", ha ? a : "(none)", hb ? b : "(none)");
+}
+static const http_multipart_options g_mp_small = {.max_parts = 2, .max_header_size = 100, .max_body = 2000};
+
+static size_t mp_body(char* buf, size_t cap, const char* parts) {   /* parts: already formatted */
+    return (size_t)snprintf(buf, cap, "%s", parts);
+}
+
+static void test_multipart(void) {
+    static const http_route mp_routes[] = {
+        {"POST", "/up",    .stream = s_mp, .task_size = sizeof(struct mp_task)},
+        {"POST", "/small", .stream = s_mp, .task_size = sizeof(struct mp_task), .data = (void*)&g_mp_small},
+        {"POST", "/field", .handle = h_mp_field},
+        {0},
+    };
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    http_test* t = http_test_start(&cfg, mp_routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+    static const char ct[] = "Content-Type: multipart/form-data; boundary=XyZ\r\n";
+    static const char form[] =
+        "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n"
+        "--XyZ\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nline1\r\nline2\r\n--Xy\r\n"
+        "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+        "file data\r\n--XyZ--\r\nignored epilogue";
+    static const char want[] = "a=hello\nb=line1\r\nline2\r\n--Xy\nf(x.txt,text/plain)=9";
+
+    /* whole */
+    CHECK(http_test_request(t, "POST", "/up", ct, form, sizeof form - 1, &res) == 200);
+    CHECK_STR(res.body, want);
+    CHECK(g_mp_file_len == 9 && memcmp(g_mp_file, "file data", 9) == 0);
+    /* chunked, a few bytes at a time */
+    for (size_t step = 1; step <= 3; ++step) {
+        http_test_conn* c = http_test_connect(t, NULL);
+        static const char head[] = "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n"
+                                   "Content-Type: multipart/form-data; boundary=XyZ\r\n\r\n";
+        http_test_send(c, head, sizeof head - 1);
+        for (size_t i = 0; i < sizeof form - 1; i += step) {
+            size_t n = sizeof form - 1 - i < step ? sizeof form - 1 - i : step;
+            char chunk[16];
+            int k = snprintf(chunk, sizeof chunk, "%lx\r\n", (unsigned long)n);
+            http_test_send(c, chunk, (size_t)k);
+            http_test_send(c, form + i, n);
+            http_test_send(c, "\r\n", 2);
+        }
+        http_test_send(c, "0\r\n\r\n", 5);
+        CHECK(http_test_next(c, &res) == 1);
+        CHECK(res.status == 200);
+        CHECK_STR(res.body, want);
+        http_test_close(c);
+    }
+
+    /* a large file full of near-boundaries */
+    static char big[350000];
+    size_t bl = 0;
+    bl += (size_t)snprintf(big + bl, sizeof big - bl, "--XyZ\r\nContent-Disposition: form-data; name=\"up\"; "
+                           "filename=\"../../etc/passwd\"\r\n\r\n");
+    size_t data_at = bl, dl = 300000;
+    for (size_t i = 0; i < dl; ++i) {
+        size_t r = i % 1000;
+        big[bl + i] = r < 7 ? "\r\n--XyY"[r] : r >= 500 && r < 504 ? "\r\n--"[r - 500] : g_big[i % sizeof g_big];
+    }
+    bl += dl;
+    bl += (size_t)snprintf(big + bl, sizeof big - bl, "\r\n--XyZ--\r\n");
+    CHECK(http_test_request(t, "POST", "/up", ct, big, bl, &res) == 200);
+    CHECK_STR(res.body, "up(../../etc/passwd,-)=300000");
+    CHECK(g_mp_file_len == dl && memcmp(g_mp_file, big + data_at, dl) == 0);
+
+    /* errors and limits */
+    static const struct { const char* path; const char* ctype; const char* body; int status; const char* says; } bad[] = {
+        {"/up", "Content-Type: text/plain\r\n", "x", 400, "not multipart"},
+        {"/up", "Content-Type: multipart/form-data\r\n", "x", 400, "not multipart"},
+        {"/up", "Content-Type: multipart/form-data; boundary=\"\"\r\n", "x", 400, "not multipart"},
+        {"/up", "Content-Type: multipart/form-data; boundary=a\rb\r\n", "x", 400, NULL},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nno end", 400, "before the closing boundary"},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: attachment; name=a\r\n\r\nx\r\n--XyZ--", 400, "isn't form-data"},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: form-data\r\n\r\nx\r\n--XyZ--", 400, "no Content-Disposition name"},
+        {"/up", ct, "--XyZ\r\nContent-Type: multipart/mixed; boundary=q\r\nContent-Disposition: form-data; name=a\r\n\r\n"
+                    "--q--\r\n--XyZ--", 400, "itself multipart"},
+        {"/up", ct, "--XyZ\r\n Content-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--", 400, "folded"},
+        {"/up", ct, "--XyZ\r\nContent-Disposition: form-data; name=a\r\nBad Name: 1\r\n\r\nx\r\n--XyZ--", 400, "isn't a token"},
+        {"/up", ct, "--XyZX\r\n\r\n", 400, "after the boundary"},
+        {"/up", ct, "--XyZ\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--XyZ--", 400, "something after"},
+        {"/small", ct, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n--XyZ\r\nContent-Disposition: form-data; "
+                       "name=b\r\n\r\n2\r\n--XyZ\r\nContent-Disposition: form-data; name=c\r\n\r\n3\r\n--XyZ--", 413, "too many parts"},
+        {"/small", ct, "--XyZ\r\nContent-Disposition: form-data; name=a; filename=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\r\n\r\nx\r\n--XyZ--", 400, "too large"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        int st = http_test_request(t, "POST", bad[i].path, bad[i].ctype, bad[i].body, strlen(bad[i].body), &res);
+        bool ok = st == bad[i].status && (!bad[i].says || str_has(res.body, bad[i].says));
+        if (!ok) fprintf(stderr, "  multipart case %d -> %d %.*s\n", (int)i, st, (int)res.body.len, res.body.ptr);
+        CHECK(ok);
+    }
+    /* max_body: 2000 bytes on /small */
+    static char over[3000];
+    size_t ol = (size_t)snprintf(over, sizeof over, "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n");
+    memset(over + ol, 'x', 2500);
+    ol += 2500;
+    ol += (size_t)snprintf(over + ol, sizeof over - ol, "\r\n--XyZ--");
+    CHECK(http_test_request(t, "POST", "/small", ct, over, ol, &res) == 413);
+
+    /* the client stops in the middle: the handler is stopped */
+    int finals = g_mp_final;
+    http_test_conn* c = http_test_connect(t, NULL);
+    static const char part_head[] = "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 1000\r\n"
+                                    "Content-Type: multipart/form-data; boundary=XyZ\r\n\r\n"
+                                    "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nsome";
+    http_test_send(c, part_head, sizeof part_head - 1);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_close(c);
+    http_test_advance(t, 10);
+    CHECK(g_mp_final == finals + 1);
+
+    /* buffered handlers: one field */
+    CHECK(http_test_request(t, "POST", "/field", ct, form, sizeof form - 1, &res) == 200);
+    CHECK_STR(res.body, "hello|(none)");                  /* (b doesn't fit in 16 bytes) */
+    CHECK(http_test_request(t, "POST", "/field", "Content-Type: text/plain\r\n", "a=1", 3, &res) == 200);
+    CHECK_STR(res.body, "(none)|(none)");
+    char small_form[256];
+    size_t sl = mp_body(small_form, sizeof small_form,
+                        "--XyZ\r\nContent-Disposition: form-data; name=b\r\n\r\nshort\r\n"
+                        "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n--XyZ--");
+    CHECK(http_test_request(t, "POST", "/field", ct, small_form, sl, &res) == 200);
+    CHECK_STR(res.body, "|short");                        /* an empty field */
+    http_test_stop(t);
+}
+
+/* ---- the router (the route index, and its fallback) ---- */
+static void h_rt(http_ctx* x) {
+    static const char* const names[] = {"p", "id", "org", "rest", "a0", "a69"};
+    char out[256];
+    size_t n = (size_t)snprintf(out, sizeof out, "%s", (const char*)http_route_data(x));
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        http_str v = http_param(x, names[i]);
+        if (v.ptr) n += (size_t)snprintf(out + n, sizeof out - n, " %s=%.*s", names[i], (int)v.len, v.ptr);
+    }
+    http_respond(x, 200, "text/plain", out, n);
+}
+static void test_router(void) {
+    static const http_route org_routes[] = {
+        {"GET", "/x",      .handle = h_rt, .data = "org-x"},
+        {NULL,  "/*rest",  .handle = h_rt, .data = "org-rest"},
+        {0},
+    };
+    static http_route routes[80];
+    static char pats[70][8];
+    int n = 0;
+    routes[n++] = (http_route){"GET", "/files/*p", .handle = h_rt, .data = "files-rest"};
+    routes[n++] = (http_route){"GET", "/files", .handle = h_rt, .data = "files"};
+    routes[n++] = (http_route){"POST", "/u/:id", .handle = h_rt, .data = "u-post"};
+    routes[n++] = (http_route){"PUT", "/u/:id", .handle = h_rt, .data = "u-put"};
+    routes[n++] = (http_route){.pattern = "/g/:org/", .group = org_routes};
+    routes[n++] = (http_route){"GET", "/", .handle = h_rt, .data = "root"};
+    for (int i = 0; i < 70; ++i) {          /* a one-segment path has the shape of all 70 */
+        snprintf(pats[i], sizeof pats[i], "/:a%d", i);
+        routes[n++] = (http_route){i == 69 ? "DELETE" : "GET", pats[i], .handle = h_rt, .data = "a"};
+    }
+    routes[n] = (http_route){0};
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    http_test* t = http_test_start(&cfg, routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+    static const struct { const char* method; const char* path; int status; const char* body; } cases[] = {
+        {"GET",    "/files",        200, "files"},
+        {"GET",    "/files/",       200, "files-rest p="},
+        {"GET",    "/files/a/b%20", 200, "files-rest p=a/b "},
+        {"GET",    "/filesx",       200, "a a0=filesx"},         /* (one segment: the 70) */
+        {"GET",    "/u/7",          405, NULL},
+        {"POST",   "/u/7",          200, "u-post id=7"},
+        {"PUT",    "/u/%37",        200, "u-put id=7"},
+        {"POST",   "/u/%zz",        200, "u-post id=%zz"},       /* (an invalid escape stays as it is) */
+        {"POST",   "/u/",           404, NULL},                  /* a parameter isn't empty */
+        {"GET",    "/g/acme/x",     200, "org-x org=acme"},
+        {"POST",   "/g/acme/x",     200, "org-rest org=acme rest=x"},
+        {"GET",    "/g/acme/",      200, "org-rest org=acme rest="},
+        {"GET",    "/g/acme",       404, NULL},
+        {"GET",    "/",             200, "root"},
+        {"HEAD",   "/",             200, ""},
+        {"DELETE", "/zzz",          200, "a a69=zzz"},           /* past 64 candidates: the fallback */
+        {"POST",   "/zzz",          405, NULL},
+        {"GET",    "/a/b/c",        404, NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        int st = http_test_request(t, cases[i].method, cases[i].path, NULL, NULL, 0, &res);
+        bool ok = st == cases[i].status && (!cases[i].body || http_str_eq(res.body, cases[i].body));
+        if (!ok) fprintf(stderr, "  router case %d: %s %s -> %d %.*s\n", (int)i, cases[i].method, cases[i].path,
+                         st, (int)res.body.len, res.body.ptr);
+        CHECK(ok);
+    }
+    CHECK(http_test_request(t, "DELETE", "/u/7", NULL, NULL, 0, &res) == 405);
+    CHECK_STR(http_test_header(&res, "allow"), "POST, PUT");
+    CHECK(http_test_request(t, "POST", "/zzz", NULL, NULL, 0, &res) == 405);
+    CHECK_STR(http_test_header(&res, "allow"), "GET, DELETE");
+    http_test_stop(t);
+}
+
+/* ---- buffer sizes: the smallest allowed, and streams that wait (their buffer shrinks) ---- */
+static char g_bulk[30000];
+struct bulk_task { HTTP_TASK; };
+static int s_bulk(void* p) {                    /* one send of HTTP_SEND_MAX bytes */
+    struct bulk_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        memset(g_bulk, 'q', sizeof g_bulk);
+        http_start(x, 200, "text/plain");
+        static char big[HTTP_SEND_MAX];
+        memset(big, 'z', sizeof big);
+        cco_await(http_send(x, big, sizeof big));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+struct sse2_task { HTTP_TASK; http_timer tm; int i; };
+static int s_sse2(void* p) {                    /* an event, a wait, a 20 KB event, a wait, an event */
+    struct sse2_task* t = p;
+    http_ctx* x = t->x;
+    cco_async (t) {
+        http_start(x, 200, "text/event-stream");
+        cco_await(http_send(x, "data: one\n\n", 11));
+        http_sleep(x, &t->tm, 100);
+        cco_await(http_send(x, "data: ", 6));
+        cco_await(http_send(x, g_bulk, 20000));
+        cco_await(http_send(x, "\n\n", 2));
+        http_sleep(x, &t->tm, 100);
+        cco_await(http_sendf(x, "data: %s\n\n", "three"));
+        http_end(x);
+    }
+    return cco_DONE;
+}
+static void test_buffers(void) {
+    static const http_route routes[] = {
+        {"GET", "/h",    .handle = h_hello},
+        {"GET", "/bulk", .stream = s_bulk, .task_size = sizeof(struct bulk_task)},
+        {"GET", "/sse",  .stream = s_sse2, .task_size = sizeof(struct sse2_task)},
+        {"GET", "/ws",   .websocket = ws_echo, .task_size = sizeof(struct wsecho_task)},
+        {0},
+    };
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.in_buffer_size = 4096;
+    cfg.out_buffer_size = 8192;
+    cfg.header_buffer_size = 2048;
+    http_test* t = http_test_start(&cfg, routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    http_test_response res;
+    CHECK(http_test_request(t, "GET", "/h", NULL, NULL, 0, &res) == 200);
+    char hdr[3100];
+    snprintf(hdr, sizeof hdr, "X-Long: %02990d\r\n", 7);
+    CHECK(http_test_request(t, "GET", "/h", hdr, NULL, 0, &res) == 431);     /* past 2 KB */
+    CHECK(http_test_request(t, "GET", "/bulk", NULL, NULL, 0, &res) == 200);
+    CHECK(res.body.len == HTTP_SEND_MAX && res.body.ptr[0] == 'z' && res.body.ptr[HTTP_SEND_MAX - 1] == 'z');
+
+    http_test_conn* c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/sse", NULL, NULL, 0);
+    CHECK(http_test_next(c, &res) == 0);
+    http_test_advance(t, 150);
+    http_test_advance(t, 150);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.status == 200 && res.body.len == 11 + 6 + 20000 + 2 + 13);
+    CHECK(res.body.len > 20000 && memcmp(res.body.ptr + 17, g_bulk, 20000) == 0);
+    CHECK(res.body.len > 13 && memcmp(res.body.ptr + res.body.len - 13, "data: three\n\n", 13) == 0);
+    http_test_close(c);
+
+    c = http_test_connect(t, NULL);
+    http_test_send_request(c, "GET", "/ws", "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 1 && res.status == 101);
+    ws_message m;
+    static const size_t sizes[] = {5, 3000, 10000, 70000, 7};
+    static char msg[70000];
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        memset(msg, 'a' + (int)i, sizes[i]);
+        http_test_ws_send(c, 2, msg, sizes[i]);
+        CHECK(http_test_ws_recv(c, &m) == 1);
+        CHECK(m.opcode == 2 && m.len == sizes[i] && m.data[0] == 'a' + (int)i && m.data[m.len - 1] == 'a' + (int)i);
+        http_test_advance(t, 10);                   /* (it waits: the buffer shrinks) */
+    }
+    http_test_close(c);
+    http_test_stop(t);
+
+    /* out of range */
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.out_buffer_size = 4096;
+    CHECK(http_test_start(&cfg, routes) == NULL);
+}
+
+/* ---- trace context (W3C traceparent) ---- */
+static void h_trace(http_ctx* x) {
+    http_respondf(x, 200, "text/plain", "%s %s %s", http_trace_id(x), http_span_id(x), http_request_id(x));
+}
+static bool hex_only(const char* s, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+    return s[n] == ' ' || s[n] == 0;
+}
+static void test_trace(void) {
+    static const http_hooks reqid = HTTP_REQUEST_ID_TRACE_HOOKS;
+    static const http_hooks* const hooks[] = {&reqid, NULL};
+    static const http_route routes[] = {
+        {"GET", "/t", .handle = h_trace, .hooks = hooks},
+        {"GET", "/plain", .handle = h_hello},
+        {0},
+    };
+    http_server_config cfg;
+    http_config_init(&cfg);
+    cfg.error_log = "off";
+    cfg.trust_proxy = "10.0.0.0/8";
+    http_test* t = http_test_start(&cfg, routes);
+    CHECK(t != NULL);
+    if (!t) return;
+    static const char tid[] = "4bf92f3577b34da6a3ce929d0e0e4736", pid[] = "00f067aa0ba902b7";
+    static const struct { const char* value; bool kept; } cases[] = {
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", true},
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", true},
+        {"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-later-fields", true},   /* a later version */
+        {"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", true},
+        {"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x", false},
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-", false},              /* 00: exactly 55 */
+        {"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", false},
+        {"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", false},               /* uppercase */
+        {"00-00000000000000000000000000000000-00f067aa0ba902b7-01", false},
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", false},
+        {"00-4bf92f3577b34da6a3ce929d0e0e473-600f067aa0ba902b7-01", false},              /* a '-' moved */
+        {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g", false},
+        {"0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", false},
+        {"00_4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7_01", false},
+        {"", false},
+    };
+    http_test_response res;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        http_test_conn* c = http_test_connect(t, "10.1.2.3");
+        char hdr[200];
+        snprintf(hdr, sizeof hdr, "traceparent: %s\r\n", cases[i].value);
+        http_test_send_request(c, "GET", "/t", hdr, NULL, 0);
+        CHECK(http_test_next(c, &res) == 1);
+        const char* b = res.body.ptr;
+        bool ok = res.status == 200 && res.body.len == 32 + 1 + 16 + 1 + 32 && hex_only(b, 32) && hex_only(b + 33, 16)
+                  && (memcmp(b, tid, 32) == 0) == cases[i].kept && memcmp(b + 33, pid, 16) != 0
+                  && memcmp(b + 50, b, 32) == 0
+                  && http_str_eq(http_test_header(&res, "x-request-id"), "") == false
+                  && memcmp(http_test_header(&res, "x-request-id").ptr, b, 32) == 0;
+        if (!ok) fprintf(stderr, "  trace case %d: %s -> %.*s\n", (int)i, cases[i].value, (int)res.body.len, b);
+        CHECK(ok);
+        http_test_close(c);
+    }
+    /* not from a trusted proxy: ignored */
+    http_test_conn* c = http_test_connect(t, "192.0.2.7");
+    http_test_send_request(c, "GET", "/t", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+                           NULL, 0);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.body.len > 32 && memcmp(res.body.ptr, tid, 32) != 0 && hex_only(res.body.ptr, 32));
+    http_test_close(c);
+    /* two traceparent headers: neither */
+    c = http_test_connect(t, "10.1.2.3");
+    http_test_send_request(c, "GET", "/t", "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"
+                           "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n", NULL, 0);
+    CHECK(http_test_next(c, &res) == 1);
+    CHECK(res.body.len > 32 && memcmp(res.body.ptr, tid, 32) != 0);
+    http_test_close(c);
+    /* two requests without one: two traces */
+    char first[33];
+    CHECK(http_test_request(t, "GET", "/t", NULL, NULL, 0, &res) == 200 && res.body.len > 32);
+    memcpy(first, res.body.ptr, 32);
+    CHECK(http_test_request(t, "GET", "/t", NULL, NULL, 0, &res) == 200 && res.body.len > 32);
+    CHECK(memcmp(first, res.body.ptr, 32) != 0);
+    /* a route without the hook: no X-Request-Id */
+    CHECK(http_test_request(t, "GET", "/plain", NULL, NULL, 0, &res) == 200);
+    CHECK(http_test_header(&res, "x-request-id").ptr == NULL);
     http_test_stop(t);
 }
 
@@ -1178,6 +1978,10 @@ static void test_client(void) {
     snprintf(host, sizeof host, "Host: 127.0.0.1:%d\r\n", g_up_port);
     const char* last = up_last();
     CHECK(strstr(last, "GET /hello HTTP/1.1\r\n") == last && strstr(last, host));
+    {   /* traceparent: 00-<32 hex>-<16 hex>-<2 hex> */
+        const char* tp = strstr(last, "traceparent: 00-");
+        CHECK(tp && strlen(tp) > 71 && tp[48] == '-' && tp[65] == '-' && !strncmp(tp + 66, "00\r\n", 4));
+    }
     /* the same connection again, from the pool */
     CHECK(client_run(t, (http_client_options){0}, "/hello?a=1") == 200);
     CHECK(!strcmp(g_clr.xtest, "req2"));
@@ -1258,7 +2062,8 @@ int main(void) {
         {"basics", test_basics}, {"streaming", test_streaming}, {"clock", test_clock},
         {"connections", test_connections}, {"websocket", test_websocket}, {"pubsub", test_pubsub},
         {"metrics", test_metrics}, {"helpers", test_helpers}, {"send_more", test_send_more},
-        {"static", test_static}, {"reload", test_reload},
+        {"static", test_static}, {"precompressed", test_static_precompressed}, {"reload", test_reload},
+        {"waiting_hooks", test_waiting_hooks}, {"multipart", test_multipart}, {"router", test_router}, {"buffers", test_buffers}, {"trace", test_trace},
         {"client", test_client},
 #ifdef HTTP_DEBUG
         {"debug", test_debug},

@@ -6,10 +6,10 @@ cerveur is before 1.0: only the latest minor release gets security fixes.
 
 | Version | Security fixes |
 |---|---|
-| 0.4.x | yes |
-| 0.3.x and older | no: upgrade to 0.4 |
+| 0.5.x | yes |
+| 0.4.x and older | no: upgrade to 0.5 |
 
-A fix is released as a new patch version (0.4.1, 0.4.2, ...) with a GitHub
+A fix is released as a new patch version (0.5.1, 0.5.2, ...) with a GitHub
 security advisory that says which versions are affected and what changed.
 
 ## Reporting a vulnerability

@@ -12,7 +12,7 @@
 static http_ctx* parser_ctx(llhttp_t* p) { return ((struct conn*)p->data)->x; }
 
 static int arena_append(http_ctx* x, const char* at, size_t n) {
-    if (x->arena_len + n > HDR_ARENA) { x->err = 431; return -1; }
+    if (x->arena_len + n > g_hdr_cap) { x->err = 431; return -1; }
     memcpy(x->arena + x->arena_len, at, n);
     x->arena_len += (int)n;
     return 0;
@@ -184,13 +184,14 @@ static int feed(struct conn* c) {
     return 0;
 }
 
-/* The input buffer starts as the 16 KiB one inside the connection. A read that
+/* The input buffer starts as the one inside the connection (16 KiB by default). A read that
    fills it completely means more is waiting (a large body, a busy WebSocket),
    so it grows to IN_BIG_CAP: each recv() then moves 4x as much, and streaming
    handlers are resumed 4x less often, which matters most on Windows where each
    socket call costs more. It shrinks back once the connection sits idle
    between requests (in_shrink), so idle keep-alive connections stay small. */
 static void in_grow(struct conn* c) {
+    if (g_in_cap >= IN_BIG_CAP) return;         /* (already as large) */
     char* big = malloc(IN_BIG_CAP);
     if (!big) return;                           /* keep working with the small one */
     memcpy(big, c->in, (size_t)c->in_len);
@@ -199,11 +200,11 @@ static void in_grow(struct conn* c) {
 }
 
 static void in_shrink(struct conn* c) {
-    if (c->in == c->in_small || c->in_len - c->in_off > IN_CAP || in_busy(c)) return;
+    if (c->in == c->in_small || c->in_len - c->in_off > g_in_cap || in_busy(c)) return;
     memcpy(c->in_small, c->in + c->in_off, (size_t)(c->in_len - c->in_off));
     free(c->in);
     c->in = c->in_small;
-    c->in_cap = IN_CAP;
+    c->in_cap = g_in_cap;
     c->in_len -= c->in_off;
     c->in_off = 0;
 }
@@ -657,14 +658,43 @@ static void out_compact(http_ctx* x) {
    OUT_BIG_CAP for the rest of the request, so that bulk output goes out in
    fewer, larger writes (an echo of 64 KB took 4 writes with 32 KB, 2 with
    128 KB). Not while the kernel may still be reading the buffer (Windows). */
-static bool out_grow(http_ctx* x) {
-    if (x->out_cap != OUT_CAP || out_busy(x->c)) return false;
-    char* big = malloc(OUT_BIG_CAP);
-    if (!big) return false;
-    memcpy(big, x->out, (size_t)x->out_len);   /* offsets (out_off, open_chunk) stay valid */
-    x->out = big;
-    x->out_cap = OUT_BIG_CAP;
+static bool out_resize(http_ctx* x, int cap) {
+    if (out_busy(x->c)) return false;
+    char* b = malloc((size_t)cap);
+    if (!b) return false;
+    memcpy(b, x->out, (size_t)x->out_len);     /* offsets (out_off, open_chunk) stay valid */
+    free(x->out);
+    x->out = b;
+    x->out_cap = cap;
     return true;
+}
+/* (Also: room for `need` bytes that can't fit at all, as a stream's small
+   buffer or a small out_buffer_size may not: the usual size if that's
+   enough, else OUT_BIG_CAP.) */
+static bool out_grow(http_ctx* x, size_t need) {
+    int cap = x->out_cap < g_out_cap && need <= (size_t)g_out_cap ? g_out_cap : OUT_BIG_CAP;
+    return cap > x->out_cap && out_resize(x, cap);
+}
+
+/* Room for `need` more bytes once what's queued is out: false means wait
+   for a flush. Grows the buffer if they could never fit, or (bulk) if a
+   large send finds output still queued. */
+static bool out_make_room(http_ctx* x, size_t need, size_t len) {
+    if (need > (size_t)x->out_cap) return out_grow(x, need);  /* (even an empty buffer is too small) */
+    return len >= 4096 && x->out_len > x->out_off && out_grow(x, 0);
+}
+
+/* A WebSocket or event stream waiting with nothing to send: keep a small
+   response buffer meanwhile (the usual one is freed; it grows back to send). */
+static void out_stream_shrink(http_ctx* x) {
+    if (x->out_cap <= STREAM_OUT_CAP || x->out_off != x->out_len || x->ext_off != x->ext_len
+        || x->open_chunk >= 0 || !(x->ws || x->sse))
+        return;
+    /* Only a buffer that held more than the small one would: the pages of a
+       buffer never written past its start aren't resident anyway. */
+    if (x->out_cap == g_out_cap && x->out_peak <= STREAM_OUT_CAP) return;
+    x->out_off = x->out_len = 0;
+    if (out_resize(x, STREAM_OUT_CAP)) x->out_peak = 0;
 }
 
 static void set_header_n(http_ctx* x, const char* name, size_t nl, const char* value, size_t vl) {
@@ -896,8 +926,7 @@ bool http_send(http_ctx* x, const void* data, size_t len) {
     size_t need = len;
     if (x->chunked_out) need += (x->open_chunk < 0 ? 10 : 0) + 2 + 5;  /* size, CRLF, room for end */
     if (need > (size_t)(x->out_cap - x->out_len)) out_compact(x);
-    if (need > (size_t)(x->out_cap - x->out_len)
-        && !(len >= 4096 && x->out_len > x->out_off && out_grow(x))) {    /* bulk: grow */
+    if (need > (size_t)(x->out_cap - x->out_len) && !out_make_room(x, need, len)) {
         x->want_write = true;
         return false;
     }
@@ -960,8 +989,7 @@ static char* out_room(http_ctx* x, size_t min, size_t* room) {
     bool open = x->chunked_out && x->open_chunk < 0;
     size_t frame = x->chunked_out ? (open ? 10 : 0) + 2 + 5 : 0;
     if ((size_t)(x->out_cap - x->out_len) < frame + min) out_compact(x);
-    if ((size_t)(x->out_cap - x->out_len) < frame + min
-        && !(min >= 4096 && x->out_len > x->out_off && out_grow(x))) {
+    if ((size_t)(x->out_cap - x->out_len) < frame + min && !out_make_room(x, frame + min, min)) {
         *room = 0;
         return NULL;
     }
@@ -1081,6 +1109,7 @@ static int flush(struct conn* c) {
         if (c->wr.state == IO_PENDING) return 0;
         if (c->wr.state == IO_DONE && wr_take(c) < 0) return -1;
         close_chunk(x);
+        if (x->out_len > x->out_peak) x->out_peak = x->out_len;
         size_t a = (size_t)(x->out_len - x->out_off), b = x->ext_len - x->ext_off;
         if (a + b == 0) break;
         if (a > SEND_STEP) a = SEND_STEP;
@@ -1148,6 +1177,7 @@ static int flush(struct conn* c) {
     http_ctx* x = c->x;
     if (!x) return 1;
     close_chunk(x);
+    if (x->out_len > x->out_peak) x->out_peak = x->out_len;
     size_t off = (size_t)x->out_off;
     int r = send_from(c, x->out, (size_t)x->out_len, &off);
     x->out_off = (int)off;
@@ -1176,7 +1206,8 @@ static void respond_error(http_ctx* x) {
     case 405: msg = "method not allowed\n"; break;
     case 408: msg = "request timeout: the request body came in too slowly\n"; break;
     case 429: msg = "too many requests\n"; break;
-    case 503: msg = "service unavailable: too many uploads in progress, try again\n"; break;
+    case 503: msg = x->route_timeout ? "service unavailable: the request took too long, try again\n"
+                                     : "service unavailable: too many uploads in progress, try again\n"; break;
     case 413: msg = "request body too large\n"; break;
     case 431: msg = "request headers too large\n"; break;
     case 426: msg = "this endpoint requires a WebSocket upgrade\n"; break;
@@ -1221,7 +1252,7 @@ static bool match_pattern(http_ctx* x, const char* pat, size_t off, bool prefix,
             else while (p < pend && *p != '/') ++p;
             if (!rest && p == seg) goto fail;   /* ":param" must not be empty */
             if (x->nparams == MAX_PARAMS) goto fail;
-            int cap = HDR_ARENA - x->arena_len;
+            int cap = g_hdr_cap - x->arena_len;
             int n = url_decode((http_str){seg, (size_t)(p - seg)}, x->arena + x->arena_len,
                                (size_t)cap, false);
             if (n < 0) goto fail;
@@ -1262,6 +1293,21 @@ struct route_search {
     int path_depth;
 };
 
+/* A method for the Allow header of a 405, once. */
+static void allow_add(struct route_search* s, const char* method) {
+    if (!method) return;
+    size_t m = strlen(method);
+    for (const char* p = s->allow; *p; ) {      /* "GET, POST": already there? */
+        const char* e = strchr(p, ',');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len == m && memcmp(p, method, m) == 0) return;
+        p = e ? e + 2 : p + len;
+    }
+    if (s->alen + m + 3 < sizeof s->allow)
+        s->alen += (size_t)snprintf(s->allow + s->alen, sizeof s->allow - s->alen, "%s%s",
+                                    s->alen ? ", " : "", method);
+}
+
 /* Search a route table (and the groups in it) for the request, matching from
    path offset `off`. The groups it went through are x->chain[0 .. depth). */
 static const http_route* find_route(http_ctx* x, const http_route* table, size_t off, int depth,
@@ -1288,9 +1334,326 @@ static const http_route* find_route(http_ctx* x, const http_route* table, size_t
             s->path_depth = depth;
             memcpy(s->path_chain, x->chain, (size_t)depth * sizeof x->chain[0]);
         }
-        if (rt->method && s->alen + strlen(rt->method) + 3 < sizeof s->allow)
-            s->alen += (size_t)snprintf(s->allow + s->alen, sizeof s->allow - s->alen, "%s%s",
-                                        s->alen ? ", " : "", rt->method);
+        allow_add(s, rt->method);
+        x->nparams = param_mark;
+        x->arena_len = arena_mark;
+    }
+    return NULL;
+}
+
+/* The route index: a tree on path segments, built at startup, so that
+   finding a route doesn't cost more with more routes. Every route (groups
+   flattened in table order: an entry's index is its place in that order) is
+   put in the tree by the segments of its whole pattern, its groups' prefixes
+   included. A literal segment is an edge labelled with its text, ":name" is
+   the node's one parameter edge (any non-empty segment), and "*name" puts the
+   route in the node's wildcard list (the rest of the path, if a segment is
+   left, even an empty one). A request walks the tree once to collect the
+   routes whose shape its path has, then checks those in table order exactly
+   as find_route() does: groups, parameters (decoded by match_pattern), the
+   method, Allow. So the result is the same; fuzz_router compares the two.
+   find_route() is still used when a path has the shape of more than
+   RT_CAND_MAX routes, or if the index couldn't be built (out of memory). */
+#define RT_CAND_MAX 64
+
+struct rt_entry {
+    const http_route* rt;
+    const http_route* chain[MAX_GROUP_DEPTH];
+    int depth;
+    bool literal;               /* no parameter anywhere: the tree's match is the match */
+};
+struct rt_edge { const char* s; size_t len; int child; unsigned char c0; /* s[0], or 0 */ };
+struct rt_list { int* v; int n, cap; };
+struct rt_node {
+    struct rt_edge* lit;        /* sorted by (length, bytes), for a binary search */
+    int nlit, caplit;
+    int param;                  /* the ":name" child, or -1 */
+    struct rt_list term;        /* routes that end here */
+    struct rt_list wild;        /* "*name" routes whose rest starts here */
+};
+static struct rt_entry* g_rt;
+static int g_nrt, g_caprt;
+static struct rt_node* g_rtn;
+static int g_nrtn, g_caprtn;
+static bool g_rt_ready;
+struct rt_lit { const char* s; size_t len; int entry; };
+static struct rt_lit* g_rtl;
+static size_t g_rtl_mask;       /* (size - 1; size a power of two) */
+static size_t g_rtl_maxlen;
+
+static void rt_index_free(void) {
+    for (int i = 0; i < g_nrtn; ++i) {
+        free(g_rtn[i].lit);
+        free(g_rtn[i].term.v);
+        free(g_rtn[i].wild.v);
+    }
+    free(g_rtn);
+    free(g_rt);
+    if (g_rtl)
+        for (size_t i = 0; i <= g_rtl_mask; ++i) free((void*)g_rtl[i].s);
+    free(g_rtl);
+    g_rtl = NULL, g_rtl_mask = 0, g_rtl_maxlen = 0;
+    g_rtn = NULL, g_rt = NULL;
+    g_nrtn = g_caprtn = g_nrt = g_caprt = 0;
+    g_rt_ready = false;
+}
+
+static bool rt_grow(void** v, int* cap, int need, size_t elem) {
+    if (need <= *cap) return true;
+    int c = *cap ? *cap * 2 : 4;
+    while (c < need) c *= 2;
+    void* p = realloc(*v, (size_t)c * elem);
+    if (!p) return false;
+    *v = p, *cap = c;
+    return true;
+}
+
+static int rt_node_new(void) {
+    if (!rt_grow((void**)&g_rtn, &g_caprtn, g_nrtn + 1, sizeof *g_rtn)) return -1;
+    memset(&g_rtn[g_nrtn], 0, sizeof *g_rtn);
+    g_rtn[g_nrtn].param = -1;
+    return g_nrtn++;
+}
+
+static bool rt_list_add(struct rt_list* l, int v) {
+    if (!rt_grow((void**)&l->v, &l->cap, l->n + 1, sizeof *l->v)) return false;
+    l->v[l->n++] = v;
+    return true;
+}
+
+/* Down from node n by the segments of [s, end) ("/a/:b": "a", then a
+   parameter), adding what's missing; the text is empty or starts with '/'.
+   A "*name" segment ends it: *wild is set, and the node it starts at is
+   returned. -1: out of memory. */
+static int rt_descend(int n, const char* s, const char* end, bool* wild) {
+    while (s < end) {                           /* *s == '/' */
+        const char* seg = s + 1;
+        const char* e = seg;
+        while (e < end && *e != '/') ++e;
+        size_t len = (size_t)(e - seg);
+        s = e;
+        if (len && *seg == '*') { *wild = true; return n; }
+        if (len && *seg == ':') {
+            if (g_rtn[n].param < 0) {
+                int c = rt_node_new();
+                if (c < 0) return -1;
+                g_rtn[n].param = c;
+            }
+            n = g_rtn[n].param;
+            continue;
+        }
+        int next = -1;
+        for (int i = 0; i < g_rtn[n].nlit; ++i)
+            if (g_rtn[n].lit[i].len == len && memcmp(g_rtn[n].lit[i].s, seg, len) == 0) {
+                next = g_rtn[n].lit[i].child;
+                break;
+            }
+        if (next < 0) {
+            if ((next = rt_node_new()) < 0) return -1;
+            if (!rt_grow((void**)&g_rtn[n].lit, &g_rtn[n].caplit, g_rtn[n].nlit + 1, sizeof(struct rt_edge)))
+                return -1;
+            g_rtn[n].lit[g_rtn[n].nlit++] = (struct rt_edge){seg, len, next, len ? (unsigned char)*seg : 0};
+        }
+        n = next;
+    }
+    return n;
+}
+
+static bool rt_add(const http_route* table, const http_route** chain, int depth) {
+    for (const http_route* rt = table; rt->pattern; ++rt) {
+        if (rt->group) {
+            if (depth == MAX_GROUP_DEPTH) continue;     /* (skipped by find_route too; routes_check refuses it) */
+            chain[depth] = rt;
+            if (!rt_add(rt->group, chain, depth + 1)) return false;
+            continue;
+        }
+        if (!rt_grow((void**)&g_rt, &g_caprt, g_nrt + 1, sizeof *g_rt)) return false;
+        struct rt_entry* e = &g_rt[g_nrt];
+        e->rt = rt;
+        e->depth = depth;
+        memcpy(e->chain, chain, (size_t)depth * sizeof chain[0]);
+        e->literal = !strpbrk(rt->pattern, ":*");
+        /* the groups' prefixes without their last '/' (the next pattern
+           starts with it), then the route's own pattern */
+        int n = 0;
+        bool wild = false;
+        for (int d = 0; d < depth && n >= 0; ++d) {
+            const char* gp = chain[d]->pattern;
+            if (strpbrk(gp, ":*")) e->literal = false;
+            n = rt_descend(n, gp, gp + strlen(gp) - 1, &wild);
+        }
+        if (n >= 0 && !wild) n = rt_descend(n, rt->pattern, rt->pattern + strlen(rt->pattern), &wild);
+        if (n < 0) return false;
+        if (!rt_list_add(wild ? &g_rtn[n].wild : &g_rtn[n].term, g_nrt)) return false;
+        ++g_nrt;
+    }
+    return true;
+}
+
+static int rt_edge_cmp(const void* a, const void* b) {
+    const struct rt_edge* x = a;
+    const struct rt_edge* y = b;
+    if (x->len != y->len) return x->len < y->len ? -1 : 1;
+    return memcmp(x->s, y->s, x->len);
+}
+
+static bool rt_lits_build(void);
+
+/* Build the index of a route table (checked by routes_check). If it can't be
+   built, routing falls back to find_route() (slower, same result). */
+static void rt_index_build(const http_route* routes) {
+    rt_index_free();
+    const http_route* chain[MAX_GROUP_DEPTH];
+    if (rt_node_new() != 0 || !rt_add(routes, chain, 0)) {
+        rt_index_free();
+        return;
+    }
+    for (int i = 0; i < g_nrtn; ++i)
+        if (g_rtn[i].nlit > 1) qsort(g_rtn[i].lit, (size_t)g_rtn[i].nlit, sizeof(struct rt_edge), rt_edge_cmp);
+    if (!rt_lits_build()) {
+        rt_index_free();
+        return;
+    }
+    g_rt_ready = true;
+}
+
+struct rt_cands { int v[RT_CAND_MAX]; int n; bool over; };
+
+static inline void rt_take(struct rt_cands* c, const struct rt_list* l) {
+    if (c->n + l->n > RT_CAND_MAX) { c->over = true; return; }
+    for (int i = 0; i < l->n; ++i) c->v[c->n + i] = l->v[i];
+    c->n += l->n;
+}
+
+/* The routes whose shape the path has, from node n: seg is where the next
+   segment starts (after a '/'), or NULL if the path has no segment left.
+   Down literal edges in a loop; a parameter edge is a recursive call. */
+static void rt_walk(int n, const char* seg, const char* pend, struct rt_cands* c) {
+    for (;;) {
+        const struct rt_node* nd = &g_rtn[n];
+        if (!seg) { if (nd->term.n) rt_take(c, &nd->term); return; }
+        if (nd->wild.n) rt_take(c, &nd->wild);
+        const char* e = seg;
+        while (e < pend && *e != '/') ++e;
+        const char* next = e < pend ? e + 1 : NULL;
+        size_t len = (size_t)(e - seg);
+        if (nd->param >= 0 && len) rt_walk(nd->param, next, pend, c);
+        int lo = 0, hi = nd->nlit, child = -1;
+        unsigned char c0 = len ? (unsigned char)*seg : 0;
+        while (lo < hi) {           /* (the order of rt_edge_cmp: length, then bytes) */
+            int mid = (lo + hi) / 2;
+            const struct rt_edge* ed = &nd->lit[mid];
+            int d = ed->len != len ? (ed->len < len ? -1 : 1)
+                  : ed->c0 != c0 ? (ed->c0 < c0 ? -1 : 1)
+                  : len > 1 ? memcmp(ed->s + 1, seg + 1, len - 1) : 0;
+            if (d == 0) { child = ed->child; break; }
+            if (d < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (child < 0) return;
+        n = child, seg = next;
+    }
+}
+
+/* Literal routes by their whole path: a route without parameters that comes
+   first, in table order, of all the routes its path has the shape of (so
+   nothing before it could match), found without walking the tree. */
+
+static inline uint32_t rt_hash(const char* s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; ++i) h = (h ^ (unsigned char)s[i]) * 16777619u;
+    return h;
+}
+
+/* (Called by rt_index_build once the tree is complete.) */
+static bool rt_lits_build(void) {
+    int nlit = 0;
+    for (int i = 0; i < g_nrt; ++i) nlit += g_rt[i].literal;
+    size_t size = 4;
+    while (size < (size_t)nlit * 2) size *= 2;
+    g_rtl = calloc(size, sizeof *g_rtl);
+    if (!g_rtl) return false;
+    g_rtl_mask = size - 1;
+    for (int i = 0; i < g_nrt; ++i) {
+        const struct rt_entry* e = &g_rt[i];
+        if (!e->literal) continue;
+        char path[1024];
+        size_t len = 0;
+        bool fits = true;
+        for (int d = 0; d <= e->depth && fits; ++d) {    /* the groups' prefixes, then the route's pattern */
+            const char* p = d < e->depth ? e->chain[d]->pattern : e->rt->pattern;
+            size_t n = strlen(p) - (d < e->depth);
+            if (len + n >= sizeof path) fits = false;
+            else { memcpy(path + len, p, n); len += n; path[len] = 0; }
+        }
+        if (!fits) continue;
+        struct rt_cands c;
+        c.n = 0, c.over = false;
+        rt_walk(0, path + 1, path + len, &c);
+        int first = INT_MAX;
+        for (int k = 0; k < c.n; ++k) if (c.v[k] < first) first = c.v[k];
+        if (c.over || first != i) continue;                 /* something before it could match */
+        char* s = malloc(len ? len : 1);
+        if (!s) return false;
+        memcpy(s, path, len);
+        size_t h = rt_hash(s, len) & g_rtl_mask;
+        while (g_rtl[h].s) h = (h + 1) & g_rtl_mask;
+        g_rtl[h] = (struct rt_lit){s, len, i};
+        if (len > g_rtl_maxlen) g_rtl_maxlen = len;
+    }
+    return true;
+}
+
+/* find_route(), with the index: the same route, x->chain/nchain, params and
+   route_search. */
+static const http_route* find_route_indexed(http_ctx* x, struct route_search* s) {
+    const char* p = x->path.ptr;
+    const char* pend = p + x->path.len;
+    if (x->path.len <= g_rtl_maxlen) {          /* a literal route that comes first for its path */
+        size_t h = rt_hash(p, x->path.len) & g_rtl_mask;
+        for (; g_rtl[h].s; h = (h + 1) & g_rtl_mask)
+            if (g_rtl[h].len == x->path.len && memcmp(g_rtl[h].s, p, x->path.len) == 0) {
+                const struct rt_entry* e = &g_rt[g_rtl[h].entry];
+                if (!method_matches(e->rt, x)) break;    /* (the tree: 405, or a later route) */
+                memcpy(x->chain, e->chain, (size_t)e->depth * sizeof x->chain[0]);
+                x->nchain = e->depth;
+                return e->rt;
+            }
+    }
+    struct rt_cands c;
+    c.n = 0, c.over = false;
+    if (x->path.len && *p == '/') rt_walk(0, p + 1, pend, &c);
+    if (c.over) return find_route(x, g_routes, 0, 0, s);
+    for (int i = 1; i < c.n; ++i)               /* (table order; usually one or two) */
+        for (int j = i; j > 0 && c.v[j - 1] > c.v[j]; --j) {
+            int t = c.v[j]; c.v[j] = c.v[j - 1]; c.v[j - 1] = t;
+        }
+    for (int i = 0; i < c.n; ++i) {
+        const struct rt_entry* e = &g_rt[c.v[i]];
+        const http_route* rt = e->rt;
+        int param_mark = x->nparams, arena_mark = x->arena_len;
+        if (!e->literal) {
+            size_t off = 0;
+            bool ok = true;
+            for (int d = 0; d < e->depth && ok; ++d)
+                ok = match_pattern(x, e->chain[d]->pattern, off, true, &off);
+            if (!ok || !match_pattern(x, rt->pattern, off, false, NULL)) {
+                x->nparams = param_mark;
+                x->arena_len = arena_mark;
+                continue;
+            }
+        }
+        if (method_matches(rt, x)) {
+            memcpy(x->chain, e->chain, (size_t)e->depth * sizeof x->chain[0]);
+            x->nchain = e->depth;
+            return rt;
+        }
+        if (!s->path_match) {
+            s->path_match = rt;
+            s->path_depth = e->depth;
+            memcpy(s->path_chain, e->chain, (size_t)e->depth * sizeof e->chain[0]);
+        }
+        allow_add(s, rt->method);
         x->nparams = param_mark;
         x->arena_len = arena_mark;
     }
@@ -1303,10 +1666,10 @@ static void dispatch(http_ctx* x) {
     s.allow[0] = 0;
     s.alen = 0;
     s.path_match = NULL;
-    x->route = find_route(x, g_routes, 0, 0, &s);
+    x->route = g_rt_ready ? find_route_indexed(x, &s) : find_route(x, g_routes, 0, 0, &s);
     if (!x->route) {
         x->err = s.path_match ? 405 : 404;
-        if (s.alen && (size_t)(HDR_ARENA - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */
+        if (s.alen && (size_t)(g_hdr_cap - x->arena_len) > s.alen) {   /* for the 405 (respond_error) */
             memcpy(x->arena + x->arena_len, s.allow, s.alen + 1);
             x->allow = (http_str){x->arena + x->arena_len, s.alen};
             x->arena_len += (int)s.alen + 1;

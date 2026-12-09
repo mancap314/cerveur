@@ -35,7 +35,7 @@ def closed_after(s, limit=10):
     t0 = time.time(); s.settimeout(limit)
     try:
         while s.recv(65536): pass
-    except (socket.timeout, ConnectionResetError): pass
+    except (socket.timeout, ConnectionResetError, ConnectionAbortedError): pass   # (Windows reports some closes as aborts)
     return time.time() - t0
 
 

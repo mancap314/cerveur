@@ -71,6 +71,19 @@ def keepalive(port, n, conns=4):
         s.close()
 
 
+REQ_ROUTES = b"GET /many/r49/7 HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+def routes(port, n):
+    """n keep-alive requests for the last of 100 more routes (the demo's /many/ group)."""
+    s = socket.create_connection(("127.0.0.1", port))
+    buf = b""
+    for _ in range(n):
+        s.sendall(REQ_ROUTES)
+        buf = read_response(s, buf)
+    s.close()
+
+
 def newconn(port, n):
     """n requests, each on a new connection that the server closes."""
     for _ in range(n):
@@ -131,7 +144,8 @@ def echo(port, n):
     s.close()
 
 
-SCENARIOS = {"keepalive": (keepalive, 1000, 6000), "newconn": (newconn, 300, 1800)}
+SCENARIOS = {"keepalive": (keepalive, 1000, 6000), "newconn": (newconn, 300, 1800),
+             "routes": (routes, 1000, 6000)}
 # Measured only when asked (--scenarios), never checked against the reference.
 EXTRA_SCENARIOS = {"stream": (stream, 20, 120), "echo": (echo, 100, 600)}
 

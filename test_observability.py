@@ -121,6 +121,23 @@ with Server() as srv:
     rec = json.loads(lines(srv.access)[-1])
     check("long paths are cut (at 1 KB)", len(rec["path"]) <= 1024 and rec["path"].endswith("..."), len(rec["path"]))
 
+TP = "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\n"
+with Server("--trust-proxy=127.0.0.1") as srv:
+    srv.get("/users/1", TP)
+    srv.get("/users/2")
+    recs = [json.loads(l) for l in lines(srv.access)]
+    check("trace_id: a trusted proxy's traceparent is logged; none without one",
+          len(recs) == 2 and recs[0].get("trace_id") == "0af7651916cd43dd8448eb211c80319c"
+          and "trace_id" not in recs[1], recs)
+with Server() as srv:
+    srv.get("/users/1", TP)
+    recs = [json.loads(l) for l in lines(srv.access)]
+    check("trace_id: an untrusted peer's traceparent is not", len(recs) == 1 and "trace_id" not in recs[0], recs)
+with Server("--log-format=text", "--trust-proxy=127.0.0.1") as srv:
+    srv.get("/users/1", TP)
+    ls = lines(srv.access)
+    check("text format: trace=<id>", len(ls) == 1 and ls[0].endswith(" trace=0af7651916cd43dd8448eb211c80319c"), ls)
+
 with Server("--log-format=text", "--log-query", "--access-log-sample=10") as srv:
     for _ in range(100): srv.get("/users/1?q=1")
     for _ in range(5): srv.get("/nope")

@@ -163,8 +163,7 @@ static void io_done(struct reactor* r, OVERLAPPED_ENTRY* e) {
     IOSTAT(r, IO_EVENTS, 1);
     if (c->dead) {                      /* closed: it was only waiting for this */
         if (c->buried && !io_busy(c)) {
-            conn_free_buffers(c);
-            free(c);
+            conn_dispose(r, c);
             r->ndraining--;
         }
         return;
@@ -204,8 +203,7 @@ static void kick_done(struct reactor* r, OVERLAPPED* ov) {
     c->kick_pending = false;
     if (c->dead) {                      /* closed meanwhile: it was only waiting for this */
         if (c->buried && !io_busy(c)) {
-            conn_free_buffers(c);
-            free(c);
+            conn_dispose(r, c);
             r->ndraining--;
         }
         return;
@@ -603,7 +601,12 @@ static void* reactor_run(void* arg) {
     }
     free(r->acc);
 #endif
-    while (r->nctx_cache) free(r->ctx_cache[--r->nctx_cache]);
+    while (r->nctx_cache) {
+        http_ctx* x = r->ctx_cache[--r->nctx_cache];
+        free(x->out);
+        free(x);
+    }
+    conn_cache_free(r);
     free(r->heap);
     poll_close(r->ep);
     return NULL;

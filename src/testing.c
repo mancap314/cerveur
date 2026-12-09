@@ -96,6 +96,7 @@ static void mem_write(struct conn* c, const void* p, size_t n) {
 static int mem_flush(struct conn* c) {
     http_ctx* x = c->x;
     close_chunk(x);
+    if (x->out_len > x->out_peak) x->out_peak = x->out_len;
     size_t a = (size_t)(x->out_len - x->out_off), b = x->ext_len - x->ext_off;
     if (a + b && c->mem->closed) return -1;             /* the client went away */
     if (a) mem_write(c, x->out + x->out_off, a);
@@ -324,6 +325,7 @@ int http_test_next(http_test_conn* tc, http_test_response* res) {
 http_str http_test_received(http_test_conn* tc) {
     test_run(tc->t);
     size_t from = tc->upgraded ? tc->ws_off : tc->resp_start;
+    if (!tc->out) return (http_str){"", 0};             /* (nothing arrived yet) */
     return (http_str){tc->out + from, tc->out_len - from};
 }
 
@@ -564,7 +566,12 @@ void http_test_stop(http_test* t) {
         free(m);
         m = next;
     }
-    while (r->nctx_cache) free(r->ctx_cache[--r->nctx_cache]);
+    conn_cache_free(r);
+    while (r->nctx_cache) {
+        http_ctx* x = r->ctx_cache[--r->nctx_cache];
+        free(x->out);
+        free(x);
+    }
     free(r->heap);
     for (int k = 0; k < r->nwq; ++k) ps_sub_unref(r->wq[k]);
     free(r->wq);

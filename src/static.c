@@ -410,6 +410,8 @@ struct static_task {
        (a job may outlive its handler: see http_offload). */
     _Atomic int inflight;
     bool has_file, head, dir_slash;
+    bool want_br, want_gz, gz_first;   /* precompressed variants to look for, in this order */
+    char enc;                          /* the one found: 'b' (.br), 'g' (.gz), or 0 */
     sfile f;
     const http_static_options* o;
     int result;                        /* the open job's: ST_* */
@@ -435,6 +437,38 @@ static void static_job_end(struct static_task* t) {
     if (atomic_exchange(&t->inflight, 0) == 2) static_release(t);
 }
 
+/* Precompressed: replace the open file with file.br or file.gz, if the
+   client takes that encoding and the variant is a regular file beneath the
+   root (the original exists: a client without the encoding sees the same
+   files). */
+static void static_variant(struct static_task* t) {
+    static const char ext[2][4] = {".br", ".gz"};
+    size_t n = strlen(t->rel);
+    char v[sizeof t->rel + 4];
+    for (int k = 0; k < 2; ++k) {
+        int e = t->gz_first ? 1 - k : k;
+        if (!(e == 0 ? t->want_br : t->want_gz)) continue;
+        memcpy(v, t->rel, n);
+        memcpy(v + n, ext[e], 4);
+        sfile f;
+        bool dir = false;
+        uint64_t size, version;
+        int64_t mtime;
+        if (sfile_open(t->o->root, v, &f, &dir, &size, &mtime, &version) != ST_OK) continue;
+        if (dir) {
+            sfile_close(f);
+            continue;
+        }
+        sfile_close(t->f);
+        t->f = f;
+        t->size = size;
+        t->version = version;
+        t->mtime = mtime;
+        t->enc = e == 0 ? 'b' : 'g';
+        return;
+    }
+}
+
 /* Worker: open the file (or the directory's index.html), and read its
    beginning: for most files that is the whole of it, in this one job. */
 static void static_open_job(void* arg) {
@@ -455,6 +489,7 @@ static void static_open_job(void* arg) {
             }
         }
     }
+    if (t->result == ST_OK && (t->want_br || t->want_gz)) static_variant(t);
     if (t->result == ST_OK) {
         t->has_file = true;
         t->buf_cap = t->size < 4096 ? 4096 : t->size > STATIC_BUF_MAX ? STATIC_BUF_MAX : (size_t)t->size;
@@ -477,7 +512,7 @@ static void static_read_job(void* arg) {
 
 /* Directory without its "/": redirect there, keeping the query. */
 static void static_redirect(http_ctx* x) {
-    char loc[HDR_ARENA];
+    char loc[4096];             /* (a Location header longer than xhdr couldn't be sent) */
     size_t n = 0;
     http_str p = http_path(x);
     if (p.len + 2 + x->query.len >= sizeof loc) {
@@ -510,6 +545,14 @@ int http_static_serve(void* task) {
         t->rel[p.len] = 0;
         t->dir_slash = p.len == 0 || p.ptr[p.len - 1] == '/';
         t->head = http_str_eq(http_method(x), "HEAD");
+        t->enc = 0;
+        t->want_br = t->want_gz = false;
+        if (t->o->precompressed && !http_header_get(x, "range").ptr) {   /* (ranges: of the file itself) */
+            int qb = http_header_q(x, "accept-encoding", "br"), qg = http_header_q(x, "accept-encoding", "gzip");
+            t->want_br = qb > 0;
+            t->want_gz = qg > 0;
+            t->gz_first = qg > qb;
+        }
         atomic_store(&t->inflight, 1);
         http_offload(x, &t->job, static_open_job, t);
         cco_await(http_job_done(x, &t->job));
@@ -522,13 +565,15 @@ int http_static_serve(void* task) {
         }
 
         /* Validators, then the conditions on them (RFC 9110 13.2.2). */
-        snprintf(t->etag, sizeof t->etag, "\"%llx-%llx\"", (unsigned long long)t->version,
-                 (unsigned long long)t->size);
+        snprintf(t->etag, sizeof t->etag, "\"%llx-%llx%s\"", (unsigned long long)t->version,
+                 (unsigned long long)t->size, t->enc == 'b' ? "-br" : t->enc == 'g' ? "-gz" : "");
         http_date_format(t->mtime, t->lastmod);
         const char* cc = t->o->cache_control ? t->o->cache_control : "no-cache";
         http_set_header(x, "ETag", t->etag);
         http_set_header(x, "Last-Modified", t->lastmod);
         if (*cc) http_set_header(x, "Cache-Control", cc);
+        if (t->o->precompressed) http_set_header(x, "Vary", "Accept-Encoding");
+        if (t->enc) http_set_header(x, "Content-Encoding", t->enc == 'b' ? "br" : "gzip");
         http_str inm = http_header_get(x, "if-none-match");
         http_str ims = http_header_get(x, "if-modified-since");
         int64_t since;

@@ -52,6 +52,18 @@ static bool resume(struct conn* c) {
     }
 }
 
+/* A closed connection's block, its buffers freed: kept for the next one
+   (conn_new), or freed. */
+static void conn_dispose(struct reactor* r, struct conn* c) {
+    conn_free_buffers(c);
+    if (r->nconn_cache < CONN_CACHE) r->conn_cache[r->nconn_cache++] = c;
+    else free(c);
+}
+
+static void conn_cache_free(struct reactor* r) {
+    while (r->nconn_cache) free(r->conn_cache[--r->nconn_cache]);
+}
+
 static void bury_dead(struct reactor* r) {
     while (r->graveyard) {
         struct conn* c = r->graveyard;
@@ -63,8 +75,7 @@ static void bury_dead(struct reactor* r) {
             continue;                   /* io_done() frees it */
         }
 #endif
-        conn_free_buffers(c);
-        free(c);
+        conn_dispose(r, c);
     }
 }
 
@@ -82,11 +93,12 @@ static bool hand_off_new(struct reactor* to, struct conn* c);
 
 /* A connection for an accepted socket, not started yet (conn_start). */
 static struct conn* conn_new(struct reactor* r, sock_t fd, const struct sockaddr* sa) {
-    struct conn* c = malloc(sizeof *c);
+    struct conn* c = r->nconn_cache ? r->conn_cache[--r->nconn_cache]
+                                    : malloc(sizeof *c + (size_t)g_in_cap);
     if (!c) return NULL;
-    memset(c, 0, offsetof(struct conn, in_small));   /* the 16 KiB buffer needn't be zeroed */
+    memset(c, 0, offsetof(struct conn, in_small));   /* the input buffer needn't be zeroed */
     c->in = c->in_small;
-    c->in_cap = IN_CAP;
+    c->in_cap = g_in_cap;
     c->base.func = conn_run;
     c->r = r;
     c->fd = fd;

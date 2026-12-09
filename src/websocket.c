@@ -158,6 +158,8 @@ static bool ws_put_frame(http_ctx* x, int op, const void* data, size_t len) {
     uint8_t h[10];
     size_t hl = ws_frame_header(h, op, len);
     if (hl + len > (size_t)(x->out_cap - x->out_len)) out_compact(x);
+    if (hl + len > (size_t)(x->out_cap - x->out_len) && x->out_cap < g_out_cap && x->out_len == x->out_off)
+        out_grow(x, hl + len);                          /* (a stream's small buffer) */
     if (hl + len <= (size_t)(x->out_cap - x->out_len)) {
         memcpy(x->out + x->out_len, h, hl);
         if (len) memcpy(x->out + x->out_len + hl, data, len);

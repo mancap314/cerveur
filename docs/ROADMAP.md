@@ -52,8 +52,9 @@ llhttp handles most of this, but nothing proves our use of it is safe.
       the corpus is minimised and kept in the Actions cache.
 - [x] Coverage report of the fuzz targets (the nightly job's summary and an
       HTML report).
-- [ ] Add targets for whatever untrusted input they don't reach (cookies and
+- [x] Add targets for whatever untrusted input they don't reach (cookies and
       forms from §D1, multipart, static file paths from §F1, when they exist).
+      0.4: `fuzz_helpers`, `fuzz_static`; 0.5: `fuzz_multipart`.
 
 ### S4. Hardening the build and the process (S)
 
@@ -79,10 +80,11 @@ llhttp handles most of this, but nothing proves our use of it is safe.
 
 ### S6. Request ID and trace propagation (S)
 
-- [ ] W3C `traceparent`/`tracestate`: taken from trusted proxies only,
+- [x] W3C `traceparent`/`tracestate`: taken from trusted proxies only,
       checked, passed to the access log and available to handlers
       (`http_trace_id(x)`), so a request can be followed from the proxy into
-      the application.
+      the application. 0.5, with the HTTP client passing it on and
+      `HTTP_REQUEST_ID_TRACE_HOOKS`.
 
 ---
 
@@ -111,25 +113,29 @@ The Linux build has had no performance work yet; Windows did.
 
 ### P2. Router (S)
 
-- [ ] `dispatch()` (`src/http.c`) compares the path with every route in
+- [x] `dispatch()` (`src/http.c`) compares the path with every route in
       order. Build a tree (radix tree on path segments) at startup, so
       routing cost no longer grows with the number of routes. Keep the
       current behaviour exactly: first match in table order, `405` with the
       right `Allow`, `HEAD` on `GET`. The fuzzer compares the old and new
-      routers on random tables and paths.
-- [ ] Benchmark with 10, 100 and 1,000 routes.
+      routers on random tables and paths. 0.5 (`fuzz_router`).
+- [x] Benchmark with 10, 100 and 1,000 routes. 0.5 (`bench/router.c`).
 
 ### P3. Runtime buffer sizes (M)
 
-- [ ] Make `IN_CAP`, `OUT_CAP`, `HDR_ARENA`, `MAX_HEADERS` and `MAX_PARAMS`
+- [x] Make `IN_CAP`, `OUT_CAP`, `HDR_ARENA`, `MAX_HEADERS` and `MAX_PARAMS`
       runtime settings: allocate `struct conn` and `http_ctx` with their
       buffers in one block of a size computed at startup, instead of fixed
       arrays. This lets people use larger output buffers (about 10% less CPU
-      for large bodies) without recompiling.
-- [ ] Give WebSocket and SSE streams a smaller output buffer than
+      for large bodies) without recompiling. 0.5: `--read-buffer`,
+      `--response-buffer`, `--header-buffer`; `MAX_HEADERS` and
+      `MAX_PARAMS` stay compile-time (arrays in the context, rarely changed).
+- [x] Give WebSocket and SSE streams a smaller output buffer than
       request/response traffic (today every open stream keeps a full
       `OUT_CAP`), growing only when they send in bulk, as the input buffer
-      already does.
+      already does. 0.5: a waiting stream whose buffer held more than 4 KB
+      keeps a 4 KB one; one that never did keeps its buffer (its unused
+      pages aren't resident).
 
 ### P4. io_uring backend on Linux (L)
 
@@ -150,9 +156,10 @@ The Linux build has had no performance work yet; Windows did.
 
 ### P6. Memory per connection (S)
 
-- [ ] Measure memory per idle connection, per idle WebSocket and per SSE
+- [x] Measure memory per idle connection, per idle WebSocket and per SSE
       stream at 100,000 connections, and publish the numbers in the README
-      (a common question for anyone comparing with nginx).
+      (a common question for anyone comparing with nginx). 0.5:
+      `bench/memory.py`, the CI job `memory`.
 - [ ] Free the 44 KB request context when a streaming handler is only
       waiting on timers or pub/sub mail with nothing left to send (most
       long-lived SSE streams).
@@ -176,8 +183,8 @@ The Linux build has had no performance work yet; Windows did.
       38 attempts in `test_static`).
 - [x] Files are opened and read on the worker pool, never on the reactor;
       the transfer uses §P5. 0.4: read in pieces of up to 256 KB (§P5 later).
-- [ ] Precompressed files: serve `file.br` / `file.gz` next to `file` when
-      the client accepts them (no compression at request time).
+- [x] Precompressed files: serve `file.br` / `file.gz` next to `file` when
+      the client accepts them (no compression at request time). 0.5 (`.precompressed`).
 
 ### F2. HTTP client (M)
 
@@ -264,8 +271,8 @@ deployments:
 - [ ] macOS and FreeBSD with kqueue; CI on macOS.
 - [ ] MSVC (Visual Studio) builds next to MinGW: replace GNU extensions and
       `getopt`, test on CI.
-- [ ] ARM64 Linux in CI (the atomics and memory orderings have only been
-      tested on x86, which forgives more).
+- [x] ARM64 Linux in CI (the atomics and memory orderings have only been
+      tested on x86, which forgives more). 0.5: job `arm64`, with ThreadSanitizer.
 
 ---
 
@@ -280,10 +287,10 @@ Every one of these parses untrusted input: each gets a fuzz target and limits.
       `https`, `SameSite=Lax`). 0.4.
 - [x] Forms: `application/x-www-form-urlencoded` body fields
       (`http_form(x, key, buf, cap)`, the same shape as `http_query`). 0.4.
-- [ ] Multipart (`multipart/form-data`) as a stream: a streaming handler
+- [x] Multipart (`multipart/form-data`) as a stream: a streaming handler
       receives each part's headers, then its data in chunks, so large
       uploads never sit in memory. Limits on the number of parts and header
-      size.
+      size. 0.5.
 - [x] JSON: no built-in parser; documented integration with yyjson (fast,
       MIT), with an example reading a request and writing a response, and a
       small helper to write escaped JSON strings with the built-in
@@ -291,16 +298,16 @@ Every one of these parses untrusted input: each gets a fuzz target and limits.
       JSON writer (`http_json`).
 - [x] `http_redirect(x, status, location)`, `Accept` negotiation helper.
       0.4 (`http_redirect()`, `http_accepts()`).
-- [ ] Typed header helpers (`http_header_int`, ...).
+- [x] Typed header helpers (`http_header_int`, ...). 0.5: `http_header_int()`, `http_list_next()`, `http_header_q()`.
 
 ### D2. Hooks that can wait (M)
 
-- [ ] `before` hooks written as coroutines (like streaming handlers), so a
+- [x] `before` hooks written as coroutines (like streaming handlers), so a
       hook can call an auth service with §F2 or a database through
       `http_blocking`, without blocking the reactor, before the body is
       read.
-- [ ] Per-route timeout hook: answer `503` if the handler hasn't responded
-      within a given time.
+- [x] Per-route timeout hook: answer `503` if the handler hasn't responded
+      within a given time. 0.5: `before_async`, `timeout_ms`.
 
 ### D3. Safer coroutine handlers (M)
 
@@ -331,10 +338,12 @@ get a bug with this library.
 
 ### D5. Documentation (M)
 
-- [ ] An API reference generated from `server.h` (one page per area).
-- [ ] Guides: deploying behind each proxy, writing a streaming handler, using
+- [x] An API reference generated from `server.h` (one page per area). 0.5:
+      `docs/gen_api.py`, checked in CI.
+- [x] Guides: deploying behind each proxy, writing a streaming handler, using
       a database (worker pool and outbound TCP), securing an application
-      (limits, hooks, headers), tuning for many idle connections.
+      (limits, hooks, headers), tuning for many idle connections. 0.5:
+      `docs/guides/`.
 
 ---
 
@@ -367,10 +376,11 @@ get a bug with this library.
 
 ### O3. Production checklist (S)
 
-- [ ] A README page listing what to set before going to production: limits,
+- [x] A README page listing what to set before going to production: limits,
       proxy settings, log output and rotation, metrics and alerts, file
       descriptor limits, systemd unit, kernel settings (`somaxconn`,
-      `tcp_max_syn_backlog`, port ranges for outbound connections).
+      `tcp_max_syn_backlog`, port ranges for outbound connections). 0.5:
+      [PRODUCTION.md](PRODUCTION.md).
 
 ---
 
@@ -381,10 +391,10 @@ get a bug with this library.
 | 0.2 | [PLAN.md](PLAN.md) | Limits, hooks, logging and metrics |
 | 0.3 | S1, S2, S3, S4, S5, O1, O2 (signed releases) | Security hardening, reproducible builds |
 | 0.4 | D4, D1, D3, F1, F7, F2 | Usability: test client, helpers (JSON, cookies, query and forms), safer handlers, static files, zero-downtime reload, HTTP client |
-| 0.5 | P1, P2, P3, P5, P6 | Linux performance, smaller footprint |
-| 0.6 | D2, S6 | Waiting hooks, request IDs across services |
+| 0.5 | D2, D1 (multipart, typed headers), P2, P3, P6, S6, D5, O3, F8 (ARM64 CI) ([PLAN_0.5.md](PLAN_0.5.md)) | Real applications: waiting hooks, uploads, router, memory per connection, trace context, documentation |
+| 0.6 | P1, P5 | Linux performance |
 | 0.7 | F4, F5, F8 | Optional TLS, compression, macOS/FreeBSD/MSVC |
-| 1.0 | O2 (API promise), O3, D5, the rest of S3 | Stable API, documentation |
+| 1.0 | O2 (API promise), the rest of S3 | Stable API |
 | Later | F3, P4, F6 | Reverse proxy, io_uring, HTTP/2: only if users need them |
 
 1.0 doesn't need TLS, HTTP/2 or a reverse proxy: it is a fast, safe, well

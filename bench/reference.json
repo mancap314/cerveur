@@ -2,5 +2,7 @@
   "keepalive.instructions": 3836.2,
   "keepalive.syscalls": 3.004,
   "newconn.instructions": 7619.4,
-  "newconn.syscalls": 6.003
+  "newconn.syscalls": 6.003,
+  "routes.instructions": 4961.9,
+  "routes.syscalls": 3.002
 }

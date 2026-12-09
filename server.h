@@ -82,7 +82,7 @@ typedef int  (*http_stream_fn)(void* task);
        static const http_hooks* const api_hooks[] = {&auth, NULL};
    They run in this order: server, outer groups to inner ones, the route
    (and `after` in the reverse order). They run on the reactor, so they must
-   not block. */
+   not block (a hook that has to wait: before_async, below). */
 typedef enum { HTTP_NEXT, HTTP_DONE } http_hook_result;
 typedef struct {
     int status;                /* status of the response sent (0: none was) */
@@ -110,6 +110,31 @@ typedef struct http_hooks {
        route and groups run only if one matched; the server's always run. */
     void (*after)(http_ctx* x, const http_request_info* info);
     const void* arg;           /* for the functions above: http_hook_arg(x) */
+    /* A `before` hook that can wait: a coroutine like a streaming handler,
+       whose task struct (HTTP_TASK first) is before_task_size bytes. It may
+       await jobs (http_offload), the HTTP client and timers, but not the
+       request body (it isn't read yet). To answer instead of the handler, it
+       responds and ends; ending without responding lets the request go on.
+       It runs after this set's `before` (if that said HTTP_NEXT), and the
+       later hooks wait for it. Pass values on with http_local_set(). If the
+       client leaves, it is stopped (its cco_finalize runs).
+           struct auth_task { HTTP_TASK; http_client* c; };
+           static int check_session(void* p) {
+               struct auth_task* t = p;
+               cco_async (t) {
+                   t->c = http_client_request(t->x, &(http_client_options){.url = ...});
+                   cco_await(http_client_done(t->x, t->c));
+                   if (http_client_status(t->c) != 200)
+                       http_respond(t->x, 401, "text/plain", "who are you?\n", 13);
+               cco_finalize:
+                   http_client_free(t->c);
+               }
+               return cco_DONE;
+           }
+           static const http_hooks auth = {.before_async = check_session,
+                                           .before_task_size = sizeof(struct auth_task)}; */
+    http_stream_fn before_async;
+    size_t before_task_size;
 } http_hooks;
 
 typedef struct http_route {
@@ -128,6 +153,12 @@ typedef struct http_route {
     void* data;                /* for its handler: http_route_data(x) */
     const struct http_route* group;  /* a group: routes matched against the rest of the
                                   path (they start with "/"), up to 4 levels deep */
+    int timeout_ms;            /* the response must start within this time of the
+                                  request's head, while waiting hooks (before_async) and
+                                  a streaming handler run; else they are stopped and the
+                                  answer is 503. On a group: for its routes that set
+                                  none. 0: no limit. (Buffered handlers answer as soon
+                                  as they're called: only their waiting hooks count.) */
 } http_route;
 
 /* An error response (404, 405, 408, 413, 429, 431, 503, 500, 400) is about
@@ -218,6 +249,15 @@ typedef struct http_server_config {
        the one running there, which then drains (drain_ms) and exits. Also:
        systemd socket activation (LISTEN_FDS) is used when present. */
     const char* handoff;
+
+    /* Buffers (sizes in bytes). Smaller ones cost less memory per connection:
+       in_buffer_size for every open connection, out_buffer_size and
+       header_buffer_size for each request in progress (a WebSocket or event
+       stream that waits with nothing to send keeps a 4 KB response buffer). */
+    size_t in_buffer_size;     /* socket reads (16 KB; 4 KB to 64 KB); grows to 64 KB for bulk input */
+    size_t out_buffer_size;    /* the response (32 KB; 8 KB to 128 KB); grows to 128 KB for bulk output */
+    size_t header_buffer_size; /* the request line and headers, and parameters (8 KB; 2 KB to
+                                  64 KB): a larger request head gets 431 */
 } http_server_config;
 
 enum { HTTP_SECCOMP_OFF, HTTP_SECCOMP_ON, HTTP_SECCOMP_LOG,             /* seccomp */
@@ -286,7 +326,7 @@ void        http_start(http_ctx* x, int status, const char* ctype);    /* stream
 bool        http_send(http_ctx* x, const void* data, size_t len);      /* await: all-or-nothing */
 bool        http_sendf(http_ctx* x, const char* fmt, ...) HTTP_PRINTF(2, 3);
 void        http_end(http_ctx* x);
-#define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() */
+#define HTTP_SEND_MAX (OUT_CAP - 64)   /* largest single http_send() (whatever out_buffer_size is) */
 /* A streamed body whose length is known up front: Content-Length instead of
    chunked encoding (a file, a download). The sends after it may add up to
    `length` bytes; more is dropped, and a body that ends short closes the
@@ -397,6 +437,62 @@ void        http_redirect(http_ctx* x, int status, const char* location);   /* 3
    and q-values count (q=0 refuses); no Accept header allows anything. */
 bool        http_accepts(const http_ctx* x, const char* type);
 
+/* multipart/form-data uploads (RFC 7578), read as a stream in a streaming
+   handler: each part's headers, then its data in pieces, so a large upload
+   never sits in memory.
+       struct upload_task { HTTP_TASK; http_multipart* m; http_str d; };
+       ...
+       t->m = http_multipart_begin(x, NULL);     // NULL: not multipart/form-data
+       if (!t->m) { http_respond(x, 400, ...); cco_return; }
+       for (;;) {
+           cco_await(http_multipart_ready(x, t->m));
+           int ev = http_multipart_next(t->m, &t->d);
+           if (ev == HTTP_MP_PART) ...          // a new part: http_multipart_name() etc.
+           else if (ev == HTTP_MP_DATA) ...     // t->d: the next piece of its data
+           else break;                          // HTTP_MP_END, or HTTP_MP_ERROR
+       }
+   A piece, and the part's name, filename and headers, are valid until the
+   next http_multipart_ready(). The filename is as the client sent it: never
+   use it as a path (make your own name). Quoted names and filenames are
+   returned as sent, backslashes included (browsers send a '"' as %22, and
+   older ones sent whole Windows paths). On HTTP_MP_ERROR, answer
+   http_multipart_status() (400 or 413). The parser is freed with the
+   request. Nested multipart parts are refused. */
+typedef struct {
+    int max_parts;             /* 0: 100 */
+    size_t max_header_size;    /* one part's headers; 0: 8 KB (at most 64 KB) */
+    uint64_t max_body;         /* the whole body; 0: 64 MiB (UINT64_MAX: no limit) */
+} http_multipart_options;
+typedef struct http_multipart http_multipart;
+enum { HTTP_MP_PART, HTTP_MP_DATA, HTTP_MP_END, HTTP_MP_ERROR };
+http_multipart* http_multipart_begin(http_ctx* x, const http_multipart_options* o);
+bool        http_multipart_ready(http_ctx* x, http_multipart* m);           /* await */
+int         http_multipart_next(http_multipart* m, http_str* data);
+http_str    http_multipart_name(const http_multipart* m);          /* the form field's name */
+http_str    http_multipart_filename(const http_multipart* m);      /* {NULL, 0}: not a file */
+http_str    http_multipart_content_type(const http_multipart* m);  /* {NULL, 0}: none given */
+http_str    http_multipart_header(const http_multipart* m, const char* name);   /* any case */
+const char* http_multipart_error(const http_multipart* m);         /* after HTTP_MP_ERROR */
+int         http_multipart_status(const http_multipart* m);        /* ... 400 or 413 */
+/* Buffered handlers: the first field with this name of a multipart/form-data
+   body, whole (decoded nowhere: as sent), NUL-terminated; false if missing,
+   if it doesn't fit, or if the body isn't valid multipart/form-data. */
+bool        http_multipart_field(const http_ctx* x, const char* name, char* buf, size_t cap);
+
+/* Typed headers. http_header_int: the first such header, a whole decimal
+   integer (no spaces, no sign but "-"), else false. */
+bool        http_header_int(const http_ctx* x, const char* name, long long* out);
+/* Comma-separated lists ("gzip;q=0.8, br, *;q=0"): each item without its
+   parameters, and its q-value in thousandths (1000 if it has none; 0 if it
+   is malformed, which refuses). Quoted strings may hold commas.
+       size_t it = 0; http_str item; int q;
+       while (http_list_next(http_header_get(x, "accept-encoding"), &it, &item, &q)) ... */
+bool        http_list_next(http_str value, size_t* it, http_str* item, int* q);
+/* The q-value (0-1000) a list header gives a token, over all its lines, case
+   ignored: the token's own, else that of "*", else 0 (not acceptable); -1 if
+   the request has no such header. http_header_q(x, "accept-encoding", "br") */
+int         http_header_q(const http_ctx* x, const char* name, const char* token);
+
 /* Static files: a route serving the files under a directory.
        static const http_static_options assets = {.root = "./public", .index = true};
        static const http_route routes[] = {
@@ -419,12 +515,15 @@ typedef struct {
                                       a 304 when unchanged); "" sends none */
     bool index;                    /* a directory serves its index.html (a path without
                                       the trailing "/" is redirected to it) */
+    bool precompressed;            /* serve file.br or file.gz, made beforehand, next to
+                                      file, when Accept-Encoding takes it (not for Range
+                                      requests); responses say Vary: Accept-Encoding */
 } http_static_options;
 int         http_static_serve(void* task);
 #define HTTP_STATIC_TASK_SIZE ((size_t)2048)
 #define HTTP_STATIC(prefix, opts) \
     {"GET", prefix "*path", NULL, http_static_serve, NULL, HTTP_STATIC_TASK_SIZE, 0, 0, 0, NULL, \
-     (void*)(opts), NULL}
+     (void*)(opts), NULL, 0}
 /* The content type for a file name's extension ("application/octet-stream"
    if unknown). */
 const char* http_content_type(const char* name);
@@ -457,8 +556,24 @@ void*       http_local_get(const http_ctx* x, int key);
    X-Request-Id, and http_request_id(x) returns it. */
 http_hook_result http_request_id_before(http_ctx* x);
 void        http_request_id_head(http_ctx* x, int status);
-#define HTTP_REQUEST_ID_HOOKS {http_request_id_before, http_request_id_head, NULL, NULL}
+#define HTTP_REQUEST_ID_HOOKS {http_request_id_before, http_request_id_head, NULL, NULL, NULL, 0}
 const char* http_request_id(const http_ctx* x);    /* "" before the hook ran */
+/* The same, with the request's trace ID (below) as its request ID. */
+extern const char http_request_id_from_trace[];
+#define HTTP_REQUEST_ID_TRACE_HOOKS {http_request_id_before, http_request_id_head, NULL, \
+                                     http_request_id_from_trace, NULL, 0}
+
+/* Trace context (W3C Trace Context): the request's trace ID (32 lowercase hex
+   digits) and this server's span ID for it (16). They come from a
+   traceparent header only when the peer is a trusted proxy (--trust-proxy)
+   and the header is valid (version, lengths, lowercase hex, IDs not all
+   zeros; one header): otherwise a new trace starts. Worked out on first use,
+   so requests that don't ask pay nothing. http_client_request() sends
+   traceparent (the trace ID, a new span ID, the flags) and a trusted
+   tracestate on every outgoing request, unless its headers set traceparent;
+   once known, the trace ID is in the access log. */
+const char* http_trace_id(http_ctx* x);
+const char* http_span_id(http_ctx* x);
 /* CORS: allows the listed origins (exact match; "*" for any, never with
    credentials). Answers preflight OPTIONS requests (403 for other origins),
    and adds Access-Control-Allow-Origin to responses for allowed ones. */
@@ -472,7 +587,7 @@ typedef struct {
 } http_cors_options;
 http_hook_result http_cors_before(http_ctx* x);
 void        http_cors_head(http_ctx* x, int status);
-#define HTTP_CORS_HOOKS(opts) {http_cors_before, http_cors_head, NULL, (opts)}
+#define HTTP_CORS_HOOKS(opts) {http_cors_before, http_cors_head, NULL, (opts), NULL, 0}
 /* Security headers: X-Content-Type-Options: nosniff, Referrer-Policy,
    X-Frame-Options, and if set Content-Security-Policy and (only when
    http_scheme() is "https") Strict-Transport-Security. opts may be NULL. */
@@ -484,7 +599,7 @@ typedef struct {
     bool hsts_include_subdomains;
 } http_security_options;
 void        http_security_head(http_ctx* x, int status);
-#define HTTP_SECURITY_HEADERS_HOOKS(opts) {NULL, http_security_head, NULL, (opts)}
+#define HTTP_SECURITY_HEADERS_HOOKS(opts) {NULL, http_security_head, NULL, (opts), NULL, 0}
 
 /* Timers, for streaming and WebSocket handlers. A handler can wait for a
    timer and other events at once:

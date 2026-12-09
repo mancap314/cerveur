@@ -7,6 +7,91 @@ change the API).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+Real applications: hooks that wait, file uploads, a router whose cost
+doesn't grow with the routes, buffer sizes as settings, trace context, and
+documentation (an API reference, guides, a production checklist).
+
+### Added
+- Documentation: an API reference generated from `server.h`
+  (`docs/api/`, by `docs/gen_api.py`; CI checks it matches the header);
+  guides (`docs/guides/`: streaming handlers, hooks, uploads, static files,
+  databases and other services, proxies, security and limits, operations);
+  a production checklist (`docs/PRODUCTION.md`).
+- Precompressed static files: with `.precompressed` in
+  `http_static_options`, `file.br` or `file.gz` is served for `file` when
+  `Accept-Encoding` takes it, with `Content-Encoding`, its own `ETag`, and
+  `Vary: Accept-Encoding`. Not for `Range` requests.
+- Typed headers: `http_header_int()`; `http_list_next()` (comma-separated
+  header lists, with q-values, quoted strings may hold commas);
+  `http_header_q()` (the q-value a header gives a token, with `*`). In
+  `fuzz_helpers`.
+- Hooks that wait: `http_hooks.before_async` (with `before_task_size`), a
+  `before` hook written as a coroutine that can await jobs, the HTTP client
+  and timers before the handler runs (and before `100 Continue`). It answers
+  by responding, or lets the request go on. Example in the demo:
+  `GET /account`, whose hook calls an auth service.
+- Route timeouts: `http_route.timeout_ms` (on a route or a group): `503` if
+  waiting hooks and a streaming handler haven't started the response in
+  time; counted as `route_timeout` in `cerveur_limit_events_total`.
+- File uploads: `multipart/form-data` (RFC 7578) read as a stream in a
+  streaming handler (`http_multipart_begin`, `_ready`, `_next`), each part's
+  name, filename, content type and headers, then its data in pieces, in
+  constant memory. Limits in `http_multipart_options`: parts (100), one
+  part's headers (8 KB), the whole body (64 MiB). `http_multipart_field()`
+  for one field in a buffered handler. A new fuzz target, `fuzz_multipart`,
+  feeds bodies whole and in pieces and compares the two. Demo: `POST /parts`.
+- Benchmarks: `bench/router.c` (routing cost with 10, 100 and 1,000 routes),
+  and a `routes` scenario in the performance gate (a request to the last of
+  100 extra routes in the demo, `GET /many/...`).
+- Trace context (W3C): `traceparent` and `tracestate` taken from trusted
+  proxies only and checked strictly (a fuzz check in `fuzz_helpers`);
+  `http_trace_id()`, `http_span_id()`; the HTTP client passes the trace on
+  (a new span ID); `HTTP_REQUEST_ID_TRACE_HOOKS` uses the trace ID as the
+  request ID; `trace_id` in the access log.
+- Buffer sizes as settings: `--read-buffer` (`in_buffer_size`, 16 KB),
+  `--response-buffer` (`out_buffer_size`, 32 KB), `--header-buffer`
+  (`header_buffer_size`, 8 KB). Fixed until a restart (a reload keeps them).
+- CI: a `memory` job measures resident memory per idle connection, open
+  WebSocket and event stream, 100,000 of each (`bench/memory.py`).
+- CI: Linux ARM64 (tests, ThreadSanitizer, the suites under
+  `--seccomp=client`), and the HTTP client tested under `--seccomp=client`,
+  refused under `--seccomp`, and `--seccomp=log` checked to log. The demo's
+  `GET /client-probe` fetches the server's own `/`.
+
+### Changed
+- Routing goes through a tree on path segments built at startup, instead of
+  trying every route in order: the cost no longer grows with the number of
+  routes (38 ns against 2.2 µs with 1,000 routes, on Linux). The result is the same:
+  the first matching route in table order, `405` and its `Allow`, `HEAD` on
+  `GET`, groups and their hooks. A new fuzz target, `fuzz_router`, checks
+  that against the previous router on random tables and paths.
+- `http_hooks` and `http_route` have new fields at the end: tables written
+  with positional initializers (`{f, g, NULL, arg}`) still work, but
+  `-Wextra` warns about the missing fields; designated initializers
+  (`{.before = f}`) don't. The `HTTP_*_HOOKS` and `HTTP_STATIC` macros
+  initialize them.
+- `http_accepts()` uses the same list parser: a comma inside a quoted
+  parameter no longer splits a media range, and a malformed q-value
+  (`q=1.5`, `q=0.5x`) now refuses the range instead of being read loosely.
+- A WebSocket or event stream waiting with nothing to send, whose response
+  buffer held more than 4 KB, keeps a 4 KB one instead (it grows back to
+  send). `HTTP_SEND_MAX` keeps its value: a send larger than the buffer
+  grows it.
+- The README is shorter: the details moved to the guides, and it links to
+  them.
+- Each reactor keeps up to 16 closed connections' blocks for the next ones,
+  as it does for request contexts.
+- HTTP client: when a seccomp filter refuses its socket, the error says so
+  ("socket not allowed (the HTTP client needs --seccomp=client)") instead of
+  "connection refused".
+
+### Fixed
+- `Allow` (on a `405`) named a method once per route: several `GET` routes
+  of the same shape gave `GET, GET, ...`, and past 128 characters later
+  methods were left out. Each method is now listed once.
+
 ## [0.4.0] - 2026-12-05
 
 Usability: testing without sockets, request and response helpers, safer
@@ -255,7 +340,8 @@ First release.
   UndefinedBehaviorSanitizer, ThreadSanitizer, fuzzing, proxy tests) and
   Windows.
 
-[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/mancap314/cerveur/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/mancap314/cerveur/releases/tag/v0.5.0
 [0.4.0]: https://github.com/mancap314/cerveur/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mancap314/cerveur/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mancap314/cerveur/releases/tag/v0.2.0

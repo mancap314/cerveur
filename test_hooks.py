@@ -111,6 +111,21 @@ with Server() as srv:
     check("a refused upload with Expect: 100-continue gets 401, no 100 Continue, and is closed unread",
           st == 401 and closed, (st, closed))
 
+    print("a hook that waits (before_async, calling a service with the HTTP client)")
+    st, hs, b = srv.get("/account", AUTH)
+    check("the hook asked the service, then the handler ran with the user it found",
+          st == 200 and b == b'{"user":"demo-user"}\n', (st, b))
+    st, hs, b = srv.get("/account", "Authorization: Bearer wrong\r\n")
+    check("the service said no: the hook answers 401, the handler doesn't run",
+          st == 401 and b == b'{"error":"unauthorized"}\n' and values(hs, "www-authenticate") == ["Bearer"], (st, b))
+    s = srv.conn()                                 # several on one keep-alive connection
+    rs = []
+    for _ in range(3):
+        s.sendall(b"GET /account HTTP/1.1\r\nHost: x\r\n" + AUTH.encode() + b"\r\n")
+        rs.append(read_response(s)[0])
+    s.close()
+    check("one keep-alive connection, three requests through a waiting hook", rs == [200, 200, 200], rs)
+
     print("error pages")
     st, hs, b = srv.get("/api/nope")
     check("custom error page under /api/ (JSON)", st == 404 and b == b'{"error":404}\n', (st, b))

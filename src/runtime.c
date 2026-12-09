@@ -23,7 +23,9 @@ static int64_t now_ms(void) { return now_ns() / 1000000; }
 #include <x86intrin.h>
 #define HAVE_TSC 1
 #endif
-static double g_ns_per_tick;           /* 0: no TSC clock (or not calibrated): use now_ns() */
+#ifdef HAVE_TSC
+static double g_ns_per_tick;           /* 0: not calibrated: use now_ns() */
+#endif
 static void tsc_calibrate(void) {
 #ifdef HAVE_TSC
     int64_t n0 = now_ns();
@@ -98,9 +100,14 @@ struct rl_cache {
     .max_buffered_total = (size_t)256 << 20,                                \
     .rate_limit = 0, .rate_burst = 20,                                      \
     .access_log = NULL, .error_log = "stderr", .log_format = HTTP_LOG_JSON, \
-    .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0 }
+    .log_level = HTTP_LOG_INFO, .access_log_sample = 1, .drain_ms = 0,    \
+    .in_buffer_size = IN_CAP, .out_buffer_size = OUT_CAP,                   \
+    .header_buffer_size = HDR_ARENA }
 static http_server_config g_cfg = HTTP_CONFIG_DEFAULTS;
+/* The buffer sizes (from g_cfg, set by app_setup; the defaults until then). */
+static int g_in_cap = IN_CAP, g_out_cap = OUT_CAP, g_hdr_cap = HDR_ARENA;
 static bool    g_after_hooks;              /* some route, group or the server has an `after` hook */
+static bool    g_route_timeouts;           /* ... a route or group has a timeout_ms */
 static cidr    g_trusted[MAX_TRUSTED];     /* parsed from g_cfg.trust_proxy */
 static int     g_ntrusted;
 
@@ -142,12 +149,13 @@ enum {
     LIM_RATE,                   /* 429: rate_limit */
     LIM_TABLE_FULL,             /* per-address table full: not counted, let through */
     LIM_HEADERS_OVERFLOW,       /* 500: response headers didn't fit */
+    LIM_ROUTE_TIMEOUT,          /* 503: a route's timeout_ms passed before the response started */
     LIM_N
 };
 static const char* const lim_names[LIM_N] = {
     "accept_paused_full", "accept_paused_error", "refused_per_ip", "closed_max_requests",
     "slow_body", "body_timeout", "slow_response", "body_memory", "rate_limited",
-    "address_table_full", "headers_overflow",
+    "address_table_full", "headers_overflow", "route_timeout",
 };
 struct reactor;
 static void lim_note(struct reactor* r, int k);    /* src/log.c: count it, and log it */
@@ -234,6 +242,7 @@ struct reactor {
 
     int64_t next_tick, tick_wall_ns, tick_cpu_ns;
     uint64_t reqid_seq;        /* HTTP_REQUEST_ID_HOOKS: requests numbered per reactor */
+    uint64_t trace_rng;        /* trace and span IDs (trace_random_hex) */
     char reqid_prefix[20];     /* ... after "<process>-<reactor>-" */
     int reqid_prefix_len;
 
@@ -256,6 +265,8 @@ struct reactor {
 
     http_ctx* ctx_cache[CTX_CACHE];
     int nctx_cache;
+    struct conn* conn_cache[CONN_CACHE];   /* closed connections' blocks, for the next */
+    int nconn_cache;
     int64_t date_until;        /* r->now when the Date below goes stale */
     int date_len;
     char date[40];             /* cached IMF-fixdate for the Date header */
@@ -380,6 +391,14 @@ struct http_ctx {
     bool hooks_begun;          /* the request counts: `after` hooks will run */
     unsigned mig_start;        /* c->nmig when it began (access log: migrated?) */
     bool hook_done;            /* a `before` hook responded: no handler */
+    int hook_i;                /* the `before` hook running (they may wait: before_async) */
+    int hook_fail;             /* a waiting hook failed: this error status instead */
+    int64_t until;             /* the route's timeout_ms: the response must start by
+                                  then (ms, like r->now); 0: no limit. Worked out
+                                  when something first waits (until_known). */
+    bool until_known;
+    bool hooks_wait;           /* one of hooks[] has a before_async */
+    bool route_timeout;        /* ... and it didn't: 503 */
     bool after_done, in_head_hooks, in_error_page;
     int forced_status;         /* error page: the status it must keep */
     uint8_t locals_set;        /* which locals[] (below) hold a value */
@@ -390,14 +409,20 @@ struct http_ctx {
     int xhdr_len;              /* bytes used in xhdr (below, not zeroed on reuse) */
     bool xhdr_overflow;        /* a header didn't fit: the response becomes a 500 */
     void* json_doc;            /* http_json_body()'s document (yyjson), freed with the request */
+    struct http_multipart* multipart;   /* http_multipart_begin()'s parser, freed with the request */
     bool xhdr_bad;             /* a header or content type with CR, LF or another control
                                   character (it would split the response): a 500 too */
+    bool trace_known;          /* trace_id etc. (below) are worked out (trace_make) */
+    uint8_t trace_flags;       /* traceparent's flags (sampled) */
+    http_str trace_state;      /* a trusted tracestate to pass on, or empty */
 
     /* proxy awareness */
     ipaddr client_addr;        /* resolved client address (client_addr()), cached... */
     bool client_known;         /* ... once this is set */
     char client_ip[INET6_ADDRSTRLEN];   /* resolved http_client_ip(), cached */
     bool sse;                  /* response is text/event-stream */
+    int out_peak;              /* the most the response buffer has held (flush): a waiting
+                                  stream gives back a buffer only if it was used */
     bool sse_keepalive_due;    /* reactor asks for a keepalive comment */
 
     /* WebSocket */
@@ -425,13 +450,15 @@ struct http_ctx {
     const http_route* chain[MAX_GROUP_DEPTH];
     const http_hooks* hooks[MAX_HOOKS];
     char request_id[65];       /* HTTP_REQUEST_ID_HOOKS; request_id[0] is cleared */
+    char trace_id[33], span_id[17];   /* valid once trace_known */
     char xhdr[4096];           /* extra response headers from http_set_header() */
-    int arena_len;
-    char arena[HDR_ARENA];
     int out_off, out_len;
-    int out_cap;               /* size of out: OUT_CAP, or OUT_BIG_CAP once grown (out_grow) */
-    char* out;                 /* out_small, or a heap buffer for the rest of this request */
-    char out_small[OUT_CAP];
+    int out_cap;               /* size of out: g_out_cap; OUT_BIG_CAP once grown (out_grow);
+                                  STREAM_OUT_CAP while a stream waits (out_stream_shrink) */
+    char* out;                 /* the response buffer (heap; kept with the context in the
+                                  reactor's cache when it is g_out_cap long), or NULL */
+    int arena_len;
+    char arena[];              /* g_hdr_cap bytes (allocated with the context): last */
 };
 
 /* Connection task. Everything that must survive a suspension point lives
@@ -508,9 +535,10 @@ cco_task_struct (conn) {
     struct job* jobs;          /* blocking jobs the current handler is waiting for */
     llhttp_t parser;
     int in_off, in_len;        /* unparsed input is in[in_off .. in_len) */
-    int in_cap;                /* size of in: IN_CAP, or IN_BIG_CAP while grown (in_grow) */
+    int in_cap;                /* size of in: g_in_cap, or IN_BIG_CAP while grown (in_grow) */
     char* in;                  /* in_small, or a heap buffer while receiving bulk data */
-    char in_small[IN_CAP];     /* last: not zeroed on accept */
+    char in_small[];           /* g_in_cap bytes (allocated with the connection): last, not
+                                  zeroed on accept */
 };
 
 #define conn_of(lnk) c_container_of(lnk, struct conn, link)
@@ -663,15 +691,20 @@ static void timer_arm(struct conn* c, int64_t when) {
 
 static http_ctx* ctx_acquire(struct conn* c) {
     struct reactor* r = c->r;
-    http_ctx* x = r->nctx_cache ? r->ctx_cache[--r->nctx_cache] : malloc(sizeof *x);
-    if (!x) return NULL;
+    http_ctx* x;
+    if (r->nctx_cache) {
+        x = r->ctx_cache[--r->nctx_cache];      /* (usually with its response buffer) */
+    } else {
+        if (!(x = malloc(sizeof *x + (size_t)g_hdr_cap))) return NULL;
+        x->out = NULL;
+    }
+    if (!x->out && !(x->out = malloc((size_t)g_out_cap))) { free(x); return NULL; }
     memset(x, 0, offsetof(http_ctx, xhdr));    /* not the buffers: their lengths say what's valid */
     x->c = c;
     x->content_length = -1;
     x->open_chunk = -1;
     x->arena_len = x->out_off = x->out_len = 0;
-    x->out = x->out_small;
-    x->out_cap = OUT_CAP;
+    x->out_cap = g_out_cap;
     x->request_id[0] = 0;
     x->rx_start = c->rx_total - (uint64_t)(c->in_len - c->in_off);  /* already buffered: ours */
     x->mig_start = c->nmig;
@@ -692,9 +725,17 @@ static void ctx_release(struct conn* c) {
 #ifdef HTTP_YYJSON
     if (x->json_doc) yyjson_doc_free(x->json_doc);
 #endif
-    if (x->out != x->out_small) free(x->out);
+    free(x->multipart);
+    if (x->out_cap != g_out_cap) {             /* grown or shrunk: not kept */
+        free(x->out);
+        x->out = NULL;
+    }
     struct reactor* r = c->r;
-    if (r->nctx_cache < CTX_CACHE) r->ctx_cache[r->nctx_cache++] = x;
-    else free(x);
+    if (r->nctx_cache < CTX_CACHE) {
+        r->ctx_cache[r->nctx_cache++] = x;     /* with its response buffer */
+    } else {
+        free(x->out);
+        free(x);
+    }
     c->x = NULL;
 }

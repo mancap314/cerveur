@@ -56,9 +56,9 @@ static int fill_body(struct conn* c) {
     return n;
 }
 
-/* Start a streaming or WebSocket handler task. */
-static bool task_start(struct conn* c, http_stream_fn fn) {
-    c->task = calloc(1, c->x->route->task_size);
+/* Start a handler's (or a waiting hook's) task. */
+static bool task_start(struct conn* c, http_stream_fn fn, size_t size) {
+    c->task = calloc(1, size);
     if (!c->task) return false;
     c->task->x = c->x;
     c->task_fn = fn;
@@ -77,6 +77,84 @@ static void task_end(struct conn* c) {
     if (!jobs_abandon(c, c->task)) free(c->task);
     c->task = NULL;
     ps_release(c);              /* subscriptions end with the handler */
+}
+
+/* The route's timeout_ms (or its innermost group's): the response must start
+   by x->until. Only worked out when a hook or handler first waits, so that
+   requests that don't pay nothing for it. */
+static int64_t route_until(http_ctx* x) {
+    if (!x->until_known) {
+        x->until_known = true;
+        int ms = !g_route_timeouts ? 0 : x->route ? x->route->timeout_ms : 0;
+        for (int i = x->nchain - 1; g_route_timeouts && !ms && i >= 0; --i) ms = x->chain[i]->timeout_ms;
+        x->until = ms > 0 ? x->head_at + ms : 0;
+    }
+    return x->until;
+}
+/* Has it passed without a response? Then 503 (the caller stops the task). */
+static bool route_timed_out(http_ctx* x) {
+    if (x->head_sent || !route_until(x) || x->c->r->now < x->until) return false;
+    x->route_timeout = true;
+    LIMSTAT(x->c->r, LIM_ROUTE_TIMEOUT);
+    return true;
+}
+/* About to wait: wake up when it passes. */
+static void route_timer_arm(http_ctx* x) {
+    if (!x->head_sent && route_until(x)) timer_arm(x->c, x->until);
+}
+
+/* The `before` hooks, when some of them wait (before_async): runs them from
+   x->hook_i on, a waiting one like a streaming handler, without the body (not
+   read yet: no 100 Continue before they agree). HS_WAIT: wait for an event
+   (interest set), then call again; HS_DONE: x->hook_done, x->hook_fail or
+   neither (go on); HS_CLOSE: close the connection. Kept out of conn_run,
+   whose every request pays for its size. */
+enum { HS_DONE, HS_WAIT, HS_CLOSE };
+__attribute__((noinline)) static int hooks_step(struct conn* c) {
+    http_ctx* x = c->x;
+    for (; x->hook_i < x->nhooks; ++x->hook_i) {
+        const http_hooks* h = x->hooks[x->hook_i];
+        if (!c->task) {                         /* this hook set's turn */
+            if (hook_before(x, h) == HTTP_DONE) { x->hook_done = true; return HS_DONE; }
+            if (!h->before_async) continue;
+            if (!task_start(c, h->before_async, h->before_task_size)) {
+                log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a hook's task: 500");
+                x->hook_fail = 500;
+                return HS_DONE;
+            }
+        }
+        for (;;) {
+            x->want_body = x->want_write = false;
+            x->hook_arg = h->arg;
+            int done = task_resume(c) == cco_DONE;
+            x->hook_arg = NULL;
+            if (done) break;
+            if (x->want_body) {
+                log_event(c->r, HTTP_LOG_ERROR, "hook-body", "a before_async hook tried to read "
+                          "the request body (not read before the handler): 500");
+                x->hook_fail = 500;
+                break;
+            }
+            int fr = flush(c);
+            if (fr < 0) return HS_CLOSE;
+            if (route_timed_out(x)) { x->hook_fail = 503; break; }
+            if (fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs && !x->until)
+                return HS_CLOSE;                /* waits on nothing */
+            route_timer_arm(x);
+            set_interest(c, (fr ? 0 : EPOLLOUT) | (c->rdhup ? 0 : EPOLLRDHUP));
+            return HS_WAIT;
+        }
+        x->hook_arg = h->arg;                   /* (its finalize, if stopped) */
+        task_end(c);
+        x->hook_arg = NULL;
+        if (x->hook_fail) return HS_DONE;
+        if (x->head_sent) {                     /* it answered */
+            if (!x->ended) http_end(x);
+            x->hook_done = true;
+            return HS_DONE;
+        }
+    }
+    return HS_DONE;
 }
 
 /* One loop iteration per request:
@@ -154,12 +232,31 @@ static int conn_run(struct conn* c) {
             if (!x->err) dispatch(x);
             if (!x->err && x->route && x->route->rate_limit) rate_limit_check(x, x->route);
             hooks_route(x);
-            if (x->nhooks && (!x->err || (x->err == 405 && x->preflight))
-                && hooks_before(x) == HTTP_DONE) {
-                x->err = 0;
-                x->hook_done = true;
-                x->body_mode = BODY_DISCARD;
-                if (!x->head_sent) { x->err = 500; x->close = true; }   /* it said done but didn't respond */
+            if (x->nhooks && (!x->err || (x->err == 405 && x->preflight))) {
+                if (!x->hooks_wait) {                   /* none waits: just call them */
+                    for (int i = 0; i < x->nhooks; ++i)
+                        if (hook_before(x, x->hooks[i]) == HTTP_DONE) { x->hook_done = true; break; }
+                } else {
+                    for (;;) {                          /* (hooks_step keeps its place in x) */
+                        int hs = hooks_step(c);
+                        if (hs == HS_CLOSE) cco_return;
+                        if (hs == HS_DONE) break;
+                        cco_await(c->ready || c->timed_out || c->woken);
+                        if (c->timed_out) cco_return;
+                        /* (a request without a body is all here: the client
+                           closing now has left) */
+                        if (peer_gone(c, x->msg_done || (!x->chunked && x->content_length <= 0))) cco_return;
+                        c->ready = 0;
+                        c->woken = false;
+                    }
+                }
+                if (x->hook_fail) {
+                    x->err = x->hook_fail;
+                } else if (x->hook_done) {
+                    x->err = 0;
+                    x->body_mode = BODY_DISCARD;
+                    if (!x->head_sent) { x->err = 500; x->close = true; }   /* it said done but didn't respond */
+                }
             }
             if (!x->err && !x->hook_done) send_continue(x);
 
@@ -198,7 +295,7 @@ static int conn_run(struct conn* c) {
                 /* Streaming: resume the handler; whenever it waits, do the I/O
                    it's waiting for (parse more body, or flush output). Timers
                    wake it through c->woken. */
-                if (!task_start(c, x->route->stream)) {
+                if (!task_start(c, x->route->stream, x->route->task_size)) {
                     log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a handler's task: 500");
                     x->err = 500;
                     respond_error(x);
@@ -242,13 +339,16 @@ static int conn_run(struct conn* c) {
                             break;
                         }
                     }
+                    if (route_timed_out(x)) { x->err = 503; break; }
                     if (c->progress) { touch(c); continue; }
                     if (more_input && (fr = flush(c)) < 0) cco_return;   /* about to wait: send first */
                     if (!x->want_body && fr == 1 && c->heap_idx < 0 && !ps_listening(c) && !c->jobs)
                         cco_return;                     /* waits on nothing */
+                    route_timer_arm(x);
                     set_interest(c, (x->want_body ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup ? 0 : EPOLLRDHUP));
                     x->wait_from = c->r->now;
+                    if (x->sse && fr == 1) out_stream_shrink(x);
                     cco_await(c->ready || c->timed_out || c->woken);
                     if (c->timed_out) cco_return;
                     if (x->want_body) x->body_wait_ms += c->r->now - x->wait_from;
@@ -266,7 +366,7 @@ static int conn_run(struct conn* c) {
                    answering pings and running the close handshake. */
                 int st = ws_handshake(x);
                 if (st) { x->err = st; x->close = true; respond_error(x); goto flush_response; }
-                if (!task_start(c, x->route->websocket)) {
+                if (!task_start(c, x->route->websocket, x->route->task_size)) {
                     log_event(c->r, HTTP_LOG_ERROR, "oom-task", "out of memory for a handler's task: 500");
                     cco_return;
                 }
@@ -298,6 +398,7 @@ static int conn_run(struct conn* c) {
                         && !x->ws_pong_pending && !x->ws_close_pending) cco_return;  /* waits on nothing */
                     set_interest(c, (ws_reading(x) ? EPOLLIN : 0) | (fr ? 0 : EPOLLOUT)
                                     | (c->rdhup || ws_reading(x) ? 0 : EPOLLRDHUP));
+                    if (fr == 1) out_stream_shrink(x);
                     cco_await(c->ready || c->timed_out || c->woken);
                     if (c->timed_out) cco_return;
                     /* locals don't survive the await, so re-derive from state */
@@ -335,6 +436,10 @@ static int conn_run(struct conn* c) {
                 c->ready = 0;
             }
             request_done(c, x, OUT_NORMAL);     /* metrics, access log, `after` hooks */
+            if (x->until) {                     /* (its wake-up isn't wanted any more) */
+                heap_remove(c->r, c);
+                c->woken = false;
+            }
             set_interest(c, EPOLLIN);
 
             /* ---- 5. Drain an unread body so the connection stays usable. If

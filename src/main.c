@@ -73,6 +73,12 @@ static const num_setting num_settings[] = {
              "on shutdown, /readyz says 503 this long before connections close"),
     NUM_INT ("rate-burst",       rate_burst, "N", 1, 1000000,
              "requests a client may send at once before rate-limit applies"),
+    NUM_SIZE("read-buffer",      in_buffer_size, 4096, 65536,
+             "socket read buffer per connection (grows to 64K for bulk input)"),
+    NUM_SIZE("response-buffer",  out_buffer_size, 8192, 131072,
+             "response buffer per request in progress (grows to 128K for bulk output)"),
+    NUM_SIZE("header-buffer",    header_buffer_size, 2048, 65536,
+             "request line and headers; a larger request head gets 431"),
 };
 #define NNUM ((int)(sizeof num_settings / sizeof num_settings[0]))
 
@@ -510,7 +516,8 @@ static int reload_apply(const http_server_config* n) {
         long long v = num_get(n, s), cur = num_get(&g_cfg, s);
         if (v == cur) continue;
         bool fixed = !strcmp(s->field, "blocking_threads") || !strcmp(s->field, "ipv6_prefix")
-                     || !strcmp(s->field, "max_connections");
+                     || !strcmp(s->field, "max_connections")
+                     || (strlen(s->field) > 12 && !strcmp(s->field + strlen(s->field) - 12, "_buffer_size"));
         if (fixed) {
             if (!(s->off == offsetof(http_server_config, max_connections) && v == 0)   /* (0: as before) */
                 && !(g_test && s->off == offsetof(http_server_config, blocking_threads)))  /* (tests: 0) */
@@ -610,9 +617,17 @@ static void on_sighup(void) {
 static int app_setup(const http_server_config* cfg, const http_route* routes) {
     if (!config_check(cfg)) return 2;
     g_cfg = *cfg;               /* from here on read-only, shared by every thread */
+    g_in_cap = (int)g_cfg.in_buffer_size;
+    g_out_cap = (int)g_cfg.out_buffer_size;
+    g_hdr_cap = (int)g_cfg.header_buffer_size;
     g_after_hooks = hooks_have_after(g_cfg.hooks);
+    g_route_timeouts = false;                  /* (set by the checks below) */
     if (count_hooks(g_cfg.hooks) > MAX_HOOKS) {
         fprintf(stderr, "invalid settings: more than %d server hook sets\n", MAX_HOOKS);
+        return 2;
+    }
+    if (!hooks_check(g_cfg.hooks)) {
+        fprintf(stderr, "invalid settings: a server hook set with before_async needs before_task_size\n");
         return 2;
     }
     if (!routes || !routes_check(routes, 0, count_hooks(g_cfg.hooks), "")) {
@@ -648,6 +663,7 @@ static int app_setup(const http_server_config* cfg, const http_route* routes) {
         }
     }
     g_routes = routes;
+    rt_index_build(routes);
     return 0;
 }
 
